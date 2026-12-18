@@ -66,6 +66,7 @@ extern "C" {
 int tb710fu_fw_open_addon_path(const char *path, void **handle, uint64_t *size) __attribute__((weak_import));
 int tb710fu_fw_read(void *handle, uint64_t offset, void *to, size_t length) __attribute__((weak_import));
 void tb710fu_fw_close(void *handle) __attribute__((weak_import));
+int native_legacy_display_blanked(void) __attribute__((weak_import));
 }
 
 #if defined(__arm64e__)
@@ -84,6 +85,15 @@ extern kmod_info_t g_kernel_kmod_info;
 namespace {
 
 /* ---- mapping ---- */
+
+/* True when the panel is dark: either our SY7758 backlight was turned off or
+ * the compositor presented a blank swap (backboardd's display-sleep path).
+ * The legacy display probe records the blank swap state for iPadOS. */
+bool display_is_off(void)
+{
+    if (tb710fu_backlight_is_off()) return true;
+    return native_legacy_display_blanked && native_legacy_display_blanked();
+}
 
 /* Plain data so the file has no static constructors: every global below is
  * trivially initialised and nothing runs before the service list calls in. */
@@ -513,25 +523,25 @@ IOReturn hid_new_report_descriptor(const void *self, IOMemoryDescriptor **out)
 
 /* ---- HID device construction ---- */
 
-/* 26C5035r facts, read out of .local/prelink-kernel.macho and asserted by
- * scripts/build-tb710fu-input.py: IOHIDDevice is abstract (its metaclass
+/* iPadOS 27.0.1 (24A446) facts from the reviewed UniXNU-sheng ABI fixture
+ * scripts/hid-device-24A446.json: IOHIDDevice is abstract (its metaclass
  * reports instanceSize 0xd0 but alloc() is absent), so allocClassWithName()
  * returns NULL. The same problem Tb710fuEthernet.cpp solved for
  * IOEthernetController applies here: register a runtime OSMetaClass derived
  * from the *live* IOHIDDevice metaclass, then run the family's real C2 with
  * that metaclass so the object's vptr is the family's own table. */
-constexpr uintptr_t kIohidDeviceMetaClassVA = 0xfffffff00cc24958ULL; /* __ZN11IOHIDDevice10gMetaClassE */
-constexpr uintptr_t kIohidDeviceC2VA = 0xfffffff00ab353f0ULL;        /* __ZN11IOHIDDeviceC2EPK11OSMetaClass */
+constexpr uintptr_t kIohidDeviceMetaClassVA = 0xfffffff00bb40ff8ULL; /* __ZN11IOHIDDevice10gMetaClassE */
+constexpr uintptr_t kIohidDeviceC2VA = 0xfffffff00a1b5574ULL;        /* __ZN11IOHIDDeviceC2EPK11OSMetaClass */
 constexpr unsigned kIohidDeviceInstanceBytes = TB710FU_HID_INSTANCE_BYTES; /* 0xd0 */
 
 /* The probe's storage is exactly the family instance: IOHIDDevice's
- * instanceSize is 0xd0 on 26C5035r and its state lives inside it. */
+ * instanceSize is 0xd0 on 24A446 and its state lives inside it. */
 struct Tb710fuHidObj {
     uint8_t familyStorage[kIohidDeviceInstanceBytes];
 };
 
 static_assert(sizeof(Tb710fuHidObj) == kIohidDeviceInstanceBytes,
-              "HID storage must match the 26C5035r IOHIDDevice instance size");
+              "HID storage must match the 24A446 IOHIDDevice instance size");
 
 class Tb710fuHidMetaClass final : public OSMetaClass {
 public:
@@ -1082,7 +1092,7 @@ void touch_loop(void)
         if (count < 0) continue;
 
         /* Tap on a sleeping panel wakes the display cleanly without clicking. */
-        if (count > 0 && tb710fu_backlight_is_off()) {
+        if (count > 0 && display_is_off()) {
             TB710FU_LOG("touch: wake gesture -> backlight ON\n");
             (void)tb710fu_backlight_power(true);
             if (auto *root = ::IOService::getPMRootDomain()) {
@@ -1357,7 +1367,7 @@ void keys_loop(void)
     uint8_t prevStable = 0u;
     uint64_t pwrDownNs = 0u;
     uint64_t pwrSleepDeadlineNs = 0u;
-    bool pwrSwallowed = false;
+    bool pwrWoke = false;
 
     while (!gStop) {
         uint8_t pressed = 0u;
@@ -1365,7 +1375,7 @@ void keys_loop(void)
 
         if (pwrSleepDeadlineNs != 0u && now >= pwrSleepDeadlineNs) {
             pwrSleepDeadlineNs = 0u;
-            if (!tb710fu_backlight_is_off()) {
+            if (!display_is_off()) {
                 TB710FU_LOG("keys: power short-press -> backlight OFF\n");
                 if (tb710fu_backlight_power(false)) {
                     __atomic_add_fetch(&gKeySleeps, 1u, __ATOMIC_RELAXED);
@@ -1393,8 +1403,8 @@ void keys_loop(void)
             if (rising & TB710FU_KEY_SAMPLE_POWER) {
                 __atomic_add_fetch(&gKeyPowerPresses, 1u, __ATOMIC_RELAXED);
                 pwrSleepDeadlineNs = 0u;
-                if (tb710fu_backlight_is_off()) {
-                    pwrSwallowed = true;
+                if (display_is_off()) {
+                    pwrWoke = true;
                     TB710FU_LOG("keys: power down (asleep) -> wake + backlight ON\n");
                     (void)tb710fu_backlight_power(true);
                     if (auto *root = ::IOService::getPMRootDomain()) {
@@ -1402,28 +1412,26 @@ void keys_loop(void)
                     }
                     __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
                 } else {
-                    pwrSwallowed = false;
+                    pwrWoke = false;
                     pwrDownNs = now;
                     TB710FU_LOG("keys: power down (awake)\n");
                 }
             }
             if (falling & TB710FU_KEY_SAMPLE_POWER) {
                 const uint64_t heldMs = pwrDownNs ? ((now - pwrDownNs) / 1000000ull) : 0ull;
-                TB710FU_LOG("keys: power up held=%llums swallowed=%u bl_off=%u\n",
-                            (unsigned long long)heldMs, pwrSwallowed ? 1u : 0u,
-                            tb710fu_backlight_is_off() ? 1u : 0u);
-                if (!pwrSwallowed && heldMs > 0ull && heldMs < 1500ull && !tb710fu_backlight_is_off()) {
-                    /* Give macOS 600 ms to act on CONSUMER_POWER via Display PM;
+                TB710FU_LOG("keys: power up held=%llums woke=%u display_off=%u\n",
+                            (unsigned long long)heldMs, pwrWoke ? 1u : 0u,
+                            display_is_off() ? 1u : 0u);
+                if (!pwrWoke && heldMs > 0ull && heldMs < 1500ull && !display_is_off()) {
+                    /* Give the display PM 600 ms to act on CONSUMER_POWER;
                      * if the backlight is still on after that, extinguish it directly. */
                     pwrSleepDeadlineNs = now + 600000000ull;
                 }
-                pwrSwallowed = false;
+                pwrWoke = false;
                 pwrDownNs = 0u;
             }
 
-            uint8_t hidSample = cur;
-            if (pwrSwallowed) hidSample = (uint8_t)(hidSample & ~TB710FU_KEY_SAMPLE_POWER);
-            keys_submit(tb710fu_keys_hid_bits(hidSample));
+            keys_submit(tb710fu_keys_hid_bits(cur));
             prevStable = cur;
         }
         IOSleep(TB710FU_KEY_POLL_MS);

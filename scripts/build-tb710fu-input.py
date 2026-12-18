@@ -62,7 +62,8 @@ HEADERS = [PACKAGE / name for name in (
 
 # The table is generated from this image; check-tb710fu-input-host.py re-proves it.
 KERNEL_IMAGE = DEVICE / '.local/prelink-kernel.macho'
-HID_VTABLE = 0xfffffff0085ef6d0
+# iPadOS 27.0.1 (24A446) IOHIDDevice vtable, from UniXNU-sheng/scripts/hid-device-24A446.json.
+HID_VTABLE = 0xfffffff0083494f8
 HID_SLOTS_HEADER = PACKAGE / 'Tb710fuInputHidSlots.h'
 
 # Mangled names of the slots the probe relies on and their expected slot index.
@@ -71,10 +72,10 @@ HID_SLOTS_HEADER = PACKAGE / 'Tb710fuInputHidSlots.h'
 # newReportDescriptor and handleReport are IOHIDDevice's own virtuals.
 NAMED_SLOTS = (
     ('GetMetaClass', 7, None),  # clang pins getMetaClass to diversity 0xfffc
-    ('Start', 190, '_ZN9IOService5startEPS_'),
-    ('Stop', 191, '_ZN9IOService4stopEPS_'),
-    ('NewReportDescriptor', 284, '_ZNK11IOHIDDevice19newReportDescriptorEPP18IOMemoryDescriptor'),
-    ('HandleReport', 285, '_ZN11IOHIDDevice12handleReportEP18IOMemoryDescriptor15IOHIDReportTypej'),
+    ('Start', 86, '_ZN9IOService5startEPS_'),
+    ('Stop', 87, '_ZN9IOService4stopEPS_'),
+    ('NewReportDescriptor', 180, '_ZNK11IOHIDDevice19newReportDescriptorEPP18IOMemoryDescriptor'),
+    ('HandleReport', 181, '_ZN11IOHIDDevice12handleReportEP18IOMemoryDescriptor15IOHIDReportTypej'),
 )
 
 

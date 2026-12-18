@@ -8,6 +8,7 @@
 #include <pexpert/pexpert.h>
 
 extern "C" void tb710fu_cpufreq_start(void) __attribute__((weak_import));
+extern "C" int tb710fu_input_start(void) __attribute__((weak_import));
 
 /* iPadOS 27 (24A446) swap request layout from scripts/legacy-display-24A446.json. */
 extern "C" const unsigned native_legacy_request_layout[6] = {
@@ -87,6 +88,7 @@ void tb710fu_a750_report(void)
     printf("TB710FU SHELL: gpu not linked in iPadOS 27 M1\n");
 }
 
+#if !defined(XNU_TB710FU_INPUT) || !XNU_TB710FU_INPUT
 bool tb710fu_backlight_power(bool on)
 {
     (void)on;
@@ -104,6 +106,7 @@ int tb710fu_backlight_set_level(uint32_t level)
     (void)level;
     return -1;
 }
+#endif /* !XNU_TB710FU_INPUT */
 
 void tb710fu_gop_display_report(void)
 {
@@ -118,6 +121,7 @@ void tb710fu_gop_frame_command(const char *arg,
     printf("TB710FU FRAME error reason=unavailable\n");
 }
 
+#if !defined(XNU_TB710FU_INPUT) || !XNU_TB710FU_INPUT
 void tb710fu_input_report(void)
 {
     printf("TB710FU SHELL: input not linked in iPadOS 27 M1\n");
@@ -128,6 +132,7 @@ void tb710fu_input_type(const char *text)
     (void)text;
     printf("TB710FU SHELL: type not linked in iPadOS 27 M1\n");
 }
+#endif /* !XNU_TB710FU_INPUT */
 
 void tb710fu_wifi_cdc_command(const char *arg)
 {
@@ -149,8 +154,11 @@ extern "C" void native_tb710fu_ipados_services_start(void)
     if (tb710fu_cpufreq_start) {
         tb710fu_cpufreq_start();
     }
-    printf("TB710FU iPadOS Services: started (cpufreq=%d)\n",
-           tb710fu_cpufreq_start ? 1 : 0);
+    if (tb710fu_input_start) {
+        tb710fu_input_start();
+    }
+    printf("TB710FU iPadOS Services: started (cpufreq=%d input=%d)\n",
+           tb710fu_cpufreq_start ? 1 : 0, tb710fu_input_start ? 1 : 0);
 }
 
 /* ---------------------------------------------------------------------------

@@ -30,6 +30,7 @@ archives = [
   "build-libpthread-kernel.py",
   "build-tb710fu-cdc-log.py",
   "build-tb710fu-ipados27-services.py",
+  "build-tb710fu-input.py",
   "component:AppleKeyStoreState",
   "build-tb710fu-source-storage-archive.py",
   "build-gop-legacy-display-27.py",
@@ -201,6 +202,9 @@ kernel_args = [
   "offline-legacy-phase=4",
   "offline-key-events=1",
   "tb710fu-cpufreq=4",
+  "tb710fu-touch=3",
+  "tb710fu-keys=1",
+  "tb710fu-backlight=2",
   "vsync=60",
   "appsync=1",
 ]
