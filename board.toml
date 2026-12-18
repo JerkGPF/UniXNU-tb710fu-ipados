@@ -124,15 +124,21 @@ MEMORY_PROTECTION = "TRUE"
 SHIP_MODE = "FALSE"
 BUILDID_STRING = "tb710fu-clean-development"
 
-# [userdata] GPT geometry measured on the device in TWRP (sgdisk --print on
-# /dev/block/sda, 4096-byte logical sectors). userdata is partition 14, the
-# last one; the table has no free sectors. These numbers are the CAPACITY
-# ceiling userdata.build checks, not the size of the produced image.
-#   start 5105064, end 61390842 -> 56285779 sectors * 4096 = 214.71 GiB
+# [userdata] GPT geometry measured on this 128 GB unit in TWRP/9008
+# (4096-byte logical sectors). userdata is partition 14, the last one; the
+# table has no free sectors. These numbers are the CAPACITY ceiling
+# userdata.build checks, not the size of the produced image.
+#   start 5105064, end 30150650 -> 25045587 sectors * 4096 = 95.54 GiB
 [userdata]
 first_lba = 5105064
-last_lba = 61390842
+last_lba = 30150650
 lba_bytes = 4096
+
+# Hardware DTS used by scripts/unixnu/devicetree.py to build the payload ADT.
+# The single /memory range is the 5 GiB high-bank System RAM run that
+# DarwinBoot manages; the loader fills /chosen/darwinboot-memory-excluded.
+[device_tree]
+source = "dts/hardware.dts"
 
 # The macOS 27 profile already provides [userdata] windows (OS, SystemOS, App)
 # and [payload.adt] root_match_volume_uuid. The platform seed is device-specific
