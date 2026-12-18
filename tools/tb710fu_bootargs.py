@@ -46,6 +46,7 @@ REQUIRED_IPADOS_M1_ARGS = (
     "native-source-storage=1",
     "native-ufs-root=1",
     "tb710fu-cdc=1",
+    "sheng-data-persist=2",
     "data-persist=2",
     "tb710fu-cpufreq=4",
     "aks=1",

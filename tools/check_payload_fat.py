@@ -34,11 +34,22 @@ def geometry(data: bytes) -> dict:
     label = data[82:90].decode(errors="replace").strip("\x00 ")
 
     total = total32 or total16
-    fat = fat32 or fat16
+    # offset 54 holds the 8-byte filesystem type string ("FAT16   " / "FAT32  ").
+    # For FAT16, the FAT32-specific fields at offsets 32/36 are boot-code bytes
+    # and can be non-zero, so prefer the label and fall back to the geometry.
+    fstype = data[54:62].decode(errors="replace").strip()
+    if fstype.startswith("FAT16"):
+        kind = "FAT16"
+        fat = fat16
+    elif fstype.startswith("FAT32"):
+        kind = "FAT32"
+        fat = fat32
+    else:
+        kind = "FAT32" if fat32 and fat16 == 0 else "FAT16"
+        fat = fat32 if kind == "FAT32" else fat16
     root_dir_sectors = ((root_entries * 32) + (bps - 1)) // bps
     data_sectors = total - (reserved + fats * fat + root_dir_sectors)
     clusters = data_sectors // spc if spc else 0
-    kind = "FAT32" if fat32 else "FAT16"
 
     if kind == "FAT32":
         mountable = clusters >= FAT32_MIN_CLUSTERS

@@ -180,6 +180,7 @@ kernel_args = [
   "smp=1",
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
+  "sheng-data-persist=2",
   "data-persist=2",
   "disable-watchdogd=1",
   "lite=1",
