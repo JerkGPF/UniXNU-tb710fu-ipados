@@ -31,6 +31,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 DEVICE = Path(os.environ['UNIXNU_DEVICE']).resolve() if os.environ.get('UNIXNU_DEVICE') else ROOT
 PACKAGE = DEVICE / 'package/Tb710fuInput'
+A750 = DEVICE / 'package/Tb710fuA750'
 OUT = ROOT / 'build/tb710fu-input'
 
 RECORD_C = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
@@ -48,7 +49,8 @@ C_SOURCES = [PACKAGE / name for name in (
     'Tb710fuHid.c',
     'Tb710fuSpmi.c',
     'Tb710fuKeys.c',
-)]
+    'Tb710fuAddonFw.c',
+)] + [A750 / 'Tb710fuAddon.c']
 CPP_SOURCES = [PACKAGE / name for name in (
     'Tb710fuInputProbe.cpp',
     'Tb710fuBacklightPm.cpp',
@@ -374,7 +376,7 @@ def main():
     archive = OUT / 'libTb710fuInput.a'
     archive.unlink(missing_ok=True)
     objects, commands = [], {}
-    includes = [PACKAGE, tree / '.cache/xnu-work/osfmk', tree / '.cache/xnu-work/libkern']
+    includes = [PACKAGE, A750, tree / '.cache/xnu-work/osfmk', tree / '.cache/xnu-work/libkern']
 
     for source in C_SOURCES:
         output = OUT / (source.stem + '.o')
