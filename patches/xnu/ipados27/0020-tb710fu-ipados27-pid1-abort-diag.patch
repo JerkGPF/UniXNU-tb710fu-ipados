@@ -1,0 +1,83 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -207,6 +207,7 @@
+ void   mach_syscall_trace_exit(unsigned int retval, unsigned int call_number);
+ 
+ struct proc;
++extern int proc_pid(struct proc *);
+ 
+ typedef uint32_t arm64_instr_t;
+ 
+@@ -2081,6 +2082,42 @@
+ 	}
+ #endif /* __has_feature(ptrauth_calls) */
+ 
++	if (current_proc() != NULL && proc_pid(current_proc()) == 1) {
++		printf("TB710FU PID1 ABORT: pc=0x%llx far=0x%llx esr=0x%llx exc=0x%x code0=0x%llx code1=0x%llx lr=0x%llx sp=0x%llx cpsr=0x%x\n",
++		    (unsigned long long)get_saved_state_pc(state), (unsigned long long)fault_addr,
++		    (unsigned long long)esr, (unsigned)exc, (unsigned long long)codes[0],
++		    (unsigned long long)codes[1], (unsigned long long)get_saved_state_lr(state),
++		    (unsigned long long)get_saved_state_sp(state), (unsigned)get_saved_state_cpsr(state));
++		if (is_saved_state64(state)) {
++			arm_saved_state64_t *ss64 = saved_state64(state);
++			printf("TB710FU PID1 ABORT2: x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx x4=0x%llx x5=0x%llx x6=0x%llx x7=0x%llx x8=0x%llx x9=0x%llx fp=0x%llx\n",
++			    (unsigned long long)ss64->x[0], (unsigned long long)ss64->x[1],
++			    (unsigned long long)ss64->x[2], (unsigned long long)ss64->x[3],
++			    (unsigned long long)ss64->x[4], (unsigned long long)ss64->x[5],
++			    (unsigned long long)ss64->x[6], (unsigned long long)ss64->x[7],
++			    (unsigned long long)ss64->x[8], (unsigned long long)ss64->x[9],
++			    (unsigned long long)ss64->fp);
++			uint32_t code[4] = {};
++			int cerr = COPYIN(get_saved_state_pc(state), (char *)code, sizeof(code));
++			printf("TB710FU PID1 CODE: err=%d words=%08x %08x %08x %08x\n",
++			    cerr, code[0], code[1], code[2], code[3]);
++			uint64_t fp = ss64->fp;
++			for (int i = 0; i < 8 && fp != 0; ++i) {
++				uint64_t frame[2] = {};
++				int ferr = COPYIN((user_addr_t)fp, (char *)frame, sizeof(frame));
++				if (ferr) {
++					printf("TB710FU PID1 BT[%d]: fp=0x%llx copyin_err=%d\n", i, (unsigned long long)fp, ferr);
++					break;
++				}
++				printf("TB710FU PID1 BT[%d]: fp=0x%llx next=0x%llx ret=0x%llx\n", i,
++				    (unsigned long long)fp, (unsigned long long)frame[0], (unsigned long long)frame[1]);
++				if (frame[0] <= fp || frame[0] > 0x00007fffffffffffULL) {
++					break;
++				}
++				fp = frame[0];
++			}
++		}
++	}
+ 	boot_progress_user_abort(state, esr, fault_addr);
+ 	const self_restrict_mode_t self_restrict_mode = user_fault_in_self_restrict_mode(thread);
+ 	if ((self_restrict_mode != SELF_RESTRICT_NONE) &&
+@@ -2927,6 +2964,12 @@
+ 
+ 	codes[1] = instr;
+ 
++	if (current_proc() != NULL && proc_pid(current_proc()) == 1) {
++		printf("TB710FU PID1 PACFAIL: pc=0x%llx esr=0x%llx instr=0x%x lr=0x%llx sp=0x%llx cpsr=0x%x\n",
++		    (unsigned long long)get_saved_state_pc(state), (unsigned long long)esr,
++		    instr, (unsigned long long)get_saved_state_lr(state),
++		    (unsigned long long)get_saved_state_sp(state), (unsigned)get_saved_state_cpsr(state));
++	}
+ 	exception_triage(exception, codes, numcodes);
+ 	__builtin_unreachable();
+ }
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -923,6 +923,12 @@
+ 
+ 	assert(codeCnt > 0);
+ 
++	if (task_pid(task) == 1) {
++		printf("TB710FU PID1 TRIAGE: exc=0x%x code0=0x%llx code1=0x%llx\n",
++		    (unsigned)exception, (unsigned long long)code[0],
++		    (unsigned long long)(codeCnt > 1 ? code[1] : 0));
++	}
++
+ 	if (VM_MAP_PAGE_SIZE(task->map) < PAGE_SIZE) {
+ 		DEBUG4K_EXC("thread %p task %p map %p exception %d codes 0x%llx 0x%llx\n",
+ 		    thread, task, task->map, exception, code[0], codeCnt > 1 ? code[1] : 0);

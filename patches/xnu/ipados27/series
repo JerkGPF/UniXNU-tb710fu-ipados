@@ -15,3 +15,5 @@
 ../gpu-abi/0004-tb710fu-smp-secondary-ttbr-clean.patch
 ../gpu-abi/0005-tb710fu-workloop-and-pmap-batch.patch
 ../gpu-abi/0007-tb710fu-cpu-idle.patch
+0020-tb710fu-ipados27-pid1-abort-diag.patch
+0021-tb710fu-ipados27-4k-user-va-47bit.patch
