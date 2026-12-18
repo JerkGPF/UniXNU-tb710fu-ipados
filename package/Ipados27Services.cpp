@@ -58,6 +58,36 @@ void native_gpu_trace_record(uint32_t event, uint32_t pid,
     (void)count;
 }
 
+/* The input probe's optional firmware-addon reader is provided by the A750
+ * archive on the macOS build; without A750 (iPadOS M1) the touch driver runs
+ * on the controller's existing firmware and these references still need a
+ * concrete definition for the arm64e authenticated-pointer relocations. */
+int tb710fu_fw_open_addon_path(const char *path, void **handle, uint64_t *size)
+{
+    (void)path;
+    if (handle) {
+        *handle = nullptr;
+    }
+    if (size) {
+        *size = 0;
+    }
+    return -1;
+}
+
+int tb710fu_fw_read(void *handle, uint64_t offset, void *to, size_t length)
+{
+    (void)handle;
+    (void)offset;
+    (void)to;
+    (void)length;
+    return -1;
+}
+
+void tb710fu_fw_close(void *handle)
+{
+    (void)handle;
+}
+
 }  // extern "C"
 #endif /* !XNU_TB710FU_A750 */
 
