@@ -17,3 +17,5 @@
 ../gpu-abi/0007-tb710fu-cpu-idle.patch
 0020-tb710fu-ipados27-pid1-abort-diag.patch
 0021-tb710fu-ipados27-4k-user-va-47bit.patch
+0022-tb710fu-ipados27-sheng-generic-bringup.patch
+0023-tb710fu-ipados27-exec-exit-log.patch
