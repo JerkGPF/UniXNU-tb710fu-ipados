@@ -67,6 +67,7 @@ int tb710fu_fw_open_addon_path(const char *path, void **handle, uint64_t *size) 
 int tb710fu_fw_read(void *handle, uint64_t offset, void *to, size_t length) __attribute__((weak_import));
 void tb710fu_fw_close(void *handle) __attribute__((weak_import));
 int native_legacy_display_blanked(void) __attribute__((weak_import));
+void native_legacy_display_mark_awake(void) __attribute__((weak_import));
 }
 
 #if defined(__arm64e__)
@@ -93,6 +94,14 @@ bool display_is_off(void)
 {
     if (tb710fu_backlight_is_off()) return true;
     return native_legacy_display_blanked && native_legacy_display_blanked();
+}
+
+void display_mark_awake(void)
+{
+    (void)tb710fu_backlight_power(true);
+    if (native_legacy_display_mark_awake) {
+        native_legacy_display_mark_awake();
+    }
 }
 
 /* Plain data so the file has no static constructors: every global below is
@@ -1094,7 +1103,7 @@ void touch_loop(void)
         /* Tap on a sleeping panel wakes the display cleanly without clicking. */
         if (count > 0 && display_is_off()) {
             TB710FU_LOG("touch: wake gesture -> backlight ON\n");
-            (void)tb710fu_backlight_power(true);
+            display_mark_awake();
             if (auto *root = ::IOService::getPMRootDomain()) {
                 root->requestUserActive(gTouchDevice, "TouchScreen");
             }
@@ -1406,7 +1415,7 @@ void keys_loop(void)
                 if (display_is_off()) {
                     pwrWoke = true;
                     TB710FU_LOG("keys: power down (asleep) -> wake + backlight ON\n");
-                    (void)tb710fu_backlight_power(true);
+                    display_mark_awake();
                     if (auto *root = ::IOService::getPMRootDomain()) {
                         root->requestUserActive(gKeysDevice, "PowerButton");
                     }

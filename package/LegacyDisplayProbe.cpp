@@ -172,6 +172,9 @@ volatile uint32_t native_legacy_panel_blanked;
 int native_legacy_display_blanked(void) {
     return __atomic_load_n(&native_legacy_panel_blanked, __ATOMIC_ACQUIRE) != 0u;
 }
+void native_legacy_display_mark_awake(void) {
+    __atomic_store_n(&native_legacy_panel_blanked, 0u, __ATOMIC_RELEASE);
+}
 volatile uint32_t native_legacy_frame_kind[NATIVE_LEGACY_FRAMES];
 volatile uint32_t native_legacy_frame_time[NATIVE_LEGACY_FRAMES];
 volatile uint64_t native_legacy_frame_stats[NATIVE_LEGACY_FRAMES][5];
