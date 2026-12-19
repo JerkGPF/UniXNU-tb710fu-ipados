@@ -36,6 +36,13 @@ jobs:
           ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
           path: .work/UniXNU
           persist-credentials: false
+      - name: Check out the pinned official Adreno740 driver
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/Adreno740
+          ref: fabdf173f4de125f4e5d09c961539658694e95f6
+          path: .work/Adreno740
+          persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.13'
@@ -83,7 +90,7 @@ jobs:
         id: cache-key
         run: python3 tools/ci_cache.py key --github-output "$GITHUB_OUTPUT"
       - name: Initialize required UniXNU submodules
-        run: git -C .work/UniXNU submodule update --init --depth 1 -- kits/VerifiedRoot drivers/VirtioMmioBlock drivers/RamBlock drivers/AppleKeyStoreState drivers/GopFramebuffer drivers/DarwinBoot kits/XnuPrelink
+        run: git -C .work/UniXNU submodule update --init --depth 1 -- kits/VerifiedRoot drivers/VirtioMmioBlock drivers/RamBlock drivers/AppleKeyStoreState drivers/GopFramebuffer drivers/DarwinBoot kits/XnuPrelink drivers/AdrenoMetal kits/ArmSmmu4K kits/AdrenoFirmware kits/AdrenoPM4
       - name: Restore pinned source checkouts
         id: restore-feeds
         continue-on-error: true

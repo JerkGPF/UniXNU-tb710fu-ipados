@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the TB710FU SM8650Q-AB Adreno 750 native macOS 27.3 kernel archive.
+"""Build the TB710FU SM8650Q-AB Adreno 750 iPadOS 27 (24A446) kernel archive.
 
 Origin-Commit: breezeczz/UniXNU-caihong@5052611 (scripts/build_pad_a750_dma.py)
 Upstream-Ref:  UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a
@@ -10,7 +10,7 @@ Compiles into build/tb710fu-a750/libTb710fuA750.a:
      build/tb710fu-a750/ for Gen7 HFI 2.6.1 queue table layout and A750 39-bit
      3-level SMMU / 84 KiB SQE / ACTLR=0x32b).
   2. Official staged AGXAccelerator (scripts/build-adreno740-accelerator.py
-     against scripts/data/ioaccelerator-base-abi-26C5035r.json).
+     against scripts/data/ioaccelerator-base-abi-24A446.json).
   3. TB710FU board bring-up package/Tb710fuA750/ (NGPUADD2 RAM firmware reader,
      QcomRpmh, ShengGmu, and Tb710fuA750Driver.cpp).
 
@@ -27,6 +27,7 @@ import sys
 import tempfile
 
 TARGET = 'arm64e-apple-ios27.0'
+ADRENO740_COMMIT = 'fabdf173f4de125f4e5d09c961539658694e95f6'
 FORBIDDEN_SYMBOLS = (
     'metal2vulkan',
     'libvulkan_freedreno',
@@ -36,6 +37,11 @@ FORBIDDEN_SYMBOLS = (
 )
 REQUIRED_SYMBOLS = (
     '_native_adreno_publish',
+    '_native_adreno_surface_fence',
+    '_native_adreno_register_display_wake',
+    '_native_adreno_arm_display_watch',
+    '_native_adreno_disarm_display_watch',
+    '_native_adreno_display_fence_wait',
     '__ZN14AGXAccelerator10gMetaClassE',
     '_native_adreno_accelerator_allocate',
     '_tb710fu_a750_prepare_firmware',
@@ -117,6 +123,8 @@ def build_compile_cmd(record: dict, source: Path, dest: Path, includes: list, ex
         '-Wno-pre-c11-compat',
         '-Wno-ms-bitfield-padding',
         '-Wno-overriding-option',
+        '-Wno-missing-designated-field-initializers',
+        '-Wno-unused-but-set-global',
     ])
     if is_cpp:
         cmd.extend([
@@ -126,16 +134,17 @@ def build_compile_cmd(record: dict, source: Path, dest: Path, includes: list, ex
             '-Wno-overloaded-virtual',
             '-Wno-suggest-override',
             '-Wno-suggest-destructor-override',
-            '-DXNU_TARGET_OS_OSX=1',
         ])
     cmd.extend(extra_flags)
     return cmd
 
 
-def ensure_symlink(link: Path, target: Path) -> None:
+def ensure_symlink(link: Path, target: Path, replace: bool = False) -> None:
     if link.is_symlink() and link.resolve() == target.resolve():
         return
-    if link.exists() or link.is_symlink():
+    if link.is_symlink() and replace:
+        link.unlink()
+    elif link.exists() or link.is_symlink():
         raise SystemExit(f'Unexpected existing path at symlink target: {link}')
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(target, target_is_directory=True)
@@ -178,25 +187,39 @@ def main() -> None:
     smmu = framework / 'kits/ArmSmmu4K'
     fw_kit = framework / 'kits/AdrenoFirmware'
     pm4 = framework / 'kits/AdrenoPM4'
-    adreno = framework / 'drivers/Adreno740'
+    adreno_override = device / '.work/Adreno740'
+    if adreno_override.is_dir():
+        actual_adreno = revision(adreno_override)
+        if actual_adreno != ADRENO740_COMMIT:
+            raise SystemExit(
+                f'Adreno740 override revision {actual_adreno[:12]} != pinned {ADRENO740_COMMIT[:12]}'
+            )
+        adreno = adreno_override
+        # NativeAdrenoAccelerator.cpp includes "../AdrenoMetal/OriginalAcceleratorABI.h"
+        # relative to its realpath, so expose AdrenoMetal alongside .work/Adreno740.
+        ensure_symlink(adreno_override.parent / 'AdrenoMetal', framework / 'drivers/AdrenoMetal', replace=True)
+        submodules['drivers/Adreno740'] = actual_adreno
+        print(f'Using pinned UniXNU/Adreno740 R16 override ({actual_adreno[:12]})', flush=True)
+    else:
+        adreno = framework / 'drivers/Adreno740'
     out = tree / 'build/tb710fu-a750'
     out.mkdir(parents=True, exist_ok=True)
     archive = out / 'libTb710fuA750.a'
     archive.unlink(missing_ok=True)
 
-    # 1. Build official staged AGXAccelerator against macOS 27.3 26C5035r IOAccelerator ABI.
-    ensure_symlink(tree / 'drivers/Adreno740', framework / 'drivers/Adreno740')
+    # 1. Build official staged AGXAccelerator against iPadOS 27.0.1 24A446 IOAcceleratorES ABI.
+    ensure_symlink(tree / 'drivers/Adreno740', adreno, replace=True)
     ensure_symlink(tree / 'drivers/AdrenoMetal', framework / 'drivers/AdrenoMetal')
-    plan_src = framework / 'scripts/data/ioaccelerator-base-abi-26C5035r.json'
-    plan_dst = tree / 'build/gpu-analysis/ioaccelerator-base-abi-26C5035r.json'
+    plan_src = framework / 'scripts/data/ioaccelerator-base-abi-24A446.json'
+    plan_dst = tree / 'build/gpu-analysis/ioaccelerator-base-abi-24A446.json'
     plan_dst.parent.mkdir(parents=True, exist_ok=True)
     plan_dst.write_bytes(plan_src.read_bytes())
     accel_env = dict(os.environ)
     accel_env.update({
         'UNIXNU_XNU_ARCH': 'arm64e',
         'UNIXNU_IOS_VERSION': '27.0',
-        'UNIXNU_XNU_TARGET': 'macosx',
-        'UNIXNU_IPSW_BUILD': '26C5035r',
+        'UNIXNU_XNU_TARGET': 'ios',
+        'UNIXNU_IPSW_BUILD': '24A446',
     })
     subprocess.run([sys.executable, str(tree / 'scripts/build-adreno740-accelerator.py')],
                    cwd=tree, env=accel_env, check=True)
@@ -289,6 +312,42 @@ def main() -> None:
         pkg / 'ShengGmuVotes.c',
     ]
 
+    # The upstream weak arm64e reference still requires a symbol at static link.
+    # TB710FU does not include Sheng's GPU-client scheduler.
+    gen_publish = make_compile_view(out, adreno / 'NativeAdrenoPublish.cpp', {
+        'extern "C" void sheng_sched_note_gpu_client_thread(void) __attribute__((weak_import));\n': '',
+        '        if((method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest) &&\n'
+        '           !status && !connection->kernel_ && !isRenderServer(connection->name_,sizeof(connection->name_)) &&\n'
+        '           &sheng_sched_note_gpu_client_thread)\n'
+        '            sheng_sched_note_gpu_client_thread();\n': '',
+    })
+
+    # Caihong's retirement path synchronizes imported writes while the job
+    # still holds its mapping references. Apply that ordering to the R16
+    # synchronous path, which retains its per-submit access manifest.
+    gen_submit = make_compile_view(out, adreno / 'NativeAdrenoSubmit.cpp', {
+        # UniXNU/Adreno740@fabdf173 only advances fence_issued_ for preemptive
+        # submission. In single-ring mode submitFramed owns the sequence.
+        # Seed the software prefix from that ring, then keep the upstream
+        # active-job scan so imported writes are acquired before retirement.
+        '    uint32_t issued=fence_issued_;\n'
+        '    uint32_t r_ret[2]={ring(0)->lastSubmitted(),0};\n':
+        '    uint32_t r_ret[2]={ring(0)->lastSubmitted(),0};\n'
+        '    const uint32_t issued=ring_count_==1 ? r_ret[0] : fence_issued_;\n',
+        '    for(size_t i=0;i<job.count;++i) {\n'
+        '        IOReturn retired=vm->retireJobAfterCompletion(job.handles[i]);\n'
+        '        if(retired)status=retired;else ++stats_.references_retired;\n'
+        '    }\n'
+        '    if(status)return poison();\n'
+        '    if(acquire_imports && vm->acquireImportedScoped(job.manifest,job.is_ws))return poison();\n':
+        '    if(acquire_imports && vm->acquireImportedScoped(job.manifest,job.is_ws))return poison();\n'
+        '    for(size_t i=0;i<job.count;++i) {\n'
+        '        IOReturn retired=vm->retireJobAfterCompletion(job.handles[i]);\n'
+        '        if(retired)status=retired;else ++stats_.references_retired;\n'
+        '    }\n'
+        '    if(status)return poison();\n',
+    })
+
     cpp_sources = [
         adreno / 'NativeAdrenoSha256.cpp',
         adreno / 'NativeAdrenoCpInit.cpp',
@@ -302,9 +361,9 @@ def main() -> None:
         adreno / 'NativeAdrenoSmmuContext.cpp',
         gen_gpu_ctx,
         adreno / 'NativeAdrenoVm.cpp',
-        adreno / 'NativeAdrenoSubmit.cpp',
+        gen_submit,
         adreno / 'NativeAdrenoUserClient.cpp',
-        adreno / 'NativeAdrenoPublish.cpp',
+        gen_publish,
         adreno / 'NativeAdrenoTimer.cpp',
         pkg / 'Tb710fuA750Driver.cpp',
     ]

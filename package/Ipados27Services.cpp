@@ -9,6 +9,7 @@
 
 extern "C" void tb710fu_cpufreq_start(void) __attribute__((weak_import));
 extern "C" int tb710fu_input_start(void) __attribute__((weak_import));
+extern "C" void tb710fu_a750_prepare_firmware(void) __attribute__((weak_import));
 
 /* iPadOS 27 (24A446) swap request layout from scripts/legacy-display-24A446.json. */
 extern "C" const unsigned native_legacy_request_layout[6] = {
@@ -111,12 +112,14 @@ volatile uint32_t native_aes_nonce_key_uses = 0;
 /* Optional macOS CDC display/driver/shell hooks referenced by CdcXnu.c.
  * On iPadOS 27, display bring-up runs via native_legacy_display_probe(). */
 void native_tb710fu_gop_display_start(void) {}
+#if !defined(XNU_TB710FU_A750) || !XNU_TB710FU_A750
 void tb710fu_a750_start(void) {}
 
 void tb710fu_a750_report(void)
 {
     printf("TB710FU SHELL: gpu not linked in iPadOS 27 M1\n");
 }
+#endif /* !XNU_TB710FU_A750 */
 
 #if !defined(XNU_TB710FU_INPUT) || !XNU_TB710FU_INPUT
 bool tb710fu_backlight_power(bool on)
@@ -184,11 +187,15 @@ extern "C" void native_tb710fu_ipados_services_start(void)
     if (tb710fu_cpufreq_start) {
         tb710fu_cpufreq_start();
     }
+    if (tb710fu_a750_prepare_firmware) {
+        tb710fu_a750_prepare_firmware();
+    }
     if (tb710fu_input_start) {
         tb710fu_input_start();
     }
-    printf("TB710FU iPadOS Services: started (cpufreq=%d input=%d)\n",
-           tb710fu_cpufreq_start ? 1 : 0, tb710fu_input_start ? 1 : 0);
+    printf("TB710FU iPadOS Services: started (cpufreq=%d input=%d a750=%d)\n",
+           tb710fu_cpufreq_start ? 1 : 0, tb710fu_input_start ? 1 : 0,
+           tb710fu_a750_prepare_firmware ? 1 : 0);
 }
 
 /* ---------------------------------------------------------------------------

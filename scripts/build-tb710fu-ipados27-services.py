@@ -56,13 +56,14 @@ def main():
     includes = [output, tree / '.cache/xnu-work/osfmk', tree / '.cache/xnu-work/libkern']
     sources = [
         device / 'package/Tb710fuCpuFreq.cpp',
+        device / 'package/Tb710fuRpmhXnu.cpp',
         device / 'package/Ipados27Services.cpp',
     ]
     objects = []
     for path in sources:
         obj = output / (path.stem + '.o')
         command = adapter.compile_command(cpp_record, path, obj, includes, [])
-        command = ['--target=arm64e-apple-ios27.0' if v.startswith('--target=') else v for v in command]
+        command = ['--target=arm64e-apple-ios27.0' if v.startswith('--target=') else v for v in command] + ['-Wno-missing-designated-field-initializers']
         result = subprocess.run(command, cwd=cpp_record['directory'], text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         (output / (path.stem + '.log')).write_text(result.stdout)
