@@ -109,20 +109,6 @@ struct NativeAdrenoClientTextView {
 };
 extern NativeAdrenoClientTextView native_adreno_client_text[8];
 
-/* Optional fb-gpu=1 presenter handoff: TB710FU keeps GopDisplay in GOP CPU-present mode (fb-gpu=0), where the presenter
- * itself returns NotReady / nullptr. The Adreno740 publish unit still requires these two symbols at static link. */
-IOReturn native_gop_handoff_call(uint32_t op, task_t task, const void *in, size_t inSize,
-                                 void *out, size_t outSize)
-{
-    (void)op; (void)task; (void)in; (void)inSize; (void)out; (void)outSize;
-    return kIOReturnNotReady;
-}
-
-IOMemoryDescriptor *native_gop_handoff_memory(void)
-{
-    return nullptr;
-}
-
 volatile uint32_t native_gpu_dcvs[15];
 
 // Optional UFS pipeline-cache export hook (NativeAdrenoPublish.cpp declares it
