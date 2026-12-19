@@ -2021,6 +2021,7 @@ IOReturn stagePublishGraphics()
     }
     accel->registerService();
     gAccelerator = accel;
+    (void)gAccelerator;
     __atomic_store_n(&gGpuIrqReady, 1u, __ATOMIC_RELEASE);
 
     unsigned dcvs = 1u;

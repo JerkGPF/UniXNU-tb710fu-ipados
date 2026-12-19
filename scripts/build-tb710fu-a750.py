@@ -124,7 +124,6 @@ def build_compile_cmd(record: dict, source: Path, dest: Path, includes: list, ex
         '-Wno-ms-bitfield-padding',
         '-Wno-overriding-option',
         '-Wno-missing-designated-field-initializers',
-        '-Wno-unused-but-set-global',
     ])
     if is_cpp:
         cmd.extend([
