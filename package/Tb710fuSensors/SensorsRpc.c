@@ -124,7 +124,7 @@ static void summary(SsrCore *c)
 static void release(SsrCore *c);
 
 /* The service stops for good: the stage, the reason. A session between the attach and the listening is released first (UPSTREAM). */
-static int stop(SsrCore *c, int32_t stage, int32_t error, const char *why)
+static int ssr_stop(SsrCore *c, int32_t stage, int32_t error, const char *why)
 {
     SntText t;
     c->status.stage = -stage;
@@ -923,7 +923,7 @@ static int serve_one(SsrCore *c)
     const Arg args[4] = {{kPrimIn, 16}, {kOutBlob, c->out_length}, {kPrimOut, 16}, {kInBlob, kInCapacity}};
     const int rc = invoke(c, 0, kHandleListener, SC(kMethodNext2, 2, 2), args, 0, &value);
     if (rc == InvokeLink) return 1;
-    if (rc) return stop(c, SsrStServing, rc, "next2 not sent");
+    if (rc) return ssr_stop(c, SsrStServing, rc, "next2 not sent");
     c->out_length = 0;
     if (value) {
         if (value == SSR_EINTERRUPTED) {          /* the DSP restarted the wait: its context is gone */
@@ -931,7 +931,7 @@ static int serve_one(SsrCore *c)
             c->result = -1;
             return 1;
         }
-        if (c->next_failures++) return stop(c, SsrStServing, value, "next2 failed twice");
+        if (c->next_failures++) return ssr_stop(c, SsrStServing, value, "next2 failed twice");
         begin(c, &t, "next2 failed");
         snt_kd(&t, "value", value);
         end(c);
@@ -1006,7 +1006,7 @@ static int32_t bring_up_stage(int phase) {return phase == PhaseInit ? SsrStListe
 void ssr_core_abort(SsrCore *c, const char *why)
 {
     if (c->phase == PhaseStopped) return;
-    stop(c, bring_up_stage(c->phase), InvokeTimeout, why);
+    ssr_stop(c, bring_up_stage(c->phase), InvokeTimeout, why);
 }
 
 /* The next framing to try after an init2 the DSP answered with an error: + META, then + CTX4, then + TID; 0 when none is left. */
@@ -1035,10 +1035,10 @@ static void forget_session(SsrCore *c)
 static int attach(SsrCore *c)
 {
     SntText t;
-    if (!c->cfg.shadow) return stop(c, SsrStSmmu, SSR_ENOMEMORY, "no normal memory for the DSP's calls (SsrConfig.shadow)");
+    if (!c->cfg.shadow) return ssr_stop(c, SsrStSmmu, SSR_ENOMEMORY, "no normal memory for the DSP's calls (SsrConfig.shadow)");
     if (!c->prepared) {
         const int error = c->ops->prepare ? c->ops->prepare(CTX) : 0;
-        if (error) return stop(c, SsrStSmmu, error, "the sensors PD's stream stays out of pass-through");
+        if (error) return ssr_stop(c, SsrStSmmu, error, "the sensors PD's stream stays out of pass-through");
         c->prepared = 1;
         c->status.stage = SsrStSmmu;
     }
@@ -1079,7 +1079,7 @@ static int attach(SsrCore *c)
         snt_kd(&t, "tries", c->tries);
         end(c);
     }
-    if (c->tries >= kAttachTries) return stop(c, SsrStAttach, rc ? rc : value, "the sensors PD never took the attach");
+    if (c->tries >= kAttachTries) return ssr_stop(c, SsrStAttach, rc ? rc : value, "the sensors PD never took the attach");
     return 1;
 }
 
@@ -1113,7 +1113,7 @@ static int open_listener(SsrCore *c)
     sar_read(error, a + kPrimOut + 16, kErrorLength);
     text_of(&t, error, kErrorLength);
     end(c);
-    if (c->tries >= kOpenTries) return stop(c, SsrStRegister, rc ? rc : value, "adsp_default_listener did not open");
+    if (c->tries >= kOpenTries) return ssr_stop(c, SsrStRegister, rc ? rc : value, "adsp_default_listener did not open");
     c->ops->wait(CTX, kRetryMs);
     return 1;
 }
@@ -1123,7 +1123,7 @@ static int register_listener(SsrCore *c)
     int32_t value = 0;
     const int rc = invoke(c, 0, c->listener_handle, SC(0, 0, 0), 0, kInvokeMs, &value);
     if (rc == InvokeLink) return 1;
-    if (rc || value) return stop(c, SsrStRegister, rc ? rc : value, "adsp_default_listener register failed");
+    if (rc || value) return ssr_stop(c, SsrStRegister, rc ? rc : value, "adsp_default_listener register failed");
     c->status.stage = SsrStRegister;
     c->phase = PhaseClose;
     return 1;
@@ -1163,7 +1163,7 @@ static int listener_init(SsrCore *c)
             snt_ks(&t, "frame", ssr_frame_name(next));
         }
         end(c);
-        if (!next) return stop(c, SsrStListen, rc ? rc : value, "adsp_listener init2 failed");
+        if (!next) return ssr_stop(c, SsrStListen, rc ? rc : value, "adsp_listener init2 failed");
         c->frame = next;
         c->status.frame = next;
         return 1;
@@ -1258,7 +1258,7 @@ int ssr_core_step(SsrCore *c)
         snt_kd(&t, "ms", (int64_t)(now(c) - c->attached_ms));
         snt_str(&t, " after the attach");
         end(c);
-        return stop(c, bring_up_stage(c->phase), InvokeTimeout, "the listener was not up within the deadline");
+        return ssr_stop(c, bring_up_stage(c->phase), InvokeTimeout, "the listener was not up within the deadline");
     }
     switch (c->phase) {
     case PhaseOpen: return open_listener(c);

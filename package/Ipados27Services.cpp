@@ -17,6 +17,12 @@ extern "C" void tb710fu_a750_prepare_firmware(void) __attribute__((weak_import))
 extern "C" void tb710fu_adsp_probe(void) __attribute__((weak_import));
 extern "C" void tb710fu_battery_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_battery_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuBattery.cpp") __attribute__((weak_import));
+extern "C" void tb710fu_otg_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuOtg.cpp") __attribute__((weak_import));
+extern "C" void tb710fu_otg_start(void) __attribute__((weak_import));
+extern "C" void tb710fu_audio_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuAudioService.cpp") __attribute__((weak_import));
+extern "C" void tb710fu_audio_start(void) __attribute__((weak_import));
+extern "C" void tb710fu_wifi_probe(void) __attribute__((weak_import));
+extern "C" void tb710fu_bluetooth_probe(void) __attribute__((weak_import));
 extern "C" void native_legacy_shell_report(void) __attribute__((weak_import));
 
 /* iPadOS 27 (24A446) swap request layout from scripts/legacy-display-24A446.json. */
@@ -121,30 +127,6 @@ int iokit_physical_descriptor_close_notify(void *md, void (*handler)(void *), vo
     return 46; /* KERN_NOT_SUPPORTED */
 }
 
-/* Optional OTG/display-port callbacks referenced weakly by the battery and ADSP archives.
- * This image does not link Tb710fuOtg; strong fallbacks keep the arm64e prelink free of
- * unresolved weak imports. The panel-percentage backlight API is provided by Tb710fuInput. */
-void tb710fu_otg_ucsi_update(int connected, int usb, int partner, uint32_t status)
-{
-    (void)connected;
-    (void)usb;
-    (void)partner;
-    (void)status;
-}
-
-void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uint8_t mux_ctrl,
-                               uint16_t svid, uint8_t pin_assignment,
-                               uint8_t hpd_state, uint8_t hpd_irq)
-{
-    (void)port;
-    (void)orientation;
-    (void)mux_ctrl;
-    (void)svid;
-    (void)pin_assignment;
-    (void)hpd_state;
-    (void)hpd_irq;
-}
-
 /* Optional macOS CDC display/driver/shell hooks referenced by CdcXnu.c.
  * On iPadOS 27, display bring-up runs via native_legacy_display_probe(). */
 void native_tb710fu_gop_display_start(void) {}
@@ -207,12 +189,6 @@ void tb710fu_input_type(const char *text)
 }
 #endif /* !XNU_TB710FU_INPUT */
 
-void tb710fu_wifi_cdc_command(const char *arg)
-{
-    (void)arg;
-    printf("TB710FU SHELL: wifi not linked in iPadOS 27 M1\n");
-}
-
 }  // extern "C"
 
 namespace {
@@ -238,13 +214,28 @@ extern "C" void native_tb710fu_ipados_services_start(void)
     if (tb710fu_battery_meta_init) {
         tb710fu_battery_meta_init();
     }
+    if (tb710fu_otg_meta_init) {
+        tb710fu_otg_meta_init();
+    }
+    if (tb710fu_audio_meta_init) {
+        tb710fu_audio_meta_init();
+    }
     const OSReturn metaStatus = OSMetaClass::postModLoad(metaHandle);
     if (metaStatus != kOSReturnSuccess) {
         printf("TB710FU iPadOS Services: postModLoad failed %x\n", metaStatus);
         return;
     }
+    if (tb710fu_wifi_probe) {
+        tb710fu_wifi_probe();
+    }
+    if (tb710fu_bluetooth_probe) {
+        tb710fu_bluetooth_probe();
+    }
     if (tb710fu_adsp_probe) {
         tb710fu_adsp_probe();
+    }
+    if (tb710fu_audio_start) {
+        tb710fu_audio_start();
     }
     if (tb710fu_battery_start) {
         tb710fu_battery_start();
@@ -255,10 +246,15 @@ extern "C" void native_tb710fu_ipados_services_start(void)
     if (tb710fu_sensors_start) {
         tb710fu_sensors_start();
     }
-    printf("TB710FU iPadOS Services: started (cpufreq=%d adsp=%d battery=%d input=%d sensors=%d a750=%d)\n",
+    if (tb710fu_otg_start) {
+        tb710fu_otg_start();
+    }
+    printf("TB710FU iPadOS Services: started (cpufreq=%d adsp=%d battery=%d input=%d sensors=%d otg=%d audio=%d wifi=%d bt=%d a750=%d)\n",
            tb710fu_cpufreq_start ? 1 : 0, tb710fu_adsp_probe ? 1 : 0,
            tb710fu_battery_start ? 1 : 0, tb710fu_input_start ? 1 : 0,
-           tb710fu_sensors_start ? 1 : 0, tb710fu_a750_prepare_firmware ? 1 : 0);
+           tb710fu_sensors_start ? 1 : 0, tb710fu_otg_start ? 1 : 0,
+           tb710fu_audio_start ? 1 : 0, tb710fu_wifi_probe ? 1 : 0,
+           tb710fu_bluetooth_probe ? 1 : 0, tb710fu_a750_prepare_firmware ? 1 : 0);
 }
 
 /* ---------------------------------------------------------------------------

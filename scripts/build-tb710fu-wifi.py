@@ -43,7 +43,7 @@ C_SOURCES = [PACKAGE / name for name in (
     'Tb710fuWcnPmu.c')]
 BSD_SOURCES = [PACKAGE / 'Tb710fuWifiFirmware.c']
 CPP_SOURCES = [PACKAGE / name for name in (
-    'Tb710fuWifiPcie.cpp', 'Tb710fuWifiDriver.cpp', 'Tb710fuWifiNet.cpp', 'Tb710fuWifiApple80211.cpp')]
+    'Tb710fuWifiPcie.cpp', 'Tb710fuWifiDriver.cpp', 'Tb710fuWifiApple80211.cpp')]
 HEADERS = [PACKAGE / name for name in (
     'Tb710fuWifiRegs.h', 'Tb710fuWifiBoard.h', 'Tb710fuWifiMhi.h', 'Tb710fuWifiManifest.h',
     'Tb710fuWifiProto.h', 'Tb710fuWifiFirmware.h', 'Tb710fuWifiPcie.h', 'Tb710fuWifiPcieTables.h',
@@ -95,7 +95,7 @@ def compile_command(record, source, output, includes, extra):
     if not output_seen:
         command.extend(['-o', str(output)])
     command = ['--target=' + TARGET if value.startswith('--target=') else value for value in command]
-    command += ['-Wall', '-Wextra', '-Werror', '-Wno-overriding-option', '-Wno-unused-parameter']
+    command += ['-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-overriding-option', '-Wno-unused-parameter']
     for include in includes:
         command += ['-I', str(include)]
     command += extra
@@ -132,6 +132,8 @@ def generate_slots(output):
         f'#define TB710FU_WIFI_MED_CREATE_VA {int(bindings["__ZN15IONetworkMedium6mediumEjyjjPKc"], 16):#x}ULL\n'
         f'#define TB710FU_WIFI_MED_ADD_VA {int(bindings["__ZN15IONetworkMedium9addMediumEP12OSDictionaryPKS_"], 16):#x}ULL\n'
         f'#define TB710FU_WIFI_PUB_MED_VA {int(bindings["__ZN19IONetworkController23publishMediumDictionaryEPK12OSDictionary"], 16):#x}ULL\n'
+        f'#define TB710FU_WIFI_SET_SEL_MED_VA {int(bindings["__ZN19IONetworkController17setSelectedMediumEPK15IONetworkMedium"], 16):#x}ULL\n'
+        f'#define TB710FU_WIFI_SET_CUR_MED_VA {int(bindings["__ZN19IONetworkController16setCurrentMediumEPK15IONetworkMedium"], 16):#x}ULL\n'
     )
     return path
 
@@ -202,11 +204,11 @@ def build_ath12k(module, out_dir, target):
     clang = subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()
     resource = subprocess.run([clang, '-print-resource-dir'], check=True, capture_output=True, text=True).stdout.strip() + '/include'
     flags = [
-        '-target', TARGET, '-mkernel', '-O2', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common',
+        '-target', TARGET, '-mkernel', '-Os', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common',
         '-fno-strict-aliasing', '-fwrapv', '-fno-stack-protector', '-Wno-incompatible-pointer-types',
         '-Wno-error', '-fno-delete-null-pointer-checks', '-mgeneral-regs-only', '-momit-leaf-frame-pointer',
         '-std=gnu11', '-w',
-        '-DCONFIG_ATH12K_DEBUG', '-DCONFIG_CFG80211=1', '-DCONFIG_MAC80211=1',
+        '-DCONFIG_CFG80211=1', '-DCONFIG_MAC80211=1',
         '-DCONFIG_MAC80211_STA_HASH_MAX_SIZE=0', '-DCONFIG_MAC80211_RC_DEFAULT=""',
         '-nostdinc', '-isystem', str(module / 'shim/libc'), '-isystem', resource, '-include', 'lx_pci.h',
         '-I', str(module / 'shim/include'), '-I', str(module / 'include'),
@@ -334,13 +336,14 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     archive = OUT / 'libTb710fuWifi.a'
     archive.unlink(missing_ok=True)
-    slots = generate_slots(OUT)
     objects, commands = [], {}
+    xnu = tree / '.cache/xnu-work'
     includes = [PACKAGE, OUT,
                 # Tb710fuWcnPmu.c reuses CdcQcomRpmh.h, the RPMH transaction helper the USB
                 # CDC transport already drives its own rails with on this board.
                 DEVICE / 'package/Tb710fuUsbCdc',
-                DEVICE / 'drivers/Ath12kWifi/include']
+                DEVICE / 'drivers/Ath12kWifi/include',
+                xnu / 'osfmk', xnu / 'libkern', xnu / 'bsd']
 
     for source in C_SOURCES + BSD_SOURCES:
         output = OUT / (source.stem + '.o')
@@ -361,7 +364,7 @@ def main():
         output = OUT / (source.stem + '.o')
         command = adapter.compile_command(cpp_record, source, output, includes, [])
         command = ['--target=' + TARGET if value.startswith('--target=') else value for value in command]
-        command += ['-DXNU_TARGET_OS_OSX=1', '-Wno-unused-parameter', '-Wno-implicit-fallthrough',
+        command += ['-Wno-unused-parameter', '-Wno-implicit-fallthrough',
                     '-Wno-missing-designated-field-initializers', '-Wno-sign-compare',
                     '-Wno-missing-field-initializers', '-Wno-unused-function']
         commands[source.name] = command
@@ -371,14 +374,8 @@ def main():
         if result.returncode:
             raise SystemExit(f'{source.name}:\nCMD: {" ".join(command)}\n'
                              f'RECORD: {cpp_record["arguments"]}\n{result.stdout[-6000:]}')
-        if source.name == 'Tb710fuWifiNet.cpp':
-            late = OUT / (source.stem + '.late.o')
-            defer_constructor(output, late, '__GLOBAL__sub_I_Tb710fuWifiNet.cpp')
-            target.check_object(late.read_bytes(), late.name)
-            objects.append(late)
-        else:
-            target.check_object(output.read_bytes(), source.name)
-            objects.append(output)
+        target.check_object(output.read_bytes(), source.name)
+        objects.append(output)
 
     ath12k_objs = build_ath12k(DEVICE / 'drivers/Ath12kWifi', OUT / 'ath12k', target)
     objects.extend(ath12k_objs)
@@ -390,7 +387,7 @@ def main():
         'archive_sha256': digest,
         'framework_revision': revision,
         'objects': {obj.name: sha(obj) for obj in objects},
-        'sources': {reported(path): sha(path) for path in C_SOURCES + BSD_SOURCES + CPP_SOURCES + HEADERS + [slots]},
+        'sources': {reported(path): sha(path) for path in C_SOURCES + BSD_SOURCES + CPP_SOURCES + HEADERS},
         'compile_commands_sha256': {name: hashlib.sha256(json.dumps(cmd).encode()).hexdigest()
                                     for name, cmd in commands.items()},
         'provenance': 'package/Tb710fuWifi/Tb710fuWifiRegs.h header; DTS sm8650-lenovo-tb710fu.dts/sm8650.dtsi; '

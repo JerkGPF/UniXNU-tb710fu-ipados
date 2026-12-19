@@ -27,7 +27,9 @@ for a network selection from wifid. Owner teardown releases its interface.
 `userspace/driver_sheng.c` connects the original supplicant SME/WPA state
 machine to this endpoint. Settings supplies profiles through ADD/SET/
 SELECT_NETWORK. The active profile lives in RAM; saved credentials come
-from the OS. Supported profiles are open and WPA2-PSK with PMF.
+from the OS. Supported profiles are open and WPA2-PSK with optional PMF.
+On mixed WPA/WPA2 access points, the station selects RSN with CCMP
+unicast. TKIP is accepted only for group keys when advertised by the radio.
 
 Each accepted join has a 30-second deadline. Cancellation completes a
 pending request once; success follows port authorization. Association RSSI

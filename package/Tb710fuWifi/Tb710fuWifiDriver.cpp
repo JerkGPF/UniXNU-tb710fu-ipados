@@ -9,7 +9,9 @@
  * 4  HTC/WMI ready: same gate as 3 (HTC needs the WMI pipe assignment the firmware publishes).
  * 5  attaches the dormant Tb710fuWifiNet IOEthernetController (link stays down until 3/4 are real).
  *
- * A failure records the stage it reached and a negative code in native_tb710fu_wifi_stats; the thread never spins.
+ * A failure records the stage it reached and a negative code in native_tb710fu_wifi_stats; the thread never spins: while
+ * the module reports work it is called straight back, and while idle it sleeps in graded steps (1 ms before READY, 10 ms
+ * unassociated, 5 ms associated) that sheng_wifi_wake() and the control channel's wake hook cut short.
  * Provenance: stage ordering, boot-arg style and stats/log layout follow package/Tb710fuAdsp/Tb710fuAdsp.cpp; the chip
  * power-up recipe is WifiProbe.cpp's chipPowerUp (ath12k_pci_power_up). */
 
@@ -17,7 +19,9 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/task.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSData.h>
@@ -45,9 +49,12 @@ extern "C" void tb710fu_wifi_net_start_mac(const uint8_t mac[6]);
 extern "C" void tb710fu_wifi_net_set_link(int up, uint64_t baud);
 extern "C" void tb710fu_wifi_net_rx(const uint8_t *eth, size_t len);
 extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);
+extern "C" void sheng_wifi_system_power(bool awake);
 extern "C" void _disable_preemption(void);
 extern "C" void _enable_preemption(void);
 extern "C" vm_offset_t tb710fu_cdc_smmu_va(void) __attribute__((weak_import));
+extern "C" int tb710fu_cdc_smmu_settled(void) __attribute__((weak_import));
+extern "C" IOLock *tb710fu_apps_smmu_lock(void) __attribute__((weak_import));
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 /* Same public layout as the other TB710FU drivers, so the merge only adds a weak call. */
@@ -1031,11 +1038,23 @@ void onScanDone(void)
     }
 }
 
+/* Defined further down, next to the idle-pacing state they share (gWifiIdleEvent
+ * and the gScanRetry* fields are declared with the control-channel globals, so
+ * these bodies have to live below that block). Declared here because
+ * onConnectDone() is defined above them and resets the scan ladder. */
+void wifiIdleWake(void);
+void wifiScanBackoffReset(void);
+static void wifiScanBackoffArm(uint64_t now);
+int sendCtrlRequest(unsigned op);
+
 void onConnectDone(int result)
 {
     printf("TB710FU Wifi: connect_done result=%d\n", result);
     if (result == NW_RES_OK) {
         tb710fu_wifi_net_set_link(1, 300000000ULL);
+        /* Associated: stop the unassociated scan retry from drifting upward, so
+         * a later disconnect starts again at the 2 s floor. */
+        wifiScanBackoffReset();
     } else {
         tb710fu_wifi_net_set_link(0, 0);
     }
@@ -1045,6 +1064,11 @@ void onLinkLost(int reason)
 {
     printf("TB710FU Wifi: link_lost reason=%d\n", reason);
     tb710fu_wifi_net_set_link(0, 0);
+    /* The station is unassociated again, so the scan ladder has to restart at
+     * its floor. Without this the module keeps whatever window it had drifted
+     * to (up to 30 s) and a reconnect after a drop waits that long for the
+     * first scan that could find the AP. */
+    wifiScanBackoffReset();
 }
 
 void onRx(const uint8_t *eth, size_t len)
@@ -1077,66 +1101,43 @@ bool setupSmmuArena32(uint32_t *bankOut)
     const uint32_t ps = (idr2 >> 4) & 0xfu;
     printf("TB710FU Wifi: smmu va=%p scr0=%08x groups=%u banks=%u pages=%u ps=%u\n",
            ctx, scr0, groups, banks, pages, ps);
-    IOSleep(30);
     if ((scr0 & 1u) || !groups || !banks || ps > 5u || (pages + banks) * 4096u > TB710FU_WIFI_SMMU_BYTES) {
         return false;
     }
 
-    /* Find a free SMR group (or reuse an existing 0x1401 group) and a free context bank (scanning down). */
-    unsigned freeGroup = groups;
-    bool reuseGroup = false;
-    bool bankUsed[128] = {};
-    for (unsigned g = 0; g < groups; ++g) {
-        const uint32_t smr = smmuRead(ctx, 0x800u + 4u * g);
-        if (!(smr & (1u << 31))) {
-            if (freeGroup == groups) {
-                freeGroup = g;
-            }
-            continue;
-        }
-        const uint32_t s2cr = smmuRead(ctx, 0xc00u + 4u * g);
-        if (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xffu) < 128u) {
-            bankUsed[s2cr & 0xffu] = true;
-        }
-        if ((smr & 0x7fffffffu) == TB710FU_WIFI_ENDPOINT_SID) {
-            freeGroup = g;
-            reuseGroup = true;
-        }
-    }
-    if (freeGroup >= groups) {
-        printf("TB710FU Wifi: smmu no free SMR group\n");
-        return false;
-    }
-    unsigned bank = 0;
-    for (unsigned cand = (banks > 1u ? banks - 1u : 0u); cand >= 1u; --cand) {
-        if (cand == 4u || bankUsed[cand]) {
-            continue;
-        }
-        const uint32_t sctlr = smmuRead(ctx, (pages + cand) * 4096u);
-        if (sctlr & 1u) {
-            continue;
-        }
-        bank = cand;
-        break;
-    }
-    if (!bank) {
-        printf("TB710FU Wifi: smmu no free context bank\n");
-        return false;
-    }
-
     /* Allocate 3-level ARMv8 4 KiB page tables + 64 MiB Normal-NC (non-contiguous) DMA arena
-     * mapped at 32-bit IOVA 0x98000000..0x9bffffff (matching SM8650 caihong PadWifiDma.inc). */
+     * mapped at 32-bit IOVA 0x98000000..0x9bffffff (matching SM8650 caihong PadWifiDma.inc).
+     * Do this before taking apps_smmu_lock so memory allocation never stalls other SMMU clients. */
     constexpr unsigned kLeaves = (unsigned)(kWifiArenaBytes >> 21);
     constexpr size_t kTableBytes = (2u + kLeaves) * 4096u;
     const IOOptionBits baseOpts = (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryMapperNone;
-    IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions(
-        kernel_task, baseOpts, kTableBytes, 16384u);
-    IOBufferMemoryDescriptor *arena = IOBufferMemoryDescriptor::inTaskWithOptions(
-        kernel_task, baseOpts | (IOOptionBits)kIOMapWriteCombineCache, kWifiArenaBytes, 16384u);
-    if (!tables || !arena || tables->prepare() != kIOReturnSuccess || arena->prepare() != kIOReturnSuccess) {
-        printf("TB710FU Wifi: smmu tables/arena alloc failed\n");
-        if (tables) tables->release();
-        if (arena) arena->release();
+    IOBufferMemoryDescriptor *tables = nullptr;
+    IOBufferMemoryDescriptor *arena = nullptr;
+    for (unsigned attempt = 0; attempt < 4u; ++attempt) {
+        if (!tables) {
+            tables = IOBufferMemoryDescriptor::inTaskWithOptions(
+                kernel_task, baseOpts, kTableBytes, 4096u);
+            if (tables && tables->prepare() != kIOReturnSuccess) {
+                tables->release();
+                tables = nullptr;
+            }
+        }
+        if (tables && !arena) {
+            arena = IOBufferMemoryDescriptor::inTaskWithOptions(
+                kernel_task, baseOpts | (IOOptionBits)kIOMapWriteCombineCache, kWifiArenaBytes, 4096u);
+            if (arena && arena->prepare() != kIOReturnSuccess) {
+                arena->release();
+                arena = nullptr;
+            }
+        }
+        if (tables && arena) break;
+        if (attempt + 1u < 4u) IOSleep(250u);
+    }
+    if (!tables || !arena) {
+        printf("TB710FU Wifi: smmu tables/arena alloc failed (tables=%d arena=%d)\n",
+               tables != nullptr, arena != nullptr);
+        if (tables) { tables->complete(); tables->release(); }
+        if (arena) { arena->complete(); arena->release(); }
         return false;
     }
     auto *words = static_cast<uint64_t *>(tables->getBytesNoCopy());
@@ -1182,6 +1183,54 @@ bool setupSmmuArena32(uint32_t *bankOut)
     }
     cleanToPoc(words, kTableBytes);
 
+    /* Atomically pick an unused SMR group + context bank and bind SID 0x1401 under apps_smmu_lock
+     * so concurrent Audio/Iris/Sensors/Camera probes cannot claim the same bank. */
+    IOLock *smmuLock = tb710fu_apps_smmu_lock ? tb710fu_apps_smmu_lock() : nullptr;
+    if (smmuLock) IOLockLock(smmuLock);
+
+    unsigned freeGroup = groups;
+    bool reuseGroup = false;
+    bool bankUsed[128] = {};
+    for (unsigned g = 0; g < groups; ++g) {
+        const uint32_t smr = smmuRead(ctx, 0x800u + 4u * g);
+        if (!(smr & (1u << 31))) {
+            if (freeGroup == groups) {
+                freeGroup = g;
+            }
+            continue;
+        }
+        const uint32_t s2cr = smmuRead(ctx, 0xc00u + 4u * g);
+        if (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xffu) < 128u) {
+            bankUsed[s2cr & 0xffu] = true;
+        }
+        if ((smr & 0x7fffffffu) == TB710FU_WIFI_ENDPOINT_SID) {
+            freeGroup = g;
+            reuseGroup = true;
+        }
+    }
+    if (freeGroup >= groups) {
+        if (smmuLock) IOLockUnlock(smmuLock);
+        printf("TB710FU Wifi: smmu no free SMR group\n");
+        return false;
+    }
+    unsigned bank = 0;
+    for (unsigned cand = (banks > 1u ? banks - 1u : 0u); cand >= 1u; --cand) {
+        if (cand == 4u || bankUsed[cand]) {
+            continue;
+        }
+        const uint32_t sctlr = smmuRead(ctx, (pages + cand) * 4096u);
+        if (sctlr & 1u) {
+            continue;
+        }
+        bank = cand;
+        break;
+    }
+    if (!bank) {
+        if (smmuLock) IOLockUnlock(smmuLock);
+        printf("TB710FU Wifi: smmu no free context bank\n");
+        return false;
+    }
+
     /* Program Stage-1 4 KiB context bank and bind SID 0x1401. */
     const uint32_t cb = (pages + bank) * 4096u;
     smmuWrite(ctx, cb + 0x00u, 0u);
@@ -1201,6 +1250,8 @@ bool setupSmmuArena32(uint32_t *bankOut)
     __asm__ volatile("dsb sy\n\tisb" ::: "memory");
     smmuWrite(ctx, 0xc00u + 4u * freeGroup, bank); /* S2CR: translate via bank */
     smmuWrite(ctx, 0x800u + 4u * freeGroup, (1u << 31) | TB710FU_WIFI_ENDPOINT_SID);
+    const uint32_t sctlrRead = smmuRead(ctx, cb + 0x00u);
+    if (smmuLock) IOLockUnlock(smmuLock);
 
     auto *blocks = static_cast<WifiArena::Block *>(IOMallocData(kArenaBlocks * sizeof(WifiArena::Block)));
     if (!blocks) {
@@ -1220,7 +1271,7 @@ bool setupSmmuArena32(uint32_t *bankOut)
     *bankOut = bank;
     printf("TB710FU Wifi: SMMU Stage-1 64 MiB OK group=%u(reuse=%u) bank=%u iova=0x%08x root=%llx sctlr=%08x\n",
            freeGroup, (unsigned)reuseGroup, bank, kWifiIovaBase,
-           (unsigned long long)root, smmuRead(ctx, cb + 0x00u));
+           (unsigned long long)root, sctlrRead);
     return true;
 }
 
@@ -1237,6 +1288,136 @@ uint64_t gCtrlSession = 0;
 uint64_t gCtrlGen = 0;
 uint32_t gCtrlSeq = 1;
 bool gCtrlScanQueued = false;
+
+/* Idle pacing. The work loop below used to call IOSleep(1) whenever the module
+ * reported nothing pending, which is ~1000 wakeups/s on an idle radio for no
+ * reason: pPoll() already runs at the top of every iteration and the DBI MSI
+ * status word is sticky until it clears it, so a longer sleep cannot lose a
+ * vector. This event word lets a waker (sheng_wifi_wake / ctrlWake) end the
+ * sleep early so frame and control latency stay where they were. */
+static uint64_t gWifiIdleEvent = 0;
+
+/* Unassociated scan retry. Without a link there is nothing to poll for, so the
+ * driver re-asks for a scan; the window doubles 2s -> 4s -> ... -> 30s so a
+ * radio that cannot find an AP stops waking the module every couple of seconds.
+ * Everything resets as soon as the station associates.
+ *
+ * Arming happens on the control work thread (ctrlSend -> INFO reply) while the
+ * deadline is consumed on the work-loop thread, so the three fields are touched
+ * with relaxed atomics: they are independent scalars, the worst a racy snapshot
+ * can do is shift one retry by a window, and none of them is a lock. */
+static uint32_t gScanRetryArmed = 0;
+static uint64_t gScanRetryAtMs = 0;
+static uint32_t gScanRetryMs = 0;
+static const uint32_t kWifiScanBackoffMinMs = 2000;
+static const uint32_t kWifiScanBackoffMaxMs = 30000;
+
+/* Wake the work loop out of its bounded idle sleep. Safe from any context that
+ * may call thread_wakeup (the control channel and Apple80211's tx path both do);
+ * no lock is taken, the event word is only used as an address. */
+void wifiIdleWake(void)
+{
+    __atomic_fetch_add(&gWifiIdleEvent, 1ull, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gWifiIdleEvent);
+}
+
+/* Bounded sleep for the work loop: block until woken or until `ms` elapses.
+ * Replaces the unconditional IOSleep(1) so an idle radio stops waking ~1000
+ * times per second. The timeout (not a wake) is the normal exit, so a missed
+ * wakeup can only ever cost latency, never a stuck thread. */
+static void wifiIdleWait(uint32_t ms)
+{
+    if (!ms) return;
+    /* Take the ticket before asserting the wait so a waker that runs in between
+     * leaves the counter changed and we fall through instead of sleeping. */
+    const uint64_t ticket = __atomic_load_n(&gWifiIdleEvent, __ATOMIC_ACQUIRE);
+    const wait_result_t asserted =
+        assert_wait_timeout((event_t)&gWifiIdleEvent, THREAD_UNINT, ms, kMillisecondScale);
+    if (asserted != THREAD_WAITING) return;
+    if (__atomic_load_n(&gWifiIdleEvent, __ATOMIC_ACQUIRE) != ticket) {
+        clear_wait(current_thread(), THREAD_AWAKENED);
+        return;
+    }
+    thread_block(THREAD_CONTINUE_NULL);
+}
+
+void wifiScanBackoffReset(void)
+{
+    __atomic_store_n(&gScanRetryArmed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gScanRetryAtMs, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&gScanRetryMs, 0u, __ATOMIC_RELEASE);
+}
+
+/* Start the retry window for the scan that was just queued. `now` is the
+ * caller's pNow() value; the first retry lands one minimum window later. */
+static void wifiScanBackoffArm(uint64_t now)
+{
+    uint32_t window = __atomic_load_n(&gScanRetryMs, __ATOMIC_ACQUIRE);
+    if (!window) window = kWifiScanBackoffMinMs;
+    __atomic_store_n(&gScanRetryAtMs, now + window, __ATOMIC_RELEASE);
+    __atomic_store_n(&gScanRetryArmed, 1u, __ATOMIC_RELEASE);
+}
+
+/* Retry the automatic scan once the backoff window has elapsed, but only while
+ * the station is genuinely unassociated and the internal session still owns the
+ * control channel. Once userspace takes the channel over, or the station
+ * associates, the timer disarms and this costs nothing.
+ *
+ * The window only grows while the radio sees no networks at all. The test is
+ * "does the current snapshot hold any BSS", read through nw_wifi_bss_count()
+ * (nw_mainline.c:261, which takes boundary_lock) rather than by comparing sizes
+ * across scans: scan_snapshot() rebuilds the list from scratch every time, so
+ * the count can grow, shrink or drop to zero between two scans and a "larger
+ * than last time" test keeps doubling the window on a radio that is plainly
+ * finding networks. Seeing anything in range pins the ladder to its 2 s floor;
+ * only an empty snapshot lets it climb to the 30 s cap. Nothing here writes the
+ * cache. */
+static int wifiScanRetryDue(uint64_t now)
+{
+    if (!__atomic_load_n(&gScanRetryArmed, __ATOMIC_ACQUIRE)) return 0;
+    if (now < __atomic_load_n(&gScanRetryAtMs, __ATOMIC_ACQUIRE)) return 0;
+    if (!__atomic_load_n(&gCtrlSession, __ATOMIC_ACQUIRE)) {
+        /* unixnu-wpa_supplicant owns the channel and drives its own scans. */
+        __atomic_store_n(&gScanRetryArmed, 0u, __ATOMIC_RELEASE);
+        return 0;
+    }
+    struct nw_wifi_status st = {};
+    nw_wifi_status_get(&st);
+    if (st.state >= NW_STA_AUTH) {
+        /* Associated (or mid-handshake): stop rescanning, the link handles it. */
+        __atomic_store_n(&gScanRetryArmed, 0u, __ATOMIC_RELEASE);
+        return 0;
+    }
+    uint32_t window = __atomic_load_n(&gScanRetryMs, __ATOMIC_ACQUIRE);
+    if (!window) window = kWifiScanBackoffMinMs;
+    if (st.state == NW_STA_SCANNING) {
+        /* A scan is already running; pushing the deadline out (rather than
+         * retrying every loop) keeps this from becoming a busy retry. */
+        __atomic_store_n(&gScanRetryAtMs, now + window, __ATOMIC_RELEASE);
+        return 0;
+    }
+    /* Once the initial boot scan has populated the BSS list, stop firing
+     * unsolicited 2 s background scans: macOS airportd (via Apple80211) owns
+     * subsequent scans and joins, and an unrequested full-channel scan here
+     * blocks airportd's join for ~1 s while the radio is off-channel. */
+    if (nw_wifi_bss_count() > 0) {
+        __atomic_store_n(&gScanRetryArmed, 0u, __ATOMIC_RELEASE);
+        return 0;
+    }
+    const int rc = sendCtrlRequest(NW_CONTROL_SCAN);
+    if (rc != NW_CONTROL_OK) {
+        /* Could not even queue the request: drop back to the floor so a
+         * transient control-channel failure cannot stretch the window. */
+        window = kWifiScanBackoffMinMs;
+    } else {
+        window = window * 2u;
+        if (window > kWifiScanBackoffMaxMs) window = kWifiScanBackoffMaxMs;
+    }
+    __atomic_store_n(&gScanRetryMs, window, __ATOMIC_RELEASE);
+    __atomic_store_n(&gScanRetryAtMs, now + window, __ATOMIC_RELEASE);
+    printf("TB710FU Wifi: scan retry rc=%d next=%ums\n", rc, (unsigned)window);
+    return rc == NW_CONTROL_OK;
+}
 
 errno_t controlError(int status)
 {
@@ -1290,6 +1471,23 @@ errno_t controlDisconnect(kern_ctl_ref, uint32_t, void *information)
     printf("TB710FU Wifi: kern_control client disconnected sess=%llu\n",
            (unsigned long long)owner->session);
     IOFreeData(owner, sizeof(*owner));
+    /* Take the control channel back. controlConnect() handed it to userspace and
+     * cleared the internal session; if nothing re-attaches one, gCtrlSession stays
+     * zero for the rest of the boot and the module never scans again - the
+     * automatic scan is driven through the internal session, and every caller
+     * guards on it. Re-attach, then clear the one-shot latch so the INFO reply
+     * queues a fresh scan and re-arms the retry ladder. */
+    uint64_t resumed = 0;
+    const int status = nw_wifi_control_attach(&resumed);
+    if (status == NW_CONTROL_OK) {
+        __atomic_store_n(&gCtrlSession, resumed, __ATOMIC_RELEASE);
+        gCtrlScanQueued = false;
+        const int info = sendCtrlRequest(NW_CONTROL_INFO);
+        printf("TB710FU Wifi: control channel reclaimed sess=%llu info rc=%d\n",
+               (unsigned long long)resumed, info);
+    } else {
+        printf("TB710FU Wifi: control channel reclaim failed rc=%d\n", status);
+    }
     return 0;
 }
 
@@ -1385,6 +1583,11 @@ int ctrlSend(void *, uint64_t session, const void *bytes, size_t length)
             if (view.header.status == NW_CONTROL_OK && !gCtrlScanQueued) {
                 gCtrlScanQueued = true;
                 const int src = sendCtrlRequest(NW_CONTROL_SCAN);
+                /* Arm the unassociated retry window. The first scan is immediate;
+                 * if it finds nothing the work loop re-asks after 2 s, then 4 s,
+                 * and so on up to 30 s, instead of the module being poked at the
+                 * full polling rate forever. */
+                if (src == NW_CONTROL_OK) wifiScanBackoffArm(pNow());
                 printf("TB710FU Wifi: ctrl SCAN queued rc=%d\n", src);
             }
         } else if (view.header.kind == NW_CONTROL_REPLY && view.header.operation == NW_CONTROL_SCAN) {
@@ -1398,7 +1601,10 @@ int ctrlSend(void *, uint64_t session, const void *bytes, size_t length)
     }
     return NW_CONTROL_SEND_OK;
 }
-void ctrlWake(void *) {}
+/* The control channel asks for attention (a reply arrived, or a send buffer
+ * became writable). Previously this was a no-op and the loop only noticed on its
+ * next 1 ms tick; now it ends the bounded idle sleep immediately. */
+void ctrlWake(void *) { wifiIdleWake(); }
 
 int controlStart(void)
 {
@@ -1420,15 +1626,49 @@ int controlStart(void)
     return result;
 }
 
+// Odd generations request standby. The generation avoids reusing an
+// acknowledgement if another sleep starts before the worker sees the wake.
+static uint32_t gSleepGeneration;
+static uint32_t gSleepAck;
+
+IOReturn wifiSleepNotice(void *, void *, natural_t message, IOService *, void *, vm_size_t)
+{
+    const bool sleep = message == kIOMessageSystemWillSleep;
+    if (!sleep && message != kIOMessageSystemWillPowerOn &&
+        message != kIOMessageSystemHasPoweredOn && message != kIOMessageSystemWillNotSleep)
+        return kIOReturnSuccess;
+
+    uint32_t previous = __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE);
+    while ((previous & 1u) != (uint32_t)sleep) {
+        if (__atomic_compare_exchange_n(&gSleepGeneration, &previous, previous + 1u,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            wifiIdleWake();
+            break;
+        }
+    }
+    if (sleep) {
+        const uint32_t request = previous | 1u;
+        for (unsigned waited = 0; waited < 2000u; waited += 10u) {
+            if (__atomic_load_n(&gSleepAck, __ATOMIC_ACQUIRE) == request ||
+                __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) != request)
+                return kIOReturnSuccess;
+            IOSleep(10);
+        }
+        printf("TB710FU Wifi: standby worker timeout\n");
+    }
+    return kIOReturnSuccess;
+}
+
 int stageAth12k(uint32_t mode)
 {
-    /* Wait 6 s so USB CDC (COM5) is always enumerated and streaming live logs before
-     * Ath12kWifi touches SMMU/DBI/BAR0. */
-    printf("TB710FU Wifi: stageAth12k waiting 6s for CDC console\n");
-    IOSleep(6000);
+    /* Wait only until USB CDC finishes claiming its SMMU bank (typically <200 ms) instead of a fixed 6 s stall. */
+    if (tb710fu_cdc_smmu_settled) {
+        for (unsigned waited = 0; !tb710fu_cdc_smmu_settled() && waited < 2000u; waited += 20u) {
+            IOSleep(20);
+        }
+    }
     printf("TB710FU Wifi: stageAth12k step smmu+arena (bar=%p cfg=%p dbi=%p)\n",
            (void *)gWifi.pci.bar, (void *)gWifi.pci.cfg, (void *)gWifi.pci.dbi);
-    IOSleep(50);
     /* Clear PCI Bus Master while programming apps_smmu (matching SM8650 caihong PadWifiDma.inc). */
     const uint32_t cmdBefore = tb710fu_wifi_pcie_cfg_read(&gWifi.pci, TB710FU_WIFI_PCI_COMMAND);
     tb710fu_wifi_pcie_cfg_write(&gWifi.pci, TB710FU_WIFI_PCI_COMMAND, cmdBefore & ~TB710FU_WIFI_PCI_COMMAND_BUS_MASTER);
@@ -1440,15 +1680,12 @@ int stageAth12k(uint32_t mode)
     native_tb710fu_wifi_stats[11] = (int32_t)smmuBank;
     tb710fu_wifi_pcie_cfg_write(&gWifi.pci, TB710FU_WIFI_PCI_COMMAND,
                                 cmdBefore | TB710FU_WIFI_PCI_COMMAND_MEM_EN | TB710FU_WIFI_PCI_COMMAND_BUS_MASTER);
-    printf("TB710FU Wifi: stageAth12k step caps\n");
-    IOSleep(50);
     if (!findPciCaps()) {
         logText("PCIe/MSI capabilities not found");
         return WIFI_ERR_MHI;
     }
     printf("TB710FU Wifi: stageAth12k step imsi pcieCap=0x%x msiCap=0x%x bar=%p size=0x%x\n",
            gPcieCap, gMsiCap, (void *)gWifi.pci.bar, (unsigned)gWifi.pci.bar0_size);
-    IOSleep(50);
     /* Configure DesignWare iMSI receiver on PCIe0 root port to capture endpoint MSI writes to page 0. */
     if (gWifi.pci.dbi) {
         gWifi.pci.dbi[kDbiMsiAddrLo >> 2] = (uint32_t)gArena.iova;
@@ -1458,7 +1695,6 @@ int stageAth12k(uint32_t mode)
         __asm__ volatile("dsb sy" ::: "memory");
     }
     printf("TB710FU Wifi: stageAth12k step nw_wifi_start\n");
-    IOSleep(50);
 
     static const struct lx_platform plat = {
         pNow, pSleep, pPoll, pLog, pHalt, hAlloc, hFree,
@@ -1498,10 +1734,25 @@ int stageAth12k(uint32_t mode)
     }
     gAth12kActive = true;
     native_tb710fu_wifi_stats[0] = 3;
+    if (!registerSleepWakeInterest(wifiSleepNotice, nullptr, nullptr))
+        printf("TB710FU Wifi: sleep notification registration failed\n");
 
     bool readyLogged = false;
     uint64_t nextReport = pNow() + 15000ull;
     for (;;) {
+        const uint32_t request = __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE);
+        if (request & 1u) {
+            sheng_wifi_system_power(false);
+            printf("TB710FU Wifi: standby radio parked generation=%u\n", request);
+            __atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) == request)
+                wifiIdleWait(100);
+            if (!(__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) & 1u)) {
+                sheng_wifi_system_power(true);
+                printf("TB710FU Wifi: standby worker resumed generation=%u\n", request);
+            }
+            continue;
+        }
         const int busy = nw_wifi_step();
         if (!readyLogged && nw_wifi_stats.stage >= 4) {
             readyLogged = true;
@@ -1522,6 +1773,10 @@ int stageAth12k(uint32_t mode)
                    arc, (unsigned long long)gCtrlSession, irc);
         }
         const uint64_t now = pNow();
+        /* Unassociated scan retry, rate-limited by wifiScanRetryDue(). It is a
+         * no-op until the first scan has been armed, and it disarms itself as
+         * soon as the station associates or userspace takes the channel. */
+        (void)wifiScanRetryDue(now);
         if (now >= nextReport) {
             nextReport = now + 30000ull;
             struct nw_wifi_status st = {};
@@ -1532,8 +1787,43 @@ int stageAth12k(uint32_t mode)
                    gArena.used >> 10, gArena.bytes >> 10);
         }
         if (!busy) {
-            IOSleep(1);
+            /* Idle sleep instead of the old IOSleep(1). Nothing here depends on
+             * the module being poked every millisecond: pPoll() harvests the DBI
+             * MSI status word on every iteration and that word stays sticky until
+             * pPoll() clears it, so a longer sleep cannot lose a vector - it only
+             * delays noticing one, and wifiIdleWake() cuts the sleep short as soon
+             * as a frame, a control reply, or Apple80211 asks for the thread. */
+            uint32_t waitMs = 10;
+            struct nw_wifi_status idle = {};
+            nw_wifi_status_get(&idle);
+            /* Associated: a frame can arrive at any moment and nothing else
+             * wakes this thread, so keep the bound short enough to stay under a
+             * display frame; unassociated there is nothing to receive and the
+             * scan retry is measured in seconds. */
+            if (idle.state >= NW_STA_AUTH) waitMs = 5;
+            /* Before the module reports READY (stage 4) it is still loading
+             * firmware and bringing up MHI, where the module's own timeouts are
+             * measured in milliseconds. Keep that phase at the old 1 ms cadence
+             * so this change cannot perturb bring-up at all; only a brought-up,
+             * idle radio gets the longer sleeps.
+             *
+             * nw_wifi_wait_ms() is deliberately NOT consulted here. The board
+             * starts the shim in polling mode (nw_wifi_irq_mode(0) above), and
+             * lx_next_wait_ms() ends with `return g_irq_polling && maximum > 1 ?
+             * 1 : maximum;` (drivers/Ath12kWifi/shim/src/lx_rt.c:350), so the
+             * module's own hint is pinned at 1 ms for as long as polling mode is
+             * on. Feeding it back in would silently restore the 1000 Hz tick this
+             * change exists to remove. The tiers above are the bound instead; the
+             * shim re-raises polling-mode IRQs on every millisecond tick of
+             * lx_pump(), so a longer board sleep coalesces those raises rather
+             * than losing them. */
+            if (nw_wifi_stats.stage < 4) waitMs = 1;
+            /* Never spin faster than the old IOSleep(1) cadence. */
+            if (!waitMs) waitMs = 1;
+            wifiIdleWait(waitMs);
         }
+        /* busy: fall straight through to the next iteration, exactly as before -
+         * the module asked to be called again without sleeping. */
     }
 }
 
@@ -1603,7 +1893,13 @@ extern "C" void tb710fu_wifi_cdc_command(const char *arg)
         return;
     }
     if (strcmp(arg, "scan") == 0) {
+        /* A scan asked for by hand restarts the retry ladder at its floor, so the
+         * console does not have to wait out a window that drifted to 30 s. */
+        wifiScanBackoffReset();
         const int rc = gCtrlSession ? sendCtrlRequest(NW_CONTROL_SCAN) : nw_wifi_scan(nullptr, 0);
+        if (rc == NW_CONTROL_OK && gCtrlSession) {
+            wifiScanBackoffArm(pNow());
+        }
         printf("TB710FU Wifi: scan queued rc=%d (sess=%llu gen=%llu)\n",
                rc, (unsigned long long)gCtrlSession, (unsigned long long)__atomic_load_n(&gCtrlGen, __ATOMIC_ACQUIRE));
         return;
@@ -1680,5 +1976,15 @@ extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *s
 
 extern "C" void sheng_wifi_wake(void)
 {
-    /* wifiWorker polls every 1 ms when idle and yields when busy. */
+    /* Apple80211 calls this after queueing a frame (and on disconnect/associate).
+     * The work loop no longer runs at 1 kHz, so it must be told to come back now
+     * rather than after its idle timeout. Purely advisory: if the thread is
+     * already running the extra wakeup is a no-op, and a missed wake can only
+     * delay a frame by one idle period, never wedge the driver. */
+    wifiIdleWake();
+}
+
+extern "C" void tb710fu_wifi_scan_retry_disarm(void)
+{
+    wifiScanBackoffReset();
 }

@@ -1,0 +1,15 @@
+{
+  "inputs": {
+    "kernelcache_sha256": "38e6d9fa5f789b8228f4617ef4c6d2a3fd8ab564abdc9b62920f1db53fc1780a",
+    "entry": "com.apple.kernel"
+  },
+  "functions": [
+    {
+      "original": "0xfffffe000aec5fac",
+      "original_size": 52,
+      "original_sha256": "392c95f5d1bfc12d57b6fbd680d3630e803ff30d70dcc69e9ea12f0be46fb53b",
+      "native_symbol": "_ml_at_interrupt_context",
+      "evidence": "Boolean interrupt-context query in osfmk/arm/machine_routines_common.c. The 24A446 original function (52 bytes, pacibsp/ret) matches native _ml_at_interrupt_context by name and behavior; adding the platform-sleep/ArmCpu/Sensors objects changed release-reference LTO code shape so reference-order pairing dropped it and AppleUSBXHCI/IOPCIFamily call sites were stubbed. Pin original bytes to the native symbol."
+    }
+  ]
+}
