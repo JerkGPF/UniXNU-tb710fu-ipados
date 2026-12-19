@@ -317,8 +317,34 @@ shell_lookup(const char *path, vnode_t *vpp, vfs_context_t *ctxp)
  * than fit (or than the display cap) reports itself truncated instead of
  * looping: the shell is a diagnostic, not a filesystem browser. */
 int
-tb710fu_shell_ls(const char *path)
+tb710fu_shell_ls(const char *arg)
 {
+    char pathbuf[TB710FU_SHELL_PATH_MAX];
+    const char *filter = NULL;
+    const char *space = strchr(arg, ' ');
+    if (space != NULL) {
+        const size_t len = (size_t)(space - arg);
+        if (len == 0 || len >= sizeof(pathbuf)) {
+            printf("TB710FU SHELL: path too long (max %d)\n", TB710FU_SHELL_PATH_MAX - 1);
+            return ENAMETOOLONG;
+        }
+        memcpy(pathbuf, arg, len);
+        pathbuf[len] = '\0';
+        filter = space + 1;
+        while (*filter == ' ') {
+            filter++;
+        }
+        if (*filter == '\0') {
+            filter = NULL;
+        }
+    } else {
+        if (strlen(arg) >= sizeof(pathbuf)) {
+            printf("TB710FU SHELL: path too long (max %d)\n", TB710FU_SHELL_PATH_MAX - 1);
+            return ENAMETOOLONG;
+        }
+        strlcpy(pathbuf, arg, sizeof(pathbuf));
+    }
+    const char *path = pathbuf;
     vnode_t vp = NULL;
     vfs_context_t ctx = NULL;
     int error = shell_lookup(path, &vp, &ctx);
@@ -361,14 +387,18 @@ tb710fu_shell_ls(const char *path)
                    path, offset, (unsigned)entry->d_reclen, (unsigned)entry->d_namlen);
             break;
         }
+        char name[sizeof(((struct dirent *)0)->d_name)];
+        memcpy(name, entry->d_name, entry->d_namlen);
+        name[entry->d_namlen] = '\0';
+        if (filter != NULL && strstr(name, filter) == NULL) {
+            offset += entry->d_reclen;
+            continue;
+        }
         if (count >= TB710FU_SHELL_LS_ENTRIES) {
             printf("TB710FU LS: %s truncated after %u entries\n", path,
                    (unsigned)TB710FU_SHELL_LS_ENTRIES);
             break;
         }
-        char name[sizeof(((struct dirent *)0)->d_name)];
-        memcpy(name, entry->d_name, entry->d_namlen);
-        name[entry->d_namlen] = '\0';
         printf("TB710FU LS: %c %s\n",
                entry->d_type == DT_DIR ? 'd' :
                entry->d_type == DT_REG ? '-' :
@@ -387,9 +417,36 @@ tb710fu_shell_ls(const char *path)
  * newlines/tabs are literal, everything else becomes \xNN so a binary or a
  * lossy console encoding cannot swallow the transcript. */
 int
-tb710fu_shell_cat(const char *path)
+tb710fu_shell_cat(const char *arg)
 {
     static const char hex[] = "0123456789abcdef";
+    char pathbuf[TB710FU_SHELL_PATH_MAX];
+    uint64_t offset = 0;
+    const char *space = strrchr(arg, ' ');
+    if (space != NULL && space[1] != '\0') {
+        const char *p = space + 1;
+        uint64_t value = 0;
+        int digits = 1;
+        for (; *p != '\0'; ++p) {
+            if (*p < '0' || *p > '9') {
+                digits = 0;
+                break;
+            }
+            value = value * 10u + (uint64_t)(*p - '0');
+        }
+        if (digits) {
+            const size_t len = (size_t)(space - arg);
+            if (len == 0 || len >= sizeof(pathbuf)) {
+                printf("TB710FU CAT: path too long (max %d)\n", TB710FU_SHELL_PATH_MAX - 1);
+                return ENAMETOOLONG;
+            }
+            memcpy(pathbuf, arg, len);
+            pathbuf[len] = '\0';
+            offset = value;
+            arg = pathbuf;
+        }
+    }
+    const char *path = arg;
     vnode_t vp = NULL;
     vfs_context_t ctx = NULL;
     int error = shell_lookup(path, &vp, &ctx);
@@ -403,7 +460,7 @@ tb710fu_shell_cat(const char *path)
         return EINVAL;
     }
     int resid = 0;
-    error = vn_rdwr(UIO_READ, vp, (caddr_t)gShellCatBuf, TB710FU_SHELL_CAT_BYTES, 0,
+    error = vn_rdwr(UIO_READ, vp, (caddr_t)gShellCatBuf, TB710FU_SHELL_CAT_BYTES, (off_t)offset,
                     UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(ctx), &resid,
                     kernproc);
     vnode_put(vp);
@@ -414,7 +471,7 @@ tb710fu_shell_cat(const char *path)
     const int bytes = (int)TB710FU_SHELL_CAT_BYTES - resid;
     char text[128];
     unsigned used = 0;
-    printf("TB710FU CAT: begin %s\n", path);
+    printf("TB710FU CAT: begin %s offset=%llu\n", path, (unsigned long long)offset);
     for (int i = 0; i < bytes; ++i) {
         char piece[4];
         unsigned count = 0;
@@ -447,7 +504,8 @@ tb710fu_shell_cat(const char *path)
     if (bytes > 0 && gShellCatBuf[bytes - 1] == '\n') {
         printf("\n");
     }
-    printf("TB710FU CAT: %s bytes=%d resid=%d\n", path, bytes, (int)resid);
+    printf("TB710FU CAT: %s bytes=%d resid=%d offset=%llu\n", path, bytes, (int)resid,
+           (unsigned long long)offset);
     return bytes;
 }
 

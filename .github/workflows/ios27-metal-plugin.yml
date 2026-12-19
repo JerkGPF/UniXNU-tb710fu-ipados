@@ -149,6 +149,80 @@ jobs:
           print('patched NativeMetal publish marker lookup for iOS flat bundle layout')
           PY
 
+      - name: Patch NativeMetal framebuffer format for BGRA scanout
+        env:
+          NATIVE_METAL_DIR: ${{ github.workspace }}/NativeMetal
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path(os.environ['NATIVE_METAL_DIR']) / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'
+          s = p.read_text()
+          anchor = '#include <TargetConditionals.h>\n'
+          assert s.count(anchor) >= 1
+          if '#include <ptrauth.h>' not in s:
+              s = s.replace(anchor, anchor + '#if __has_feature(ptrauth_calls)\n#include <ptrauth.h>\n#endif\n', 1)
+          ctor = '__attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {'
+          assert s.count(ctor) == 1
+          assert 'nm_v2_init_framebuffer_format' not in s
+          code = '''extern "C" void sys_icache_invalidate(void *start, size_t len);
+          static bool nm_v2_fb_read_task(uintptr_t address, void *out, size_t size) {
+          vm_size_t got = 0;
+          return vm_read_overwrite(mach_task_self(), address, size, (vm_address_t)out, &got) == KERN_SUCCESS && got == size;
+          }
+          static bool nm_v2_fb_write_task(uintptr_t address, const void *data, size_t size) {
+          return vm_write(mach_task_self(), address, (vm_offset_t)data, (mach_msg_type_number_t)size) == KERN_SUCCESS;
+          }
+          static unsigned nm_v2_patch_framebuffer_branch(uintptr_t site) {
+          uint32_t word = 0;
+          if (!nm_v2_fb_read_task(site, &word, sizeof word)) return 0x6E40;
+          if (word == 0xd503201f) return 0x6E42;
+          if (word != 0x37000608) return 0x6E41;
+          const vm_address_t page = site & ~(uintptr_t)(vm_page_size - 1);
+          if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) return 0x6E51;
+          const uint32_t nop = 0xd503201f;
+          const bool wrote = vm_write(mach_task_self(), site, (vm_offset_t)&nop, sizeof nop) == KERN_SUCCESS;
+          const bool restored = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS;
+          sys_icache_invalidate((void *)site, sizeof nop);
+          if (!wrote) return 0x6E52;
+          if (!restored) return 0x6E53;
+          return 0x6E42;
+          }
+          #if !TARGET_OS_OSX
+          __attribute__((constructor)) static void nm_v2_init_framebuffer_format(void) {
+          const char *prog = getprogname();
+          if (!prog || strcmp(prog, "backboardd") != 0) return;
+          setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
+          setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
+          setenv("CA_FP16_MIN_HEADROOM", "1e30", 1);
+          setenv("CA_ALLOW_EDR_MIRRORING", "0", 1);
+          CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+          CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+          if (void *start = dlsym(RTLD_DEFAULT, "CARenderServerStart")) {
+          #if __has_feature(ptrauth_calls)
+          const uintptr_t slide = (uintptr_t)ptrauth_strip(start, ptrauth_key_function_pointer) - 0x1846dce88;
+          #else
+          const uintptr_t slide = (uintptr_t)start - 0x1846dce88;
+          #endif
+          const float one = 1.0f, never = 1e30f;
+          (void)nm_v2_fb_write_task(0x1e7021014 + slide, &one, sizeof one);
+          (void)nm_v2_fb_write_task(0x1e7021104 + slide, &never, sizeof never);
+          const uint8_t off = 0;
+          (void)nm_v2_fb_write_task(0x1e702116c + 156 + slide, &off, sizeof off);
+          if (nm_v2_bootarg_set("fb-bgra=1")) {
+          const unsigned mark = nm_v2_patch_framebuffer_branch(0x184461928 + slide);
+          nm_v2_diag_logf("fb-bgra: branch patch mark=0x%x", mark);
+          }
+          }
+          }
+          #endif
+          '''
+          s = s.replace(ctor, code + ctor)
+          p.write_text(s)
+          print('patched NativeMetal framebuffer format (fb-bgra=1)')
+          PY
+
       - name: Build iPadOS 27 NativeAdrenoMetal bundle
         working-directory: UniXNU
         env:

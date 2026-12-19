@@ -10,6 +10,7 @@
 extern "C" void tb710fu_cpufreq_start(void) __attribute__((weak_import));
 extern "C" int tb710fu_input_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_a750_prepare_firmware(void) __attribute__((weak_import));
+extern "C" void native_legacy_shell_report(void) __attribute__((weak_import));
 
 /* iPadOS 27 (24A446) swap request layout from scripts/legacy-display-24A446.json. */
 extern "C" const unsigned native_legacy_request_layout[6] = {
@@ -153,6 +154,10 @@ int tb710fu_backlight_set_level(uint32_t level)
 
 void tb710fu_gop_display_report(void)
 {
+    if (native_legacy_shell_report) {
+        native_legacy_shell_report();
+        return;
+    }
     printf("TB710FU SHELL: disp uses NativeLegacyDisplay in iPadOS 27 M1\n");
 }
 

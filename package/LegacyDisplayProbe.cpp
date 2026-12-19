@@ -310,6 +310,26 @@ bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *memory,uint64_t s
 void native_legacy_gpu_fallback_observed(int status) {
     native_legacy_gpu_last_status=(uint32_t)status;native_legacy_gpu_fallbacks=native_legacy_gpu_fallbacks+1;
 }
+static uint64_t legacyTicksToUs(uint64_t ticks,uint64_t frequency) {
+    if(!frequency)return 0;
+    return (ticks/frequency)*1000000ULL+((ticks%frequency)*1000000ULL)/frequency;
+}
+extern "C" void native_legacy_shell_report(void) {
+    char out[512];
+    native_legacy_prepare_report(out,sizeof(out));
+    printf("TB710FU DISP: %s\n",out);
+    uint64_t frequency;__asm__ volatile("mrs %0, cntfrq_el0":"=r"(frequency));
+    const uint64_t n=native_legacy_copy_n;
+    const uint64_t avg=n?native_legacy_copy_sum/n:0;
+    printf("TB710FU DISP: copy n=%llu last_us=%llu avg_us=%llu max_us=%llu bytes_last=%llu bytes_sum=%llu\n",
+        (unsigned long long)n,(unsigned long long)legacyTicksToUs(native_legacy_copy_last,frequency),
+        (unsigned long long)legacyTicksToUs(avg,frequency),(unsigned long long)legacyTicksToUs(native_legacy_copy_max,frequency),
+        (unsigned long long)native_legacy_copy_bytes_last,(unsigned long long)native_legacy_copy_bytes_sum);
+    printf("TB710FU DISP: transfer calls=%u status=%d swap=%u accepted=%u rejected=%u gpu_fallback=%u gpu_status=%u\n",
+        (unsigned)native_legacy_transfer_calls,(int)native_legacy_transfer_status,(unsigned)native_legacy_swap_validation_calls,
+        (unsigned)native_legacy_swap_accepted_count,(unsigned)native_legacy_swap_rejected_count,
+        (unsigned)native_legacy_gpu_fallbacks,(unsigned)native_legacy_gpu_last_status);
+}
 __attribute__((noinline)) void native_legacy_retirement_observed(IOService *display) {
     const unsigned char *bytes=reinterpret_cast<const unsigned char *>(display);
     uint64_t current=0,pending=0;uint32_t completed=0,presented=0,frames=0;
