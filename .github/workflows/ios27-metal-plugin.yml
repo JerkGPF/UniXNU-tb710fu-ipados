@@ -1,0 +1,165 @@
+name: TB710FU iPadOS 27 NativeAdrenoMetal plugin
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tb710fu-ios27-native-metal
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plugin:
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - name: Check out pinned UniXNU build tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 81fed11fdad7657ce9853b96a91d421583a296bb
+          path: UniXNU
+          persist-credentials: false
+
+      - name: Prepare ABI header checkouts
+        run: rm -rf UniXNU/drivers/Adreno740 UniXNU/drivers/GopFramebuffer
+
+      - name: Check out pinned Adreno740 ABI headers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/Adreno740
+          ref: fabdf173f4de125f4e5d09c961539658694e95f6
+          path: UniXNU/drivers/Adreno740
+          persist-credentials: false
+
+      - name: Check out pinned GopFramebuffer headers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/GopFramebuffer
+          ref: 46de784793bef981aa94b00751e13c836bb9811a
+          path: UniXNU/drivers/GopFramebuffer
+          persist-credentials: false
+
+      - name: Check out pinned NativeMetal sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/NativeMetal
+          ref: b182a7f9498fb2e1d87a687d72d7df3bc68bb350
+          path: NativeMetal
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install host tools
+        run: |
+          set -euo pipefail
+          brew install llvm lld cmake ninja bison pkgconf rustup zstd glslang
+          LLVM_PREFIX="$(brew --prefix llvm)"
+          BISON_PREFIX="$(brew --prefix bison)"
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$BISON_PREFIX/bin:$PATH"
+          echo "LLVM_PREFIX=$LLVM_PREFIX" >> "$GITHUB_ENV"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustup default 1.98.0
+          rustup target add arm64e-apple-ios --toolchain 1.98.0 || true
+          for tool in clang xcodebuild git ninja cmake codesign; do
+            command -v "$tool" >/dev/null || { echo "missing tool: $tool"; exit 1; }
+          done
+          [ -x "$LLVM_PREFIX/bin/llvm-objcopy" ] || { echo "missing llvm-objcopy"; exit 1; }
+          "$LLVM_PREFIX/bin/llvm-objcopy" --version | head -1
+          cargo --version
+          rustc --version
+
+      - name: Build iPadOS 27 NativeAdrenoMetal bundle
+        working-directory: UniXNU
+        env:
+          NATIVE_METAL_DIR: ${{ github.workspace }}/NativeMetal
+          UNIXNU_NATIVEMETAL_DIR: ${{ github.workspace }}/NativeMetal
+        run: |
+          set -euo pipefail
+          mkdir -p build/native-metal-plugin-ios27
+          python3 scripts/build-native-metal-plugin.py \
+            --target ios27 \
+            --source "$NATIVE_METAL_DIR" \
+            --out build/native-metal-plugin-ios27/NativeAdrenoMetal.bundle \
+            --pagesize 4096 \
+            --no-seed-cache 2>&1 | tee build/native-metal-plugin-ios27/build.log
+          test -f build/native-metal-plugin-ios27/bundle-receipt.json
+          cat build/native-metal-plugin-ios27/bundle-receipt.json
+
+      - name: Collect plugin artifact metadata
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          cd build/native-metal-plugin-ios27
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          receipt = json.loads(pathlib.Path('bundle-receipt.json').read_text())
+          exe = pathlib.Path('NativeAdrenoMetal.bundle/NativeAdrenoMetal')
+          assert exe.is_file(), exe
+          files = {}
+          for p in sorted(pathlib.Path('NativeAdrenoMetal.bundle').rglob('*')):
+              if p.is_file():
+                  files[str(p.relative_to('NativeAdrenoMetal.bundle'))] = {
+                      'bytes': p.stat().st_size,
+                      'sha256': hashlib.sha256(p.read_bytes()).hexdigest(),
+                  }
+          pathlib.Path('artifact-manifest.json').write_text(json.dumps({
+              'target': 'ios27',
+              'bundle': 'NativeAdrenoMetal.bundle',
+              'cdhash': receipt.get('cdhash'),
+              'receipt': receipt,
+              'files': files,
+          }, indent=2) + '\n')
+          print('target=ios27 cdhash=' + str(receipt.get('cdhash')))
+          PY
+          find NativeAdrenoMetal.bundle -maxdepth 3 -type f -print | sort
+
+      - name: Upload iPadOS 27 NativeAdrenoMetal bundle artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-ios27-native-metal-${{ github.run_id }}
+          path: |
+            UniXNU/build/native-metal-plugin-ios27/NativeAdrenoMetal.bundle
+            UniXNU/build/native-metal-plugin-ios27/bundle-receipt.json
+            UniXNU/build/native-metal-plugin-ios27/artifact-manifest.json
+            UniXNU/build/native-metal-plugin-ios27/build.log
+          if-no-files-found: error
+          include-hidden-files: false
+          retention-days: 30
