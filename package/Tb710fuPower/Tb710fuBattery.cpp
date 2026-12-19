@@ -70,6 +70,11 @@ struct PowerSample {
 
 IOSimpleLock *gPowerSampleLock;
 PowerSample gPowerSample;
+volatile int32_t native_power_ucsi_state = -1;
+volatile uint32_t native_power_ucsi_status_valid, native_power_ucsi_rdo, native_power_ucsi_changes;
+volatile uint32_t native_power_ucsi_errors, native_power_ucsi_polling, native_power_ucsi_pending;
+volatile int32_t native_power_limit_result = -999999;
+volatile uint32_t native_power_limit_tries, native_power_limit_sets, native_power_limit_in_flight;
 
 bool hasSampleFields(uint32_t valid, uint32_t fields)
 {
@@ -160,6 +165,13 @@ class Tb710fuBattery : public IOPMPowerSource {
         setProperty("Tb710fuUcsiStatusValid", ucsi.status_valid ? kOSBooleanTrue : kOSBooleanFalse);
         setProperty("Tb710fuUcsiStatus", ucsi.status_valid ? ucsi.status : 0, 32);
         setProperty("Tb710fuUcsiRDO", ucsi.status_valid ? ucsi.rdo : 0, 32);
+        __atomic_store_n(&native_power_ucsi_state, (int32_t)ucsi.state, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_power_ucsi_status_valid, (uint32_t)(ucsi.status_valid ? 1 : 0), __ATOMIC_RELAXED);
+        __atomic_store_n(&native_power_ucsi_rdo, ucsi.rdo, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_power_ucsi_changes, ucsi.changes, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_power_ucsi_errors, ucsi.errors, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_power_ucsi_polling, ucsi.polling, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_power_ucsi_pending, ucsiPending, __ATOMIC_RELAXED);
     }
     void sendUcsi(const uint8_t *data, uint32_t length) {
         if (length && !tb710fu_power_link_send(link, data, length)) {
@@ -235,6 +247,10 @@ class Tb710fuBattery : public IOPMPowerSource {
         native_battery_raw[7] = (int32_t)bm.valid;
         native_battery_raw[8] = bm.last_timeout;
         native_battery_raw[9] = (bm.valid >> BmCtrlLimit) & 1 ? bm.value[BmCtrlLimit] : -1;
+        __atomic_store_n(&native_power_limit_result, bm.limit_result, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_power_limit_tries, bm.limit_tries, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_power_limit_sets, bm.limit_sets, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_power_limit_in_flight, bm.limit_in_flight, __ATOMIC_RELAXED);
     }
     void publish() {
         Tb710fuBatterySnapshot s = {};
@@ -510,6 +526,20 @@ extern "C" void tb710fu_battery_report(void)
     } else {
         printf("TB710FU power: USB input sample unavailable\n");
     }
+    printf("TB710FU power: ucsi state=%d valid=%u rdo=%08x changes=%u errors=%u polling=%u pending=%08x\n",
+           (int)__atomic_load_n(&native_power_ucsi_state, __ATOMIC_RELAXED),
+           (unsigned)__atomic_load_n(&native_power_ucsi_status_valid, __ATOMIC_RELAXED),
+           (unsigned)__atomic_load_n(&native_power_ucsi_rdo, __ATOMIC_RELAXED),
+           (unsigned)__atomic_load_n(&native_power_ucsi_changes, __ATOMIC_RELAXED),
+           (unsigned)__atomic_load_n(&native_power_ucsi_errors, __ATOMIC_RELAXED),
+           (unsigned)__atomic_load_n(&native_power_ucsi_polling, __ATOMIC_RELAXED),
+           (unsigned)__atomic_load_n(&native_power_ucsi_pending, __ATOMIC_RELAXED));
+    printf("TB710FU power: sdp_limit result=%d tries=%u sets=%u in_flight=%u adapter_mv=%d adapter_ma=%d adapter_w=%d charge_limit_ua=%d\n",
+           (int)__atomic_load_n(&native_power_limit_result, __ATOMIC_RELAXED),
+           (unsigned)__atomic_load_n(&native_power_limit_tries, __ATOMIC_RELAXED),
+           (unsigned)__atomic_load_n(&native_power_limit_sets, __ATOMIC_RELAXED),
+           (unsigned)__atomic_load_n(&native_power_limit_in_flight, __ATOMIC_RELAXED),
+           s.adapter_mv, s.adapter_ma, s.adapter_watts, s.ctrl_limit_ua);
 }
 
 extern "C" void tb710fu_battery_start(void)
