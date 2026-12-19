@@ -628,8 +628,18 @@ int apple80211(bool set, apple80211req &rq) {
       uint32_t in[6];
       if (rq.req_len < 3 * sizeof(in[0])) return EINVAL;
       if (int error = copy_in(rq, in, sizeof in)) return error;
+      const bool next = in[2] != 0;
       gUserJoin = true;
-      __atomic_store_n(&gPower, in[2] != 0, __ATOMIC_RELEASE);
+      nw_wifi_status raw; nw_wifi_status_get(&raw);
+      if (next == gPower && (!next || raw.state != NW_STA_OFF)) {
+        // wifid re-sends power-on after every event; only the state change posts one.
+        // Re-broadcasting kEvPowerChanged/driver-available here made iPadOS 27 wifid
+        // loop power set -> event -> power get -> power set forever.
+        log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state);
+        post_event(kEvPowerChanged, nullptr, 0);
+        return 0;
+      }
+      __atomic_store_n(&gPower, next, __ATOMIC_RELEASE);
       gPowerReads = 0;
       log(6, "wifi-net: power set %u (version %u, radios %u)", in[2], in[0], in[1]);
       if (!gPower) {
@@ -644,7 +654,6 @@ int apple80211(bool set, apple80211req &rq) {
       lck_mtx_unlock(gLock);
       sheng_wifi_wake();
       post_event(kEvPowerChanged, nullptr, 0);
-      if (gPower) { gDriverAvailableScans = 0; post_driver_available(true); }
       return 0;
     }
     case kScanReq: case kScanReqMultiple: {
@@ -714,13 +723,14 @@ int apple80211(bool set, apple80211req &rq) {
     }
   }
   switch (type) {
-  case kPower:
-    w[0] = 1; w[1] = 1; w[2] = gPower ? 1 : 0;
+  case kPower: {
+    nw_wifi_status raw; nw_wifi_status_get(&raw);
+    w[0] = 1; w[1] = 1; w[2] = (gPower && raw.state != NW_STA_OFF) ? 1 : 0;
     if (gPowerReads < 3) {
       ++gPowerReads;
       log(6, "wifi-net: power get %u (version %u, radios %u)", w[2], w[0], w[1]);
     }
-    return copy_out(rq, w, 24);
+    return copy_out(rq, w, 24); }
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}

@@ -243,8 +243,44 @@ def patch_display_fence_wait():
     require(marker in text, 'display fence wait patch did not apply')
     source.write_text(text)
 
+def patch_display_scanout_pacing():
+    """Pace the CPU copy to the DPU frame boundary.
+
+    iPadOS 27's compositor presents through the legacy single-buffer GOP path. Starting the
+    25.6 MiB copy anywhere inside the active scanout shows a partly written frame (flat-green
+    tiles / torn bands). GopDisplaySupport.cpp solved this in prepare_scanout(), but the
+    iPadOS 27 build links LegacyDisplayProbe.cpp's boot-progress prepare_scanout instead, so
+    the pacing never ran. Call a dedicated native_legacy_pace_scanout() right before each
+    copy, after the GPU fence wait, so fence retries do not each wait for a frame.
+    """
+    source = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+    text = source.read_text()
+    marker = 'TB710FU iPadOS 27: pace the CPU copy to a DPU frame boundary'
+    if marker in text:
+        return
+    decl = 'extern "C" bool native_legacy_prepare_scanout(void);'
+    require(text.count(decl) == 1, 'display prepare_scanout declaration missing')
+    text = text.replace(decl, decl + '\nextern "C" bool native_legacy_pace_scanout(void);', 1)
+    half = ('            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}')
+    require(text.count(half) == 1, 'display half-float copy anchor missing')
+    text = text.replace(half, half + '\n'
+        '            /* TB710FU iPadOS 27: pace the CPU copy to a DPU frame boundary. */\n'
+        '            if(!native_legacy_pace_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}', 1)
+    plain = ('        if(!native_legacy_prepare_scanout()) {\n'
+             '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
+             '        }')
+    require(text.count(plain) == 1, 'display copy anchor missing')
+    text = text.replace(plain, plain + '\n'
+        '        /* TB710FU iPadOS 27: pace the CPU copy to a DPU frame boundary. */\n'
+        '        if(!native_legacy_pace_scanout()) {\n'
+        '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
+        '        }', 1)
+    require(marker in text, 'display scanout pacing patch did not apply')
+    source.write_text(text)
+
 if not MACOS:
     patch_display_fence_wait()
+    patch_display_scanout_pacing()
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 
 

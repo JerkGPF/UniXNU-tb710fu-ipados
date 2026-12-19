@@ -2264,7 +2264,6 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         const bool coverClosedNow = (gCoverPin.va != 0u) &&
                                     ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
         if ((power || cover || st.last_reason == ArmcpuWakeSource) && !coverClosedNow && root) {
-            display_mark_awake();
             root->requestUserActive(gKeysDevice, cover ? "HallCover" : "PowerButton");
         }
     }
@@ -2354,13 +2353,14 @@ void keys_loop(void)
     bool pwrWoke = false;
     bool releasingWake = false;
     uint64_t holdUntilNs = 0;
+    uint64_t wakeHidHoldUntilNs = 0;
 
     while (!gStop) {
         uint8_t pressed = 0u;
         const uint64_t now = now_ns();
 
         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
-            pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
+            pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = wakeHidHoldUntilNs = 0;
             wakePromoteRetryNs = 0u;
             wakePromoteReason = nullptr;
             prevStable = 0;
@@ -2370,8 +2370,10 @@ void keys_loop(void)
             keys_submit(0);
             /* IOPMrootDomain resumes from SLEEP_STATE into DarkWake (0->9) and
              * withholds kIOMessageSystemHasPoweredOn from registerSleepWakeInterest
-             * until FullWake. Promote DarkWake->FullWake and light the panel here
-             * immediately on a user wake (PON key or Hall cover) so one press wakes. */
+             * until FullWake. Promote DarkWake->FullWake on a user wake (PON key or
+             * Hall cover). iPadOS 27's backboardd turns the panel on when it sees the
+             * power key, not on requestUserActive alone, so deliver a short synthetic
+             * tap; the lock-screen frame then lights the backlight in copy timing. */
             const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE) != 0u;
             const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE) != 0u;
             const auto &st = armcpu_sleep_stats;
@@ -2379,12 +2381,12 @@ void keys_loop(void)
                                         ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
             if ((power || cover || st.last_reason == ArmcpuWakeSource) && !coverClosedNow) {
                 const char *reason = cover ? "HallCover" : "PowerButton";
-                TB710FU_LOG("standby: resume wake (%s, reason=%u) -> UserActive + backlight ON\n",
+                TB710FU_LOG("standby: resume wake (%s, reason=%u) -> UserActive + HID wake\n",
                             reason, st.last_reason);
                 if (auto *root = ::IOService::getPMRootDomain()) {
                     root->requestUserActive(gKeysDevice, reason);
                 }
-                display_mark_awake();
+                wakeHidHoldUntilNs = now + 120000000ull;
                 if (cover) __atomic_add_fetch(&gCoverOpens, 1u, __ATOMIC_RELAXED);
                 else __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
                 /* Retry requestUserActive once after 200 ms in case IOPMrootDomain
@@ -2403,7 +2405,6 @@ void keys_loop(void)
                 if (auto *root = ::IOService::getPMRootDomain()) {
                     root->requestUserActive(gKeysDevice, reason);
                 }
-                display_mark_awake();
             }
         }
         if (pwrSleepDeadlineNs != 0u && now >= pwrSleepDeadlineNs) {
@@ -2458,13 +2459,14 @@ void keys_loop(void)
                 wakePromoteRetryNs = 0u;
                 wakePromoteReason = nullptr;
                 holdUntilNs = 0;
+                wakeHidHoldUntilNs = 0;
                 if (display_is_off()) {
                     pwrWoke = true;
-                    TB710FU_LOG("keys: power down (asleep) -> wake + backlight ON\n");
-                    display_mark_awake();
+                    TB710FU_LOG("keys: power down (asleep) -> wake + HID wake\n");
                     if (auto *root = ::IOService::getPMRootDomain()) {
                         root->requestUserActive(gKeysDevice, "PowerButton");
                     }
+                    wakeHidHoldUntilNs = now + 120000000ull;
                     __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
                 } else {
                     pwrWoke = false;
@@ -2490,10 +2492,13 @@ void keys_loop(void)
                 pwrDownNs = 0u;
             }
 
-            uint8_t hidSample = cur;
-            if (now < holdUntilNs && !pwrWoke) hidSample |= TB710FU_KEY_SAMPLE_POWER;
-            keys_submit(tb710fu_keys_hid_bits(hidSample));
             prevStable = cur;
+        }
+        {
+            uint8_t hidSample = prevStable;
+            if (now < holdUntilNs && !pwrWoke) hidSample |= TB710FU_KEY_SAMPLE_POWER;
+            if (now < wakeHidHoldUntilNs) hidSample |= TB710FU_KEY_SAMPLE_POWER;
+            keys_submit(tb710fu_keys_hid_bits(hidSample));
         }
 
         /* Flip-cover Hall sensor (TLMM GPIO66: active-low + pull-up, 60 ms debounce) */
@@ -2529,11 +2534,11 @@ void keys_loop(void)
                             pwrSleepDeadlineNs = 0u;
                             sysSleepDeadlineNs = 0u;
                             if (display_is_off()) {
-                                TB710FU_LOG("cover: open (GPIO66=1) -> wake + backlight ON\n");
-                                display_mark_awake();
+                                TB710FU_LOG("cover: open (GPIO66=1) -> wake + HID wake\n");
                                 if (auto *root = ::IOService::getPMRootDomain()) {
                                     root->requestUserActive(gKeysDevice, "HallCover");
                                 }
+                                wakeHidHoldUntilNs = now + 120000000ull;
                                 __atomic_add_fetch(&gCoverOpens, 1u, __ATOMIC_RELAXED);
                             }
                         }

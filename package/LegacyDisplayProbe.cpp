@@ -2,6 +2,7 @@
 // Bounded offline original lifecycle instrument; no desktop claim.
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>
@@ -170,6 +171,67 @@ static void recordRejectedSwap(unsigned reason,const void *request,const void *s
 volatile uint32_t native_legacy_frame_count;
 volatile uint32_t native_legacy_panel_blanked;
 extern "C" bool tb710fu_backlight_power(bool on) __attribute__((weak_import));
+extern "C" bool tb710fu_backlight_is_off(void) __attribute__((weak_import));
+/* Scanout copy pacing (ported from GopDisplaySupport.cpp c05c6e6): the CPU copy writes the same
+ * single GOP buffer the DPU fetches from. Starting it at an arbitrary point in the scan shows a
+ * partly written surface (flat-green tiles / torn band); wait for the INTF frame boundary first.
+ * Read-only window at 0xae01000; offsets are relative to it (caihong's 0xae00000 minus 0x1000). */
+namespace {
+constexpr uint64_t kScanoutCtlBase = 0x0ae01000ull;
+constexpr uint32_t kScanoutCtlBytes = 0x8f000u;
+constexpr uint32_t kIntfFrameCounter[2] = {0x350acu, 0x360acu};
+constexpr uint32_t kCtlFlushStatus = 0x15018u;
+constexpr unsigned kScanoutWaitPolls = 64;
+constexpr unsigned kScanoutWaitPollUs = 250;
+constexpr unsigned kScanoutGiveUpAfter = 8;
+volatile uint32_t *gScanoutCtl;
+uint32_t gScanoutCounter[2];
+bool gScanoutCounterValid;
+bool gScanoutMapTried;
+bool gScanoutDisabled;
+unsigned gScanoutMisses;
+volatile uint32_t *scanoutCtl(void) {
+    if (gScanoutMapTried) return gScanoutCtl;
+    gScanoutMapTried = true;
+    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
+        kScanoutCtlBase, kScanoutCtlBytes, kIODirectionIn);
+    if (!desc) return nullptr;
+    IOMemoryMap *map = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
+    desc->release();
+    if (!map) return nullptr;
+    gScanoutCtl = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+    return gScanoutCtl;
+}
+inline uint32_t scanoutWord(volatile uint32_t *base, uint32_t offset) { return base[offset / 4u]; }
+}
+volatile uint32_t native_legacy_pace_calls, native_legacy_pace_timeouts;
+extern "C" bool native_legacy_pace_scanout(void) {
+    native_legacy_pace_calls = native_legacy_pace_calls + 1;
+    if (gScanoutDisabled) return true;
+    volatile uint32_t *ctl = scanoutCtl();
+    if (!ctl) return true;
+    const uint32_t left = scanoutWord(ctl, kIntfFrameCounter[0]);
+    const uint32_t right = scanoutWord(ctl, kIntfFrameCounter[1]);
+    if (!gScanoutCounterValid) {
+        gScanoutCounter[0] = left; gScanoutCounter[1] = right; gScanoutCounterValid = true;
+        return true;
+    }
+    for (unsigned poll = 0; poll < kScanoutWaitPolls; ++poll) {
+        const uint32_t l = scanoutWord(ctl, kIntfFrameCounter[0]);
+        const uint32_t r = scanoutWord(ctl, kIntfFrameCounter[1]);
+        if ((l != gScanoutCounter[0] || r != gScanoutCounter[1]) &&
+            !(scanoutWord(ctl, kCtlFlushStatus) & 0x3u)) {
+            gScanoutCounter[0] = l; gScanoutCounter[1] = r; gScanoutMisses = 0;
+            return true;
+        }
+        IODelay(kScanoutWaitPollUs);
+    }
+    native_legacy_pace_timeouts = native_legacy_pace_timeouts + 1;
+    gScanoutCounter[0] = scanoutWord(ctl, kIntfFrameCounter[0]);
+    gScanoutCounter[1] = scanoutWord(ctl, kIntfFrameCounter[1]);
+    if (++gScanoutMisses >= kScanoutGiveUpAfter) gScanoutDisabled = true;
+    return true;
+}
 int native_legacy_display_blanked(void) {
     return __atomic_load_n(&native_legacy_panel_blanked, __ATOMIC_ACQUIRE) != 0u;
 }
@@ -296,7 +358,7 @@ void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const 
 volatile uint64_t native_legacy_copy_n,native_legacy_copy_last,native_legacy_copy_max,native_legacy_copy_sum,native_legacy_copy_bytes_last,native_legacy_copy_bytes_sum;
 void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
     const uint32_t wasBlanked = __atomic_exchange_n(&native_legacy_panel_blanked, 0u, __ATOMIC_ACQ_REL);
-    if (wasBlanked && tb710fu_backlight_power) {
+    if ((wasBlanked || (tb710fu_backlight_is_off && tb710fu_backlight_is_off())) && tb710fu_backlight_power) {
         (void)tb710fu_backlight_power(true);
     }
     native_legacy_copy_bytes_last=bytes;native_legacy_copy_bytes_sum=native_legacy_copy_bytes_sum+bytes;
@@ -348,6 +410,9 @@ extern "C" void native_legacy_shell_report(void) {
                (unsigned)d[9], (unsigned)d[10], (unsigned)d[11], (unsigned)d[12], (unsigned)d[13],
                (unsigned)__atomic_load_n(&native_legacy_panel_blanked, __ATOMIC_ACQUIRE));
     }
+    printf("TB710FU DISP: pace calls=%u timeouts=%u disabled=%u\n",
+           (unsigned)native_legacy_pace_calls, (unsigned)native_legacy_pace_timeouts,
+           gScanoutDisabled ? 1u : 0u);
 }
 __attribute__((noinline)) void native_legacy_retirement_observed(IOService *display) {
     const unsigned char *bytes=reinterpret_cast<const unsigned char *>(display);
