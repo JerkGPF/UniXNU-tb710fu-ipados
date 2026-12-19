@@ -244,8 +244,8 @@ jobs:
           static void nm_v2_drv_marker(uint32_t value) {
               if (!nm_v2_drv_port) return;
               io_connect_t c = 0;
-              if (nm_v2_IOServiceOpen(nm_v2_drv_port, mach_task_self(), (0x4147u << 16) | (value & 0xffffu), &c) == KERN_SUCCESS) {
-                  nm_v2_IOServiceClose(c);
+              if (IOServiceOpen(nm_v2_drv_port, mach_task_self(), (0x4147u << 16) | (value & 0xffffu), &c) == KERN_SUCCESS) {
+                  IOServiceClose(c);
               }
           }
           static void nm_v2_drv_reportf(const char *fmt, ...) {
