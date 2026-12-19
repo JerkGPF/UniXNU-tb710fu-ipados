@@ -169,6 +169,7 @@ static void recordRejectedSwap(unsigned reason,const void *request,const void *s
 #define NATIVE_LEGACY_FRAMES 32
 volatile uint32_t native_legacy_frame_count;
 volatile uint32_t native_legacy_panel_blanked;
+extern "C" bool tb710fu_backlight_power(bool on) __attribute__((weak_import));
 int native_legacy_display_blanked(void) {
     return __atomic_load_n(&native_legacy_panel_blanked, __ATOMIC_ACQUIRE) != 0u;
 }
@@ -187,7 +188,13 @@ volatile uint32_t native_legacy_frame_time[NATIVE_LEGACY_FRAMES];
 volatile uint64_t native_legacy_frame_stats[NATIVE_LEGACY_FRAMES][5];
 static uint64_t frameEpoch;
 void native_legacy_frame_observed(unsigned kind,uint64_t count,uint64_t minx,uint64_t miny,uint64_t maxx,uint64_t maxy) {
-    __atomic_store_n(&native_legacy_panel_blanked, kind ? 1u : 0u, __ATOMIC_RELEASE);
+    const uint32_t wasBlanked = __atomic_exchange_n(&native_legacy_panel_blanked, kind ? 1u : 0u, __ATOMIC_ACQ_REL);
+    /* iPadOS blanks the panel through the compositor (a blank swap) when it sleeps the display. Extinguish the
+     * SY7758 backlight with it, otherwise the screen stays lit black and the power key sees an inconsistent
+     * "asleep" state. A normal frame after a blank (iOS-initiated wake) lights it again in copy_timing_observed. */
+    if (kind && !wasBlanked && tb710fu_backlight_power) {
+        (void)tb710fu_backlight_power(false);
+    }
     uint32_t n=native_legacy_frame_count;
     uint64_t now,frequency;
     __asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(now));__asm__ volatile("mrs %0, cntfrq_el0":"=r"(frequency));
@@ -285,7 +292,10 @@ void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const 
 // Time of the pixel copy into the scanout buffer (counter ticks): swaps completed, last/maximum/sum, for the banner.
 volatile uint64_t native_legacy_copy_n,native_legacy_copy_last,native_legacy_copy_max,native_legacy_copy_sum,native_legacy_copy_bytes_last,native_legacy_copy_bytes_sum;
 void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
-    __atomic_store_n(&native_legacy_panel_blanked, 0u, __ATOMIC_RELEASE);
+    const uint32_t wasBlanked = __atomic_exchange_n(&native_legacy_panel_blanked, 0u, __ATOMIC_ACQ_REL);
+    if (wasBlanked && tb710fu_backlight_power) {
+        (void)tb710fu_backlight_power(true);
+    }
     native_legacy_copy_bytes_last=bytes;native_legacy_copy_bytes_sum=native_legacy_copy_bytes_sum+bytes;
     native_legacy_copy_n=native_legacy_copy_n+1;native_legacy_copy_last=ticks;native_legacy_copy_sum=native_legacy_copy_sum+ticks;
     if(ticks>native_legacy_copy_max)native_legacy_copy_max=ticks;
