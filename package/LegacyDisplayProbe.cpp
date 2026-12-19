@@ -265,6 +265,9 @@ void native_legacy_vsync_observed(unsigned event,unsigned hz) {
 }
 // What the compositor presents and where each frame goes (NativeLegacyDisplay.cpp native_legacy_formats).
 extern "C" volatile uint32_t native_legacy_formats[10] __attribute__((weak_import));
+// Direct/fence telemetry (NativeLegacyDisplay.cpp native_legacy_direct): [9] waits begun, [10] wait us,
+// [11] max wait us, [12] waits over 250 ms, [13] waits >= 8 ms.
+extern "C" volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
 // The scanout report: the prepare counters, the refresh tick (sent stays 0 while no client asks for vsync messages: the macOS render server
 // paces itself with its own display timer at the published refresh interval), then the formats: swaps accepted as BGRA/compressed BGRA/half
 // float, refused for their format with the last such format, and the frames' paths: fetched by the display pipes, copied by the GPU client
@@ -339,6 +342,12 @@ extern "C" void native_legacy_shell_report(void) {
         (unsigned)native_legacy_transfer_calls,(int)native_legacy_transfer_status,(unsigned)native_legacy_swap_validation_calls,
         (unsigned)native_legacy_swap_accepted_count,(unsigned)native_legacy_swap_rejected_count,
         (unsigned)native_legacy_gpu_fallbacks,(unsigned)native_legacy_gpu_last_status);
+    if (&native_legacy_direct) {
+        const volatile uint32_t *d = native_legacy_direct;
+        printf("TB710FU DISP: fence waits=%u total_us=%u max_us=%u slow250ms=%u over8ms=%u blanked=%u\n",
+               (unsigned)d[9], (unsigned)d[10], (unsigned)d[11], (unsigned)d[12], (unsigned)d[13],
+               (unsigned)__atomic_load_n(&native_legacy_panel_blanked, __ATOMIC_ACQUIRE));
+    }
 }
 __attribute__((noinline)) void native_legacy_retirement_observed(IOService *display) {
     const unsigned char *bytes=reinterpret_cast<const unsigned char *>(display);
