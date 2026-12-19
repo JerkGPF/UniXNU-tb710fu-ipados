@@ -2186,6 +2186,9 @@ extern "C" void tb710fu_a750_report(void)
                    native_adreno_client_text[i].name, native_adreno_client_text[i].text);
         }
     }
+    if (native_adreno_metal_diag.report2[0]) {
+        printf("TB710FU A750: metal report2=[%s]\n", native_adreno_metal_diag.report2);
+    }
     printf("TB710FU A750: llcc gfx=%u(v=%08x b=%u r=%04x/%08x) htw=%u dcvs state=%u lvl=%u mhz=%u peak=%u busy=%u%% temp=%d.%dC bcl=%u\n",
            gLlccGfx.stage, gLlccGfx.version, gLlccGfx.banks, gLlccGfx.route[0], gLlccGfx.route[1], gLlccHtw.stage,
            gDcvsState, native_gpu_dcvs[1],

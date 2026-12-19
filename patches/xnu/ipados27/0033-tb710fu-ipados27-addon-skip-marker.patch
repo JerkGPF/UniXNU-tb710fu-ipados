@@ -1,0 +1,71 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 61abd5f..96aebc0 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8422,6 +8422,43 @@ native_gpu_addon_parents(proc_t p, user_addr_t scratch, const char *path)
+ 	}
+ 	return 0;
+ }
++/* The addon blob is in RAM; hashing it and comparing a marker under /private/var/ngpu lets later boots skip inflating
++ * and comparing every entry (the PNG wallpaper overlays alone are tens of megabytes). */
++static uint64_t
++native_gpu_addon_hash(const uint8_t *addon, uint64_t bytes)
++{
++	uint64_t hash = 0xcbf29ce484222325ULL;
++	for (uint64_t i = 0; i < bytes; ++i) {
++		hash ^= addon[i];
++		hash *= 0x100000001b3ULL;
++	}
++	return hash;
++}
++static int
++native_gpu_addon_marker_matches(uint64_t hash)
++{
++	char expected[24];
++	snprintf(expected, sizeof(expected), "%016llx\n", (unsigned long long)hash);
++	vnode_t vp = NULLVP;
++	vfs_context_t ctx = vfs_context_current();
++	if (vnode_open("/private/var/ngpu/.addon-id", FREAD | O_NOFOLLOW, 0, 0, &vp, ctx)) {
++		return 0;
++	}
++	char stored[24] = {0};
++	int resid = 0;
++	int error = vn_rdwr(UIO_READ, vp, stored, sizeof(stored) - 1, 0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	(void)vnode_close(vp, FREAD, ctx);
++	return !error && !resid && !strcmp(stored, expected);
++}
++static void
++native_gpu_addon_marker_write(uint64_t hash)
++{
++	char text[24];
++	int n = snprintf(text, sizeof(text), "%016llx\n", (unsigned long long)hash);
++	if (n > 0) {
++		(void)native_gpu_addon_write("/private/var/ngpu/.addon-id", (const uint8_t *)text, (uint64_t)n, 0644, vfs_context_current());
++	}
++}
+ static void
+ native_gpu_addon_install(proc_t p, user_addr_t scratch)
+ {
+@@ -8475,6 +8512,12 @@ native_gpu_addon_install(proc_t p, user_addr_t scratch)
+ 		native_gpu_addon_error = EINVAL;
+ 		return;
+ 	}
++	uint64_t addon_hash = native_gpu_addon_hash(addon, bytes);
++	if (native_gpu_addon_marker_matches(addon_hash)) {
++		native_gpu_addon_files = (int)count;
++		native_gpu_addon_same = (int)count;
++		return;
++	}
+ 	native_gpu_addon_files = (int)count;
+ 	vfs_context_t ctx = vfs_context_current();
+ 	char path[192];
+@@ -8511,6 +8554,9 @@ native_gpu_addon_install(proc_t p, user_addr_t scratch)
+ 		}
+ 		at += (packed + 7) & ~7ULL;
+ 	}
++	if (!native_gpu_addon_failed) {
++		native_gpu_addon_marker_write(addon_hash);
++	}
+ }
+ /* The OS cryptex where iPadOS looks for it. The root volume's entries for cryptex content are links into /System/Cryptexes/OS, which
+  * leads to /private/preboot/Cryptexes/OS; WebKit's processes are ExtensionKit extensions reached that way

@@ -24,3 +24,9 @@
 0025-tb710fu-ipados27-wallpaper-staged-apps-exec-env.patch
 0026-tb710fu-ipados27-adreno-sandbox-grants.patch
 0027-tb710fu-ipados27-wallpaper-variants-ls-once-diag.patch
+0028-tb710fu-ipados27-non-cprotect-compat.patch
+0029-tb710fu-ipados27-ui-critical-tg-ageout.patch
+0030-tb710fu-ipados27-hotpath-cache-idle.patch
+0031-tb710fu-ipados27-ccidx-cache-info.patch
+0032-tb710fu-ipados27-bindfs-stable-fsid-uuid.patch
+0033-tb710fu-ipados27-addon-skip-marker.patch
