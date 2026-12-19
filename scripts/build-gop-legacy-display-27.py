@@ -192,6 +192,53 @@ for i in range(BASE, len(slots)):
         header += f' virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque{i}();\n'
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
+
+def patch_display_fence_wait():
+    """Wait for the GPU fences submitted with a swap before the CPU copy reads its surface.
+
+    iPadOS 27's compositor renders asynchronously. The old offline transfer path copied the surface right after
+    validation, so during an app's cold-start animation it read an unfinished surface and showed a noisy frame
+    until the GPU caught up. The fence wait already exists for direct scanout; reuse it for the copy path and
+    create its retry timer even when dpu-scanout is off.
+    """
+    source = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+    text = source.read_text()
+    marker = 'TB710FU iPadOS 27: wait for the GPU fences submitted with a swap before reading its surface'
+    if marker in text:
+        return
+    require('startVsync();startDirect();return true;' in text, 'display start anchor missing')
+    require('fenceTimer->setTimeoutUS(200);\n        return false;' in text, 'display fence timer anchor missing')
+    require('noteSurface(surface,memory);\n        const bool half=nativeHalf(' in text, 'display copy anchor missing')
+    text = text.replace(
+        '    bool start(IOService *provider) override {\n        if(!startDisplay(provider))return false;\n        publishOneLayer();\n        startVsync();startDirect();return true;\n    }',
+        '''    bool start(IOService *provider) override {
+        if(!startDisplay(provider))return false;
+        publishOneLayer();
+        startVsync();startDirect();
+        /* TB710FU iPadOS 27: the copy path waits on the swap's GPU fences, so its retry timer exists even without dpu-scanout. */
+        if(!fenceTimer) {
+            IOWorkLoop *loop=getWorkLoop();
+            if(loop) {
+                fenceTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired);
+                if(fenceTimer && loop->addEventSource(fenceTimer)!=kIOReturnSuccess)OSSafeReleaseNULL(fenceTimer);
+            }
+        }
+        return true;
+    }''', 1)
+    text = text.replace(
+        '        fenceTimer->setTimeoutUS(200);\n        return false;',
+        '        if(!fenceTimer)return true;\n        fenceTimer->setTimeoutUS(200);\n        return false;', 1)
+    text = text.replace(
+        '        noteSurface(surface,memory);\n        const bool half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));',
+        '''        noteSurface(surface,memory);
+        /* TB710FU iPadOS 27: wait for the GPU fences submitted with a swap before reading its surface. */
+        if(!gpuWrote(request)){transferred=true;return;}
+        const bool half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));''', 1)
+    require(marker in text, 'display fence wait patch did not apply')
+    source.write_text(text)
+
+if not MACOS:
+    patch_display_fence_wait()
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 
 
