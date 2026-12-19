@@ -21,20 +21,29 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#include <kern/clock.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
+#include "QcomUcsi.h"
+#include "QcomAltmode.h"
 extern "C" {
 #include "Tb710fuBattmgr.h"
 #include "Tb710fuPowerLink.h"
+void tb710fu_smc_publish(void);
+void tb710fu_smc_update(bool present, bool external, int32_t voltage_mv);
 }
 
 extern "C" Tb710fuPowerLink *tb710fu_power_link_acquire(const char *, uint32_t, uint32_t,
                                                         const Tb710fuPowerLinkClient *, void *) __attribute__((weak_import));
 extern "C" int tb710fu_power_link_send(Tb710fuPowerLink *, const void *, uint32_t) __attribute__((weak_import));
+extern "C" void tb710fu_otg_ucsi_update(int connected, int usb, int partner, uint32_t status) __attribute__((weak_import));
+extern "C" void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uint8_t mux_ctrl,
+                                          uint16_t svid, uint8_t pin_assignment,
+                                          uint8_t hpd_state, uint8_t hpd_irq) __attribute__((weak_import));
 
 // [0] stage (1 class up, 2 channel registered, 3 channel up, 4 published; negative: the step that failed),
 // [1] percent, [2] mV, [3] mA, [4] temperature (raw hundredths), [5] flags (bit 0 present, 1 external, 2 charging,
@@ -50,6 +59,22 @@ extern "C" {volatile int32_t native_battery_raw[10];}
 namespace {
 constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 560;
 constexpr char kChannel[] = "PMIC_RTR_ADSP_APPS";
+static_assert(kMessage >= QCOM_UCSI_MAX_MESSAGE, "GLINK intents must hold UCSI 2.x");
+
+struct PowerSample {
+    Tb710fuBatterySnapshot readings;
+    uint32_t valid;
+    uint32_t cycle;
+    uint64_t time;
+};
+
+IOSimpleLock *gPowerSampleLock;
+PowerSample gPowerSample;
+
+bool hasSampleFields(uint32_t valid, uint32_t fields)
+{
+    return (valid & fields) == fields;
+}
 
 // One line per boot describing what the ADT says about the path this driver needs. Read-only.
 void survey()
@@ -78,6 +103,7 @@ class Tb710fuBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(Tb710fuBattery)
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *request = nullptr, *refresh = nullptr;
+    IOTimerEventSource *ucsiTimer = nullptr;
     IOInterruptEventSource *inbox = nullptr;
     IOSimpleLock *ringLock = nullptr;
     struct {uint32_t length; uint8_t data[kMessage];} ring[kRing];
@@ -86,12 +112,21 @@ class Tb710fuBattery : public IOPMPowerSource {
     bool wasUp = false, published = false;
     uint32_t refreshes = 0;
     Tb710fuBattmgr bm;
+    QcomUcsi ucsi = {};
+    QcomAltmode altmode = {};
+    uint32_t ucsiPending = 0;
+    bool ucsiEnabled = true;
     uint32_t sdpLimit = 0;
     Tb710fuPowerLink *link = nullptr;
 
     static void linkState(void *context, int up) {
         Tb710fuBattery *self = static_cast<Tb710fuBattery *>(context);
-        if (!up) __atomic_store_n(&self->channelLost, 1u, __ATOMIC_RELEASE);
+        if (!up) {
+            IOSimpleLockLock(self->ringLock);
+            self->ringHead = self->ringCount = 0;
+            IOSimpleLockUnlock(self->ringLock);
+            __atomic_store_n(&self->channelLost, 1u, __ATOMIC_RELEASE);
+        }
         __atomic_store_n(&self->channelUp, up ? 1u : 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&self->channelChanged, 1u, __ATOMIC_RELEASE);
         self->inbox->interruptOccurred(nullptr, nullptr, 0);
@@ -119,6 +154,70 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (tb710fu_power_link_send(link, out, n)) native_battery_stats[15] = native_battery_stats[15] + 1;  // the timer skips the field
         request->setTimeoutMS(kRequestMs);
     }
+    void reportUcsi() {
+        setProperty("Tb710fuUcsiState", static_cast<uint64_t>(ucsi.state), 32);
+        setProperty("Tb710fuUcsiVersion", ucsi.version, 32);
+        setProperty("Tb710fuUcsiStatusValid", ucsi.status_valid ? kOSBooleanTrue : kOSBooleanFalse);
+        setProperty("Tb710fuUcsiStatus", ucsi.status_valid ? ucsi.status : 0, 32);
+        setProperty("Tb710fuUcsiRDO", ucsi.status_valid ? ucsi.rdo : 0, 32);
+    }
+    void sendUcsi(const uint8_t *data, uint32_t length) {
+        if (length && !tb710fu_power_link_send(link, data, length)) {
+            ucsiPending = ucsi_get32(data + 8);
+            ucsiTimer->setTimeoutMS(5000);
+        } else if (length) {
+            ucsi.state = kUcsiFailed;
+            ucsi.status_valid = 0;
+        } else if (ucsi.polling && ucsi.state != kUcsiFailed) {
+            ucsiTimer->setTimeoutMS(kUcsiPollMs);
+        }
+        reportUcsi();
+    }
+    void receiveUcsi(const uint8_t *data, uint32_t length) {
+        if (!wasUp || !ucsiEnabled || length < 12 || ucsi.state == kUcsiFailed) return;
+        const uint32_t opcode = ucsi_get32(data + 8);
+        if (opcode == kUcsiOpNotify) {
+            // Outstanding commands already read CCI, and the PPM keeps connector changes latched until ACK.
+            if (ucsiPending || ucsi.polling || ucsi.state != kUcsiReady) return;
+        } else {
+            if (!ucsiPending || opcode != ucsiPending) return;
+            if (opcode == kUcsiOpRead && length != 64 && length != QCOM_UCSI_MAX_MESSAGE) return;
+            if (opcode == kUcsiOpWrite && length != 16) return;
+            ucsiTimer->cancelTimeout();
+            ucsiPending = 0;
+            if (ucsi_get32(data + length - 4)) {
+                ucsi.state = kUcsiFailed;
+                ucsi.status_valid = 0;
+                reportUcsi();
+                return;
+            }
+        }
+        uint8_t out[QCOM_UCSI_MAX_MESSAGE];
+        const uint32_t changes = ucsi.changes;
+        const bool firstStatus = !ucsi.status_valid;
+        const uint32_t n = ucsi_receive(&ucsi, data, length, out);
+        sendUcsi(out, n);
+        if (ucsi.status_valid && tb710fu_otg_ucsi_update) {
+            tb710fu_otg_ucsi_update(ucsi.connected, ucsi.usb, ucsi.partner, ucsi.status);
+        }
+        if (ucsi.changes != changes || (firstStatus && ucsi.status_valid)) {
+            tb710fu_battmgr_refresh(&bm, 0);
+            pump();
+        }
+    }
+    static void ucsiAction(OSObject *owner, IOTimerEventSource *) {
+        Tb710fuBattery *self = OSDynamicCast(Tb710fuBattery, owner);
+        if (!self || !self->wasUp) return;
+        if (self->ucsiPending) {
+            self->ucsiPending = 0;
+            self->ucsi.state = kUcsiFailed;
+            self->ucsi.status_valid = 0;
+        }
+        uint8_t out[QCOM_UCSI_MAX_MESSAGE];
+        const uint32_t n = self->ucsi.state == kUcsiFailed ? 0 : ucsi_tick(&self->ucsi, out);
+        if (self->ucsi.state == kUcsiFailed) self->ucsi.status_valid = 0;
+        self->sendUcsi(out, n);
+    }
     void number(const char *key, int64_t value) {
         const OSSymbol *symbol = OSSymbol::withCString(key);
         OSNumber *n = OSNumber::withNumber((unsigned long long)value, 32);
@@ -140,6 +239,12 @@ class Tb710fuBattery : public IOPMPowerSource {
     void publish() {
         Tb710fuBatterySnapshot s = {};
         tb710fu_battmgr_snapshot(&bm, &s);
+        if (IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE)) {
+            const PowerSample sample = {s, bm.valid, bm.cycles_done, mach_absolute_time()};
+            IOSimpleLockLock(lock);
+            gPowerSample = sample;
+            IOSimpleLockUnlock(lock);
+        }
         setBatteryInstalled(s.present);
         if (s.external_known) {
             setExternalConnected(s.external);
@@ -156,6 +261,13 @@ class Tb710fuBattery : public IOPMPowerSource {
                                     : (s.time_to_empty_min >= 0 ? s.time_to_empty_min : 0xffff));
         if (s.external_known && s.status_known) flag("FullyCharged", s.fully_charged);
         number("InstantAmperage", s.current_ma);
+        setProperty("Tb710fuUsbInputVoltageMv", static_cast<uint32_t>(s.adapter_mv), 32);
+        setProperty("Tb710fuUsbInputCurrentMa", static_cast<uint32_t>(s.adapter_ma), 32);
+        setProperty("Tb710fuUsbCurrentMaxUa", static_cast<uint32_t>(s.usb_max_ua), 32);
+        setProperty("Tb710fuUsbInputLimitUa", static_cast<uint32_t>(s.usb_limit_ua), 32);
+        setProperty("Tb710fuUsbSourceWatts", static_cast<uint32_t>(s.source_watts), 32);
+        setProperty("Tb710fuUsbPdVerified", static_cast<uint32_t>(s.pd_verified), 32);
+        setProperty("Tb710fuUsbInputSuspended", static_cast<uint32_t>(s.input_suspended), 32);
         if (s.temperature_valid) number("Temperature", s.temperature);
         if (s.raw_mah > 0) number("AppleRawCurrentCapacity", s.raw_mah);
         if (s.full_mah > 0) {number("AppleRawMaxCapacity", s.full_mah); number("NominalChargeCapacity", s.full_mah);}
@@ -178,7 +290,7 @@ class Tb710fuBattery : public IOPMPowerSource {
             if (s.external) {
                 OSNumber *w = OSNumber::withNumber((unsigned long long)s.adapter_watts, 32),
                          *mv = OSNumber::withNumber((unsigned long long)s.adapter_mv, 32),
-                         *ma = OSNumber::withNumber((unsigned long long)s.adapter_ma, 32);
+                         *ma = OSNumber::withNumber((unsigned long long)(s.usb_max_ua > 0 ? s.usb_max_ua / 1000 : s.adapter_ma), 32);
                 if (w) {adapter->setObject(kIOPMPSAdapterDetailsWattsKey, w); w->release();}
                 if (mv) {adapter->setObject(kIOPMPSAdapterDetailsVoltage, mv); mv->release();}
                 if (ma) {adapter->setObject(kIOPMPSAdapterDetailsAmperageKey, ma); ma->release();}
@@ -194,6 +306,7 @@ class Tb710fuBattery : public IOPMPowerSource {
         native_battery_stats[10] = (bm.valid >> BmUsbType) & 1 ? bm.value[BmUsbType] : -1;
         native_battery_stats[11] = s.full_mah; native_battery_stats[12] = s.design_mah; native_battery_stats[13] = s.cycles;
         recordRaw();
+        tb710fu_smc_update(s.present, s.external_known && s.external, s.voltage_mv);
         if (!published && !s.charge_known) return;  // no charge reading yet: 0 % would read as an empty battery
         if (!published) {
             // The properties are in place before anyone finds the service.
@@ -226,6 +339,10 @@ class Tb710fuBattery : public IOPMPowerSource {
             // A down/up pair may coalesce into one event. Remember the loss so the readings are re-read.
             if (__atomic_exchange_n(&self->channelLost, 0u, __ATOMIC_ACQ_REL)) {
                 self->request->cancelTimeout();
+                self->ucsiTimer->cancelTimeout();
+                self->ucsiPending = 0;
+                self->ucsi = {};
+                self->reportUcsi();
                 tb710fu_battmgr_init(&self->bm);
                 self->bm.sdp_limit_ua = self->sdpLimit;
                 self->wasUp = false;
@@ -238,6 +355,14 @@ class Tb710fuBattery : public IOPMPowerSource {
                 tb710fu_power_link_send(self->link, enable, tb710fu_battmgr_enable_request(enable));
                 tb710fu_battmgr_refresh(&self->bm, 1);
                 self->pump();
+                if (self->ucsiEnabled) {
+                    uint8_t out[QCOM_UCSI_MAX_MESSAGE];
+                    const uint32_t n = ucsi_start(&self->ucsi, out);
+                    self->sendUcsi(out, n);
+                    uint8_t amReq[QCOM_ALTMODE_REQ_BYTES];
+                    memset(&self->altmode, 0, sizeof(self->altmode));
+                    (void)tb710fu_power_link_send(self->link, amReq, altmode_enable_request(amReq));
+                }
                 self->refresh->setTimeoutMS(kRefreshMs);
                 printf("TB710FU battery: channel up\n");
             }
@@ -261,6 +386,31 @@ class Tb710fuBattery : public IOPMPowerSource {
             }
             IOSimpleLockUnlock(self->ringLock);
             if (!length) break;
+            if (length >= 12 && ucsi_get32(data) == QCOM_UCSI_OWNER) {
+                self->receiveUcsi(data, length);
+                continue;
+            }
+            if (length >= 12 && altmode_get32(data) == QCOM_ALTMODE_OWNER) {
+                uint8_t amAck[QCOM_ALTMODE_REQ_BYTES];
+                int changed = 0;
+                const uint32_t n = altmode_receive(&self->altmode, data, length, amAck, &changed);
+                if (n && self->wasUp && self->link) {
+                    (void)tb710fu_power_link_send(self->link, amAck, n);
+                }
+                if (changed) {
+                    printf("TB710FU AltMode: port=%u orient=%u mux=%u svid=0x%04x pin=%u hpd=%u irq=%u (cnt=%u)\n",
+                           self->altmode.port, self->altmode.orientation, self->altmode.mux_ctrl,
+                           self->altmode.svid, self->altmode.pin_assignment,
+                           self->altmode.hpd_state, self->altmode.hpd_irq, self->altmode.notifies);
+                    if (tb710fu_dp_altmode_update) {
+                        tb710fu_dp_altmode_update(self->altmode.port, self->altmode.orientation,
+                                                  self->altmode.mux_ctrl, self->altmode.svid,
+                                                  self->altmode.pin_assignment,
+                                                  self->altmode.hpd_state, self->altmode.hpd_irq);
+                    }
+                }
+                continue;
+            }
             const int result = tb710fu_battmgr_receive(&self->bm, data, length);
             if (result == BmAnswer || result == BmCycleDone) self->request->cancelTimeout();
             self->handle(result);
@@ -287,13 +437,18 @@ public:
         uint32_t ma = 0;
         if (PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma)) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
         sdpLimit = bm.sdp_limit_ua;
+        uint32_t enableUcsi = 1;
+        PE_parse_boot_argn("tb710fu-ucsi", &enableUcsi, sizeof enableUcsi);
+        ucsiEnabled = enableUcsi != 0;
         loop = IOWorkLoop::workLoop();
         ringLock = IOSimpleLockAlloc();
         inbox = IOInterruptEventSource::interruptEventSource(this, &Tb710fuBattery::inboxAction);
         request = IOTimerEventSource::timerEventSource(this, &Tb710fuBattery::requestAction);
         refresh = IOTimerEventSource::timerEventSource(this, &Tb710fuBattery::refreshAction);
-        if (!loop || !ringLock || !inbox || !request || !refresh || loop->addEventSource(inbox) != kIOReturnSuccess ||
-            loop->addEventSource(request) != kIOReturnSuccess || loop->addEventSource(refresh) != kIOReturnSuccess)
+        ucsiTimer = IOTimerEventSource::timerEventSource(this, &Tb710fuBattery::ucsiAction);
+        if (!loop || !ringLock || !inbox || !request || !refresh || !ucsiTimer ||
+            loop->addEventSource(inbox) != kIOReturnSuccess || loop->addEventSource(request) != kIOReturnSuccess ||
+            loop->addEventSource(refresh) != kIOReturnSuccess || loop->addEventSource(ucsiTimer) != kIOReturnSuccess)
             return false;
         native_battery_stats[0] = 1;
         if (!tb710fu_power_link_acquire || !tb710fu_power_link_send) {
@@ -318,6 +473,45 @@ OSDefineMetaClassAndStructors(Tb710fuBattery, IOPMPowerSource)
 // Called by Macos27Services.cpp before postModLoad (the constructor below is deferred, like the AES class).
 extern "C" void tb710fu_battery_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuBattery.cpp");
 
+extern "C" void tb710fu_battery_report(void)
+{
+    IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE);
+    if (!lock || !IOSimpleLockTryLock(lock)) {
+        printf("TB710FU power: PMIC GLINK sample unavailable\n");
+        return;
+    }
+    const PowerSample sample = gPowerSample;
+    IOSimpleLockUnlock(lock);
+    if (!sample.time) {
+        printf("TB710FU power: waiting for first PMIC GLINK refresh\n");
+        return;
+    }
+
+    uint64_t ageNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - sample.time, &ageNs);
+    const Tb710fuBatterySnapshot &s = sample.readings;
+    printf("TB710FU power: source=pmic-glink cycle=%u age_ms=%llu external=%d charging=%d\n",
+           sample.cycle, (unsigned long long)(ageNs / 1000000),
+           hasSampleFields(sample.valid, 1u << BmUsbOnline) ? s.external : -1,
+           hasSampleFields(sample.valid, (1u << BmUsbOnline) | (1u << BmStatus)) ? s.charging : -1);
+    printf("TB710FU power: adapter_type=%d source_w=%d usb_max_ua=%d usb_limit_ua=%d pd_verified=%d input_suspended=%d\n",
+           s.adapter_type, s.source_watts, s.usb_max_ua, s.usb_limit_ua, s.pd_verified, s.input_suspended);
+    if (hasSampleFields(sample.valid, (1u << BmPresent) | (1u << BmVoltage) | (1u << BmCurrent)) &&
+        s.present && s.voltage_mv > 0) {
+        printf("TB710FU power: battery_mv=%d battery_ma=%d battery_mw=%lld (negative=discharge)\n",
+               s.voltage_mv, s.current_ma, (long long)s.voltage_mv * s.current_ma / 1000);
+    } else {
+        printf("TB710FU power: battery sample unavailable\n");
+    }
+    if (hasSampleFields(sample.valid, (1u << BmUsbOnline) | (1u << BmUsbVoltage) | (1u << BmUsbCurrent)) &&
+        s.external && s.adapter_mv > 0) {
+        printf("TB710FU power: usb_mv=%d usb_ma=%d usb_mw=%lld\n",
+               s.adapter_mv, s.adapter_ma, (long long)s.adapter_mv * s.adapter_ma / 1000);
+    } else {
+        printf("TB710FU power: USB input sample unavailable\n");
+    }
+}
+
 extern "C" void tb710fu_battery_start(void)
 {
     uint32_t enabled = 0;
@@ -325,6 +519,8 @@ extern "C" void tb710fu_battery_start(void)
         printf("TB710FU battery: not requested (add battery=1)\n");
         return;
     }
+    __atomic_store_n(&gPowerSampleLock, IOSimpleLockAlloc(), __ATOMIC_RELEASE);
+    tb710fu_smc_publish();
     survey();
     Tb710fuBattery *battery = OSTypeAlloc(Tb710fuBattery);
     if (!battery || !battery->init() || !battery->attach(IOService::getPlatform())) {

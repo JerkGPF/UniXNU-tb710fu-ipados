@@ -72,6 +72,12 @@ extern void tb710fu_a750_report(void)
     __attribute__((weak_import));
 extern void tb710fu_backlight_report(void)
     __attribute__((weak_import));
+extern void tb710fu_cpufreq_report(void)
+    __attribute__((weak_import));
+extern void tb710fu_battery_report(void)
+    __attribute__((weak_import));
+extern void tb710fu_adsp_report(void)
+    __attribute__((weak_import));
 extern void tb710fu_wifi_cdc_command(const char *arg)
     __attribute__((weak_import));
 /* ShengUfs's read-only survey of the display's SMMU bank (boot-arg sheng-dpu=2) fills
@@ -715,7 +721,7 @@ static unsigned cdc_verb(const char *verb)
     static const char *const names[] = {
         NULL, "edl", "reboot", "bootloader", "recovery", "ps",
         "help", "ls", "cat", "stat", "ioreg", "disp", "frame", "gpu",
-        "bl", "input", "wifi", "type"
+        "bl", "input", "wifi", "type", "cpu", "power"
     };
     for (unsigned id = 1u; id < sizeof(names) / sizeof(names[0]); ++id) {
         const char *name = names[id];
@@ -900,6 +906,8 @@ static void cdc_shell_help(void)
     cdc_log("TB710FU SHELL:   gpu             GPU submission and completion counters\n");
     cdc_log("TB710FU SHELL:   bl [off|on|N]   SY7758 backlight status or control\n");
     cdc_log("TB710FU SHELL:   input           Touchscreen and PMIC keys status\n");
+    cdc_log("TB710FU SHELL:   cpu             CPU EPSS/L3/DDR frequency and thermal caps\n");
+    cdc_log("TB710FU SHELL:   power           PMIC GLINK battery, USB input and ADSP state\n");
     cdc_log("TB710FU SHELL:   edl             3 s hands-free EDL reset\n");
     cdc_log("TB710FU SHELL:   reboot          PSCI SYSTEM_RESET\n");
     cdc_log("TB710FU SHELL:   bootloader      reboot into the bootloader\n");
@@ -991,6 +999,17 @@ static void cdc_exec_pending_cmd(void)
         cdc_log("TB710FU CDC: cmd=type\n");
         if (tb710fu_input_type) tb710fu_input_type(arg);
         else cdc_log("TB710FU SHELL: type unavailable\n");
+        return;
+    } else if (cmd == 18u) {
+        cdc_log("TB710FU CDC: cmd=cpu\n");
+        if (tb710fu_cpufreq_report) tb710fu_cpufreq_report();
+        else cdc_log("TB710FU SHELL: cpu unavailable\n");
+        return;
+    } else if (cmd == 19u) {
+        cdc_log("TB710FU CDC: cmd=power\n");
+        if (tb710fu_battery_report) tb710fu_battery_report();
+        else cdc_log("TB710FU SHELL: power unavailable\n");
+        if (tb710fu_adsp_report) tb710fu_adsp_report();
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;

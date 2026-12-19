@@ -48,13 +48,15 @@ int tb710fu_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void tb710fu_fw_close(void *handle);
 }
 
+extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t, uint32_t, uint32_t) __attribute__((weak_import));
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 // [0] stage (see Stage; negative: the step that failed), [1] last error, [2] IPCC interrupts, [3] the DSP's slave-kernel bits (-1 no
 // item), [4] items (bit 0 SMP2P in 443, 1 out 429, 2 GLINK 478, 3 479, 4 480, 8 our partition, 9 global partition), [5] QMP state | AOSS
 // link bits << 8, [6] RSC DRV id, [7] adsp.mbn KiB, [8] ms from the start call to "ready", [9] GLINK messages in, [10] out, [11] channels
 // up (bit per client) | version agreed << 14 | link broken << 15, [12] channel opens nobody serves, [13] last SCM x0, [14] its x1,
 // [15] votes: lcx index | lmx index << 8 | RSC done interrupts << 16 | RSC interrupt attach failure bit 23
-extern "C" {volatile int32_t native_tb710fu_adsp_stats[16]; char native_tb710fu_adsp_text[96];}
+extern "C" {volatile int32_t native_tb710fu_adsp_stats[16]; char native_tb710fu_adsp_text[96]; int tb710fu_adsp_trigger_als(int start);}
 
 namespace {
 enum Stage {
@@ -69,7 +71,7 @@ constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480,
 constexpr uint32_t kSpiIpcc = 229, kSpiRsc = 5;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
 constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16;
-constexpr unsigned kClients = 2, kQueue = 8, kMessageMax = 560;
+constexpr unsigned kClients = 8, kQueue = 16, kMessageMax = 1200;
 constexpr char kFirmwareDefault[] = "/private/var/firmware/qcom/sm8650/xiaoxin/gt";
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va;};
@@ -102,6 +104,8 @@ bool gGlinkStarted;
 QcomRscLayout gLayout;
 uint32_t gRscIrqBits;
 volatile uint32_t gPending, gRscDone;
+volatile uint32_t gRscIrqCount, gRscForeign, gIpccForeign;
+bool gRscSpiAttached;
 
 // ---- clients ----
 struct Message {uint32_t length; uint8_t data[kMessageMax];};
@@ -116,12 +120,14 @@ struct Tb710fuPowerLink {
     QcomGlinkChannel *glink;
     Message *queue;  // kQueue slots
     uint32_t head, count;
+    uint32_t tx_data, tx_done; // Snapshots for the report, protected by gClientLock.
 };
 
 namespace {
 Tb710fuPowerLink gClients[kClients];
 uint32_t gClientCount;
 IOLock *gClientLock;
+IOLock *volatile gAppsSmmuLock;
 
 void wake(uint32_t bits) {
     __atomic_fetch_or(&gPending, bits, __ATOMIC_RELEASE);
@@ -130,23 +136,43 @@ void wake(uint32_t bits) {
 
 // ---- interrupts: acknowledge, record, wake ----
 void ipccIrq(void *) {
+    static uint32_t sEmptyStreak = 0;
     uint32_t bits = 0;
+    unsigned drained = 0;
     for (unsigned n = 0; n < 32; ++n) {
         const uint32_t id = rd(gIpcc, QCOM_IPCC_RECV_ID);
         if (id == QCOM_IPCC_NONE) break;
+        ++drained;
         wr(gIpcc, QCOM_IPCC_RECV_CLEAR, id);
         if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P)) bits |= kEvSmp2p;
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvGlink;
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvAop;
     }
     native_tb710fu_adsp_stats[2] = native_tb710fu_adsp_stats[2] + 1;
+    if (!drained) {
+        __atomic_fetch_add(&gIpccForeign, 1u, __ATOMIC_RELAXED);
+        if (++sEmptyStreak >= 64u && armcpu_spi_mask) {
+            (void)armcpu_spi_mask(32 + kSpiIpcc, true);
+        }
+        return;
+    }
+    sEmptyStreak = 0;
     if (bits) wake(bits);
 }
 void rscIrq(void *) {
+    static uint32_t sForeignStreak = 0;
     const uint32_t status = rd(gRsc, kRscTcs + gLayout.irq_status) & gRscIrqBits;
-    if (!status) return;
+    if (!status) {
+        __atomic_fetch_add(&gRscForeign, 1u, __ATOMIC_RELAXED);
+        if (++sForeignStreak >= 64u && armcpu_spi_mask) {
+            (void)armcpu_spi_mask(32 + kSpiRsc, true);
+        }
+        return;
+    }
+    sForeignStreak = 0;
     wr(gRsc, kRscTcs + gLayout.irq_clear, status);
     __atomic_fetch_or(&gRscDone, status, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gRscIrqCount, 1u, __ATOMIC_RELAXED);
     native_tb710fu_adsp_stats[15] = native_tb710fu_adsp_stats[15] + (1 << 16);
     wake(kEvRsc);
 }
@@ -246,15 +272,24 @@ int gTcs = -1;
 // 0 to 2 (tcs-config lists the active type first); a request whose done interrupt is not seen still counts (bit 15 of [15]).
 int vote(uint32_t lcx, uint32_t lmx) {
     if (gTcs < 0) {
+        constexpr uint32_t bit = 1u << 1;
+        if (tb710fu_rpmh_irq_update) {
+            if (tb710fu_rpmh_irq_update(reinterpret_cast<uintptr_t>(gRsc.va) + kRscTcs,
+                                       bit, bit) == UINT32_MAX)
+                return -EIO;
+        } else {
+            wr(gRsc, kRscTcs, rd(gRsc, kRscTcs) | bit);
+        }
         gTcs = 1;
-        gRscIrqBits = 1u << gTcs;
-        wr(gRsc, kRscTcs + 0, rd(gRsc, kRscTcs + 0) | gRscIrqBits);  // IRQ_ENABLE for our TCS
+        gRscIrqBits = bit;
     }
     const uint32_t addresses[2] = {gLcx.address, gLmx.address}, values[2] = {lcx, lmx};
     QcomRpmhWrite writes[16];
     const unsigned n = qcom_rpmh_active_request(&gLayout, (unsigned)gTcs, addresses, values, 2, writes, 16);
     if (!n) return -22;
     __atomic_store_n(&gRscDone, 0, __ATOMIC_RELEASE);
+    wr(gRsc, kRscTcs + 0, rd(gRsc, kRscTcs + 0) | gRscIrqBits);  // IRQ_ENABLE for our TCS only during active vote
+    if (gRscSpiAttached && armcpu_spi_mask) (void)armcpu_spi_mask(32 + kSpiRsc, false);
     for (unsigned i = 0; i < n; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
     uint64_t deadline;
     clock_interval_to_deadline(100, kMillisecondScale, &deadline);
@@ -263,6 +298,10 @@ int vote(uint32_t lcx, uint32_t lmx) {
     if (!done && (rd(gRsc, kRscTcs + gLayout.irq_status) & gRscIrqBits)) done = true;  // one look in case the line is not ours
     const unsigned m = qcom_rpmh_finish(&gLayout, (unsigned)gTcs, writes, 16);
     for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
+    // Keep APPS RSC SPI masked when idle so shared-RSC polling clients (e.g. CpuFreq DDR TCS 2)
+    // cannot trigger an unhandled level-triggered IRQ storm on cpu0.
+    wr(gRsc, kRscTcs + 0, rd(gRsc, kRscTcs + 0) & ~gRscIrqBits);
+    if (gRscSpiAttached && armcpu_spi_mask) (void)armcpu_spi_mask(32 + kSpiRsc, true);
     native_tb710fu_adsp_stats[15] = (native_tb710fu_adsp_stats[15] & ~0xffff) | (int32_t)(lcx | lmx << 8 | (done ? 0 : 1u << 15));
     return 0;
 }
@@ -438,7 +477,15 @@ void serviceGlink() {
     qcom_glink_poll(&gGlink);
     pumpSends();
     uint32_t up = 0;
-    for (unsigned i = 0; i < gClientCount; ++i) if (gClients[i].glink && gClients[i].glink->up) up |= 1u << i;
+    IOLockLock(gClientLock);
+    for (unsigned i = 0; i < gClientCount; ++i) {
+        Tb710fuPowerLink &c = gClients[i];
+        if (!c.glink) continue;
+        if (c.glink->up) up |= 1u << i;
+        c.tx_data = c.glink->tx_data;
+        c.tx_done = c.glink->tx_done;
+    }
+    IOLockUnlock(gClientLock);
     native_tb710fu_adsp_stats[9] = (int32_t)gGlink.rx_messages;
     native_tb710fu_adsp_stats[10] = (int32_t)gGlink.tx_messages;
     native_tb710fu_adsp_stats[11] = (int32_t)(up | (uint32_t)gGlink.version_agreed << 14 | (uint32_t)gGlink.broken << 15);
@@ -482,7 +529,10 @@ void applyClients() {
     IOLockLock(gClientLock);
     for (unsigned i = 0; i < gClientCount; ++i) {
         Tb710fuPowerLink &c = gClients[i];
-        if (!c.glink) c.glink = qcom_glink_channel(&gGlink, c.name, c.intent_size, c.intent_count, c.storage, &glue, &c, 0);
+        if (!c.glink) {
+            const int openNow = (strcmp(c.name, "IPCRTR") == 0) ? 1 : 0;
+            c.glink = qcom_glink_channel(&gGlink, c.name, c.intent_size, c.intent_count, c.storage, &glue, &c, openNow);
+        }
     }
     IOLockUnlock(gClientLock);
 }
@@ -516,7 +566,12 @@ bool attachIrqs() {
         IOSleep(250);
     }
     if (rc) {fail(StDoorbells, rc); return false;}
-    if (armcpu_spi_attach(32 + kSpiRsc, false, rscIrq, nullptr, nullptr, nullptr)) native_tb710fu_adsp_stats[15] |= 0x80u << 16;
+    if (armcpu_spi_attach(32 + kSpiRsc, false, rscIrq, nullptr, nullptr, nullptr)) {
+        native_tb710fu_adsp_stats[15] |= 0x80u << 16;
+    } else {
+        gRscSpiAttached = true;
+        if (armcpu_spi_mask) (void)armcpu_spi_mask(32 + kSpiRsc, true);
+    }
     const uint32_t enable[3] = {qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P),
                                 qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP),
                                 qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)};
@@ -679,13 +734,22 @@ void adspThread(void *, wait_result_t) {
     stage(StMapped);
     survey();
     stage(StSurveyed);
-    if (mode < 2 || !start() || !startGlink()) return;
-    // From here on the thread only answers doorbells and client sends; with nothing pending it sleeps without a deadline, except while
-    // a send waits for an intent or FIFO room (then it looks again every second).
+    if (mode < 2 || !start()) return;
+    unsigned alsMode = 0;
+    if (PE_parse_boot_argn("tb710fu-als", &alsMode, sizeof alsMode) && alsMode == 2) {
+        /* The TB710FU iPadOS 27 M1 image does not link the sensor/backlight-panel stack; keep the legacy
+         * IPCRTR QRTR ALS probe (and its 80 ms worker) opt-in via tb710fu-als=2 so it adds no idle load. */
+        (void)tb710fu_adsp_trigger_als(1);
+    }
+    if (!startGlink()) return;
+    // Retry a queued send well within the audio client's 250 ms command deadline.
+    // Leave the worker idle when no client needs room or an intent.
     for (;;) {
         bool pending = false;
+        IOLockLock(gClientLock);
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
-        service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
+        IOLockUnlock(gClientLock);
+        service(waitEvents(pending ? 20u : 3600u * 1000u) | (pending ? kEvSend : 0));
     }
 }
 }  // namespace
@@ -726,6 +790,73 @@ extern "C" int tb710fu_power_link_send(Tb710fuPowerLink *c, const void *data, ui
     IOLockUnlock(gClientLock);
     wake(kEvSend);
     return 0;
+}
+
+extern "C" int tb710fu_adsp_is_ready(void) {
+    return gGlinkStarted && native_tb710fu_adsp_stats[0] >= StGlink && !(gSlave & kFatal);
+}
+
+extern "C" int tb710fu_adsp_has_fatal(void) {
+    return (gSlave & kFatal) != 0;
+}
+
+extern "C" IOLock *tb710fu_apps_smmu_lock(void) {
+    IOLock *lock = __atomic_load_n(&gAppsSmmuLock, __ATOMIC_ACQUIRE);
+    if (lock) return lock;
+    IOLock *fresh = IOLockAlloc(), *expected = nullptr;
+    if (!fresh) return nullptr;
+    if (__atomic_compare_exchange_n(&gAppsSmmuLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return fresh;
+    IOLockFree(fresh);
+    return expected;
+}
+
+extern "C" void tb710fu_adsp_report(void) {
+    printf("TB710FU ADSP: stage=%d ipcc_irq=%d rsc_irq=%u rsc_for=%u ipcc_for=%u\n",
+           native_tb710fu_adsp_stats[0], native_tb710fu_adsp_stats[2],
+           __atomic_load_n(&gRscIrqCount, __ATOMIC_RELAXED),
+           __atomic_load_n(&gRscForeign, __ATOMIC_RELAXED),
+           __atomic_load_n(&gIpccForeign, __ATOMIC_RELAXED));
+    if (!gClientLock) return;
+    uint32_t queued = 0, sent = 0, done = 0;
+    bool found = false;
+    IOLockLock(gClientLock);
+    for (unsigned i = 0; i < gClientCount; ++i) {
+        const Tb710fuPowerLink &c = gClients[i];
+        if (strcmp(c.name, "adsp_apps")) continue;
+        queued = c.count;
+        sent = c.tx_data;
+        done = c.tx_done;
+        found = true;
+        break;
+    }
+    IOLockUnlock(gClientLock);
+    if (found) printf("TB710FU ADSP: adsp_apps queued=%u sent=%u rx_done=%u\n", queued, sent, done);
+}
+
+extern "C" void tb710fu_qrtr_als_start(void);
+extern "C" void tb710fu_qrtr_als_tick(void);
+
+static void alsWorkerThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "tb710fu-als");
+    for (;;) {
+        IOSleep(80);
+        tb710fu_qrtr_als_tick();
+    }
+}
+
+static volatile int gAlsStarted = 0;
+
+extern "C" int tb710fu_adsp_trigger_als(int start) {
+    if (!start) return __atomic_load_n(&gAlsStarted, __ATOMIC_ACQUIRE);
+    if (!__atomic_exchange_n(&gAlsStarted, 1, __ATOMIC_ACQ_REL)) {
+        tb710fu_qrtr_als_start();
+        thread_t alsThread = nullptr;
+        if (kernel_thread_start(alsWorkerThread, nullptr, &alsThread) == KERN_SUCCESS) {
+            thread_deallocate(alsThread);
+        }
+    }
+    return 1;
 }
 
 extern "C" void tb710fu_adsp_probe(void) {
