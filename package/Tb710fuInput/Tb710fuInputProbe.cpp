@@ -40,9 +40,12 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/OSKextLib.h>
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/libkern.h>
 #include <mach/kmod.h>
@@ -225,41 +228,6 @@ uint64_t now_ns(void)
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns;
-}
-
-void compute_display_container_uuid(char out[37])
-{
-    /* Exact FNV-1a v5 UUID used by NativeLegacyDisplay::containerID() so
-     * WindowServer binds our touch digitizer to the 3200x2000 display. */
-    uint64_t seed = 0;
-    if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
-        OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
-        if (id && id->getLength() >= sizeof(seed)) {
-            memcpy(&seed, id->getBytesNoCopy(), sizeof(seed));
-        }
-        chosen->release();
-    }
-    static const char label[] = "builtin-display-container";
-    uint64_t h = 0xcbf29ce484222325ull;
-    uint8_t u[16];
-    for (unsigned i = 0; i < 8u; ++i) {
-        h = (h ^ ((seed >> (8u * i)) & 0xffu)) * 0x100000001b3ull;
-    }
-    for (unsigned half = 0; half < 2u; ++half) {
-        for (const char *c = label; *c; ++c) {
-            h = (h ^ (uint8_t)*c) * 0x100000001b3ull;
-        }
-        h = (h ^ half) * 0x100000001b3ull;
-        for (unsigned i = 0; i < 8u; ++i) {
-            u[half * 8u + i] = (uint8_t)(h >> (8u * i));
-        }
-    }
-    u[6] = (uint8_t)((u[6] & 0x0fu) | 0x50u);
-    u[8] = (uint8_t)((u[8] & 0x3fu) | 0x80u);
-    snprintf(out, 37,
-             "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
-             u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
-             u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
 }
 
 /* ---- GENI callbacks ---- */
@@ -667,15 +635,13 @@ const OSMetaClass *ensure_hid_metaclass()
     device->setProperty("VersionNumber", 0x0100, 32);
     device->setProperty("Transport", kind == kHidKeys ? "SPMI" : "SPI");
     if (kind == kHidTouch) {
-        /* Native macOS 27.3 Digitizer: let IOHIDEventDriver / AppleUserHIDEventService
-         * match (do NOT set Manufacturer="Apple", which hijacks the device onto
-         * AppleMultitouchHIDService), enable DigitizerCollectionDispatch for
-         * multi-finger collections, and bind kUSBContainerID/displayUUID to
-         * NativeLegacyDisplay's IOMFBUUID. */
-        char uuid[37];
-        compute_display_container_uuid(uuid);
-        device->setProperty("kUSBContainerID", uuid);
-        device->setProperty("displayUUID", uuid);
+        /* iPadOS 27 digitizer: AppleUserHIDEventDriver is a DriverKit driver
+         * that publishes its own event service usage pair after start, so the
+         * touch device advertises the Digitizer/Touch Screen primary usage and
+         * the guard below republishes it on the event service once matched.
+         * Reference: UniXNU-sheng package/HidInputProbe.cpp (working iPadOS 27
+         * touch on the same OS). Do NOT set Manufacturer="Apple", which
+         * hijacks the device onto AppleMultitouchHIDService. */
         device->setProperty("DisplayIntegrated", kOSBooleanTrue);
         device->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
     }
@@ -722,6 +688,312 @@ bool start_hid_device(::IOService *device, const char *product)
     device->registerService();
     TB710FU_LOG("%s started\n", product);
     return true;
+}
+
+/* ---- iPadOS 27 digitizer usage-pair guard (from UniXNU-sheng) ---- */
+
+static IORegistryEntry *find_hid_event_driver(IORegistryEntry *parent, unsigned depth)
+{
+    if (!parent || depth == 0u) return nullptr;
+    OSIterator *it = parent->getChildIterator(gIOServicePlane);
+    if (!it) return nullptr;
+    IORegistryEntry *found = nullptr;
+    while (OSObject *child = it->getNextObject()) {
+        IORegistryEntry *entry = OSDynamicCast(IORegistryEntry, child);
+        if (!entry) continue;
+        if (entry->metaCast("IOHIDEventDriver")) {
+            found = entry;
+            break;
+        }
+        if ((found = find_hid_event_driver(entry, depth - 1u))) break;
+    }
+    it->release();
+    return found;
+}
+
+static bool has_digitizer_usage_pair(IORegistryEntry *driver)
+{
+    OSObject *pageValue = driver->copyProperty("PrimaryUsagePage");
+    OSObject *usageValue = driver->copyProperty("PrimaryUsage");
+    OSNumber *page = OSDynamicCast(OSNumber, pageValue);
+    OSNumber *usage = OSDynamicCast(OSNumber, usageValue);
+    const bool paired = page && usage && page->unsigned32BitValue() == 0x0du &&
+                        usage->unsigned32BitValue() == 4u;
+    OSSafeReleaseNULL(usageValue);
+    OSSafeReleaseNULL(pageValue);
+    return paired;
+}
+
+static void publish_digitizer_usage(IORegistryEntry *driver)
+{
+    driver->setProperty("Built-In", kOSBooleanTrue);
+    driver->setProperty("DisplayIntegrated", kOSBooleanTrue);
+    /* backboardd's BKHIDDirectTouchEventProcessor drops digitizer events from
+     * a service that is not (0x0D, Touch Screen) and Built-In. */
+    driver->setProperty("PrimaryUsagePage", (unsigned long long)0x0du, 32);
+    driver->setProperty("PrimaryUsage", (unsigned long long)4u, 32);
+    if (IORegistryEntry *interfaceEntry = driver->getParentEntry(gIOServicePlane)) {
+        interfaceEntry->setProperty("Built-In", kOSBooleanTrue);
+        interfaceEntry->setProperty("DisplayIntegrated", kOSBooleanTrue);
+        interfaceEntry->setProperty("PrimaryUsagePage", (unsigned long long)0x0du, 32);
+        interfaceEntry->setProperty("PrimaryUsage", (unsigned long long)4u, 32);
+    }
+}
+
+/* ---- edge-tip flag on the event driver's dispatch (from UniXNU-sheng) ----
+ *
+ * SpringBoard's edge gestures (swipe up to unlock/home, bottom-edge pan) fail
+ * unless UIKit sees kIOHIDDigitizerEventFromEdgeTip (0x800) on contacts that
+ * begin within ~3 mm of a panel edge. The 24A446 IOHIDEventDriver never sets
+ * it, so this device's driver gets a copy of its 220-slot vtable whose
+ * dispatchEvent slot (198) wraps the original and adds the flag to the finger
+ * children of each digitizer collection. Every slot is authenticated against
+ * the original vtable with its 24A446 diversity before the copy is used; a
+ * different class or table is left untouched. */
+
+enum : unsigned {
+    kEdgeDriverSlots = 220u,
+    kEdgeDispatchSlot = 198u,
+    kEdgeGetTypeSlot = 18u,
+    kEdgeGetIntegerSlot = 23u,
+    kEdgeSetIntegerSlot = 24u,
+    kEdgeGetFixedSlot = 25u,
+    kEdgeContacts = 256u,
+};
+
+enum : uint32_t {
+    kEdgeTypeDigitizer = 11u,
+    kEdgeFieldX = 0xB0000u,
+    kEdgeFieldY = 0xB0001u,
+    kEdgeFieldIndex = 0xB0005u,
+    kEdgeFieldMask = 0xB0007u,
+    kEdgeFieldTouch = 0xB0009u,
+    kEdgeMaskTouch = 2u,
+    kEdgeFromEdgeTip = 0x800u,
+};
+
+enum : uint16_t {
+    kEdgeDivDispatch = 0x1134u,
+    kEdgeDivGetType = 0x8758u,
+    kEdgeDivGetInteger = 0x02c5u,
+    kEdgeDivSetInteger = 0x130eu,
+    kEdgeDivGetFixed = 0xf637u,
+    kEdgeVptrDiscriminator = 0xcda1u,
+};
+
+/* 48 panel pixels of 3048x2032, in the driver's normalised IOFixed coords. */
+static const int32_t kEdgeX = 48 * 65536 / 3048;
+static const int32_t kEdgeY = 48 * 65536 / 2032;
+
+static const uint16_t kEdgeSlotDiversity[kEdgeDriverSlots] = {
+    0x3771, 0x56b7, 0xbaa2, 0x3607, 0x2e4a, 0x3a87, 0x89a9, 0xfffc, 0xfc74, 0x5635, 0xbe60, 0x32e5,
+    0x9209, 0x4a6a, 0xedc5, 0x5c68, 0x6a10, 0x7a2a, 0xaf75, 0x137e, 0x0655, 0x43aa, 0x12e9, 0x4578,
+    0x4275, 0xff53, 0x1814, 0x122e, 0x13f6, 0x1d35, 0xacb1, 0x7eb0, 0x1262, 0x82eb, 0x164e, 0x37a5,
+    0xb659, 0x6c51, 0xa20f, 0xb3b6, 0x6bcb, 0x5a20, 0x5062, 0x00d7, 0x7c85, 0x8a26, 0x3539, 0x688b,
+    0x1e60, 0x1955, 0x0689, 0xc256, 0xa383, 0xf021, 0x1f0a, 0xb4bb, 0x8ffc, 0xb5b9, 0x8764, 0x5d96,
+    0x80d9, 0x0c9c, 0x5d0a, 0xcbcc, 0x617d, 0x848a, 0x2312, 0x3540, 0xc257, 0x3025, 0x9fc2, 0x5038,
+    0xc666, 0x6cc3, 0x550c, 0xa19a, 0xa51b, 0x4577, 0x573c, 0x1a4e, 0x6c3d, 0xb049, 0xc4b2, 0xc90d,
+    0x7d59, 0x4897, 0x3c68, 0xb085, 0x4529, 0x639f, 0xccfb, 0x55eb, 0xe933, 0xaec3, 0x5ec5, 0x5219,
+    0xc6b2, 0x8a43, 0x4a20, 0xd9f2, 0x981a, 0xa27f, 0xc4f9, 0x6b87, 0x60a1, 0x7e78, 0x36aa, 0x86ef,
+    0x9be9, 0x7318, 0x93b7, 0x638e, 0x61a6, 0x9175, 0x136b, 0xdb58, 0x4a31, 0x0988, 0x5393, 0xabe0,
+    0x0ad9, 0x6c99, 0xd52d, 0xe213, 0x308f, 0xd78d, 0x3a1d, 0xa390, 0x240b, 0x1b89, 0x8d3c, 0x2652,
+    0x7f14, 0x0759, 0x63c4, 0x800f, 0x9cc2, 0x02ac, 0x785f, 0xcc6b, 0x82cd, 0x808e, 0x37ce, 0xa4c7,
+    0xe8de, 0xa343, 0x4bc0, 0xf8a6, 0xac7f, 0x7974, 0xea1b, 0x4b35, 0x9eb4, 0x595a, 0x5b2b, 0x699e,
+    0x2b52, 0xf40e, 0x0ddb, 0x0f88, 0x8700, 0x36c3, 0x058e, 0xf16e, 0x3a71, 0xda1e, 0x10b6, 0x8654,
+    0x96c3, 0x4cb5, 0x19b8, 0x6518, 0x5717, 0xd2bf, 0x09fa, 0xad91, 0xd335, 0x4902, 0xae57, 0xaad9,
+    0x5299, 0xe604, 0x8660, 0x0189, 0xc3de, 0x41f6, 0x5c1e, 0xb54e, 0xef25, 0x4bdd, 0xefa8, 0x9835,
+    0xae71, 0x67cf, 0xa85e, 0x7b4f, 0x4abb, 0xc0d0, 0x1134, 0x7eca, 0xf128, 0xc748, 0xa49a, 0xde1d,
+    0x90ba, 0xea29, 0xce88, 0xc62d, 0x0078, 0x0dce, 0x454b, 0xc58b, 0xe23b, 0x2684, 0xcca1, 0xfe11,
+    0x69fc, 0xaaca, 0x6518, 0x7547,
+};
+
+static void (*gEdgeOriginalDispatch)(IOService *, OSObject *, IOOptionBits) = nullptr;
+static bool gEdgeFromEdge[kEdgeContacts];
+static bool gEdgeTried = false;
+static uint32_t gEdgeStats[4]; /* installed, contacts, at-edge, skipped */
+
+static void **edge_vtable_of(void *object)
+{
+    return reinterpret_cast<void **>(ptrauth_auth_data(*reinterpret_cast<void **>(object),
+        ptrauth_key_process_independent_data,
+        ptrauth_blend_discriminator(object, kEdgeVptrDiscriminator)));
+}
+
+template <typename R, typename... A>
+static R edge_call(void *object, unsigned slot, uint16_t diversity, A... args)
+{
+    void **entry = edge_vtable_of(object) + slot;
+    void *function = ptrauth_auth_and_resign(*entry, ptrauth_key_function_pointer,
+        ptrauth_blend_discriminator(entry, diversity),
+        ptrauth_key_function_pointer, 0);
+    return reinterpret_cast<R (*)(void *, A...)>(function)(object, args...);
+}
+
+static bool edge_mark(void *child)
+{
+    if (edge_call<uint32_t, IOOptionBits>(child, kEdgeGetTypeSlot, kEdgeDivGetType, 0) !=
+        kEdgeTypeDigitizer) {
+        return false;
+    }
+    const uint32_t index = (uint32_t)edge_call<int32_t, uint32_t, IOOptionBits>(
+        child, kEdgeGetIntegerSlot, kEdgeDivGetInteger, kEdgeFieldIndex, 0);
+    if (index >= kEdgeContacts) {
+        __atomic_add_fetch(&gEdgeStats[3], 1u, __ATOMIC_RELAXED);
+        return false;
+    }
+    const uint32_t mask = (uint32_t)edge_call<int32_t, uint32_t, IOOptionBits>(
+        child, kEdgeGetIntegerSlot, kEdgeDivGetInteger, kEdgeFieldMask, 0);
+    const bool touch = edge_call<int32_t, uint32_t, IOOptionBits>(
+        child, kEdgeGetIntegerSlot, kEdgeDivGetInteger, kEdgeFieldTouch, 0) != 0;
+    if ((mask & kEdgeMaskTouch) && touch) {
+        const int32_t x = edge_call<int32_t, uint32_t, IOOptionBits>(
+            child, kEdgeGetFixedSlot, kEdgeDivGetFixed, kEdgeFieldX, 0);
+        const int32_t y = edge_call<int32_t, uint32_t, IOOptionBits>(
+            child, kEdgeGetFixedSlot, kEdgeDivGetFixed, kEdgeFieldY, 0);
+        gEdgeFromEdge[index] = x < kEdgeX || x > 65536 - kEdgeX ||
+                               y < kEdgeY || y > 65536 - kEdgeY;
+        __atomic_add_fetch(&gEdgeStats[1], 1u, __ATOMIC_RELAXED);
+        if (gEdgeFromEdge[index]) __atomic_add_fetch(&gEdgeStats[2], 1u, __ATOMIC_RELAXED);
+    }
+    const bool edged = gEdgeFromEdge[index];
+    if (edged) {
+        edge_call<void, uint32_t, int32_t, IOOptionBits>(child, kEdgeSetIntegerSlot,
+            kEdgeDivSetInteger, kEdgeFieldMask, (int32_t)(mask | kEdgeFromEdgeTip), 0);
+    }
+    if (!touch && (mask & kEdgeMaskTouch)) gEdgeFromEdge[index] = false;
+    return edged;
+}
+
+static void edge_dispatch(IOService *self, OSObject *event, IOOptionBits options)
+{
+    if (event && edge_call<uint32_t, IOOptionBits>(event, kEdgeGetTypeSlot, kEdgeDivGetType, 0) ==
+                     kEdgeTypeDigitizer) {
+        OSArray *children = *reinterpret_cast<OSArray **>(
+            reinterpret_cast<uint8_t *>(event) + 24);
+        if (children && OSDynamicCast(OSArray, children) && children->getCount()) {
+            bool any = false;
+            for (unsigned i = 0; i < children->getCount(); ++i) {
+                OSObject *child = children->getObject(i);
+                if (child && child->metaCast("IOHIDEvent")) {
+                    any |= edge_mark(child);
+                } else {
+                    __atomic_add_fetch(&gEdgeStats[3], 1u, __ATOMIC_RELAXED);
+                }
+            }
+            if (any) {
+                const uint32_t mask = (uint32_t)edge_call<int32_t, uint32_t, IOOptionBits>(
+                    event, kEdgeGetIntegerSlot, kEdgeDivGetInteger, kEdgeFieldMask, 0);
+                edge_call<void, uint32_t, int32_t, IOOptionBits>(event, kEdgeSetIntegerSlot,
+                    kEdgeDivSetInteger, kEdgeFieldMask, (int32_t)(mask | kEdgeFromEdgeTip), 0);
+            }
+        } else if (!children) {
+            edge_mark(event);
+        }
+    }
+    gEdgeOriginalDispatch(self, event, options);
+}
+
+static void edge_install(IORegistryEntry *driver)
+{
+    if (gEdgeTried || !driver) return;
+    gEdgeTried = true;
+    if (kEdgeSlotDiversity[kEdgeDispatchSlot] != kEdgeDivDispatch) return;
+    const OSMetaClass *meta = driver->getMetaClass();
+    const char *name = meta ? meta->getClassName() : nullptr;
+    if (!name || (strcmp(name, "IOHIDEventDriver") && strcmp(name, "AppleUserHIDEventService"))) {
+        TB710FU_LOG("hid: edge wrapper skipped on class %s\n", name ? name : "(null)");
+        return;
+    }
+    void **vtable = edge_vtable_of(driver);
+    if (!vtable) return;
+    void **copy = (void **)IOMalloc(kEdgeDriverSlots * sizeof(void *));
+    if (!copy) return;
+    unsigned copied = 0u;
+    for (unsigned i = 0u; i < kEdgeDriverSlots; ++i) {
+        void *entry = vtable[i];
+        void *function = entry ? ptrauth_strip(entry, ptrauth_key_function_pointer) : nullptr;
+        if (!entry || ptrauth_sign_unauthenticated(function, ptrauth_key_function_pointer,
+                       ptrauth_blend_discriminator(&vtable[i], kEdgeSlotDiversity[i])) != entry) {
+            TB710FU_LOG("hid: edge wrapper refused at slot %u\n", i);
+            copied = 0u;
+            break;
+        }
+        if (i == kEdgeDispatchSlot) {
+            gEdgeOriginalDispatch = reinterpret_cast<void (*)(IOService *, OSObject *, IOOptionBits)>(
+                ptrauth_sign_unauthenticated(function, ptrauth_key_function_pointer, 0));
+            function = ptrauth_strip(reinterpret_cast<void *>(&edge_dispatch),
+                                     ptrauth_key_function_pointer);
+        }
+        copy[i] = ptrauth_sign_unauthenticated(function, ptrauth_key_function_pointer,
+            ptrauth_blend_discriminator(&copy[i], kEdgeSlotDiversity[i]));
+        copied = i + 1u;
+    }
+    if (copied != kEdgeDriverSlots || !gEdgeOriginalDispatch) {
+        gEdgeOriginalDispatch = nullptr;
+        IOFree(copy, kEdgeDriverSlots * sizeof(void *));
+        return;
+    }
+    __asm__ volatile("dmb ish" ::: "memory");
+    *reinterpret_cast<void **>(driver) = ptrauth_sign_unauthenticated(copy,
+        ptrauth_key_process_independent_data,
+        ptrauth_blend_discriminator(driver, kEdgeVptrDiscriminator));
+    __atomic_store_n(&gEdgeStats[0], 1u, __ATOMIC_RELAXED);
+    TB710FU_LOG("hid: edge wrapper installed class=%s slots=%u\n", name, copied);
+}
+
+static void digitizer_usage_guard(void *context, wait_result_t waitResult)
+{
+    (void)waitResult;
+    IORegistryEntry *device = static_cast<IORegistryEntry *>(context);
+    unsigned stopAt = 180000u;
+    IORegistryEntry *publishedFor = nullptr;
+    unsigned publishedMs = 0u;
+    for (unsigned ms = 0u; ms < stopAt && !gStop; ms += 2u) {
+        IORegistryEntry *driver = find_hid_event_driver(device, 4u);
+        if (driver) {
+            if (driver != publishedFor) {
+                publishedFor = driver;
+                const OSMetaClass *meta = driver->getMetaClass();
+                const char *cls = meta ? meta->getClassName() : nullptr;
+                OSObject *pv = driver->copyProperty("PrimaryUsagePage");
+                OSObject *uv = driver->copyProperty("PrimaryUsage");
+                OSNumber *pn = OSDynamicCast(OSNumber, pv);
+                OSNumber *un = OSDynamicCast(OSNumber, uv);
+                TB710FU_LOG("hid: event driver %s at +%u ms pair=(%u,%u)\n",
+                            cls ? cls : "(null)", ms,
+                            pn ? (unsigned)pn->unsigned32BitValue() : 0xffffu,
+                            un ? (unsigned)un->unsigned32BitValue() : 0xffffu);
+                OSSafeReleaseNULL(uv);
+                OSSafeReleaseNULL(pv);
+                edge_install(driver);
+            }
+            if (!has_digitizer_usage_pair(driver)) {
+                publishedMs = ms;
+                publish_digitizer_usage(driver);
+                TB710FU_LOG("hid: digitizer usage pair published at +%u ms\n", ms);
+            }
+            IOService *service = OSDynamicCast(IOService, driver);
+            if (service && (service->getState() & kIOServiceRegisteredState) &&
+                ms + 10000u < stopAt) {
+                stopAt = ms + 10000u;
+            }
+        }
+        IOSleep(2);
+    }
+    if (publishedFor) {
+        OSObject *page = publishedFor->copyProperty("PrimaryUsagePage");
+        OSObject *usage = publishedFor->copyProperty("PrimaryUsage");
+        OSNumber *p = OSDynamicCast(OSNumber, page);
+        OSNumber *u = OSDynamicCast(OSNumber, usage);
+        TB710FU_LOG("hid: digitizer usage guard done pair=(%u,%u) edge=%u/%u/%u/%u\n",
+                    p ? (unsigned)p->unsigned32BitValue() : 0xffffu,
+                    u ? (unsigned)u->unsigned32BitValue() : 0xffffu,
+                    gEdgeStats[0], gEdgeStats[1], gEdgeStats[2], gEdgeStats[3]);
+        OSSafeReleaseNULL(usage);
+        OSSafeReleaseNULL(page);
+    } else {
+        TB710FU_LOG("hid: digitizer usage guard done (no driver, published=%u ms)\n", publishedMs);
+    }
 }
 
 const OSMetaClass *find_meta_class(const char *name)
@@ -1294,6 +1566,12 @@ void touch_start(void)
         gTouchDevice->release();
         gTouchDevice = nullptr;
         return;
+    }
+    {
+        thread_t guard = nullptr;
+        if (kernel_thread_start(digitizer_usage_guard, gTouchDevice, &guard) == KERN_SUCCESS) {
+            thread_deallocate(guard);
+        }
     }
     gTouchReport = IOBufferMemoryDescriptor::withCapacity(TB710FU_HID_TOUCH_BYTES,
                                                         kIODirectionNone);
