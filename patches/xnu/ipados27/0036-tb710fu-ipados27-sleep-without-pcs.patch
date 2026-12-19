@@ -1,0 +1,37 @@
+Subject: [PATCH] TB710FU: allow system sleep when the PCS core-power manager was not initialized
+
+The iPadOS 27 starter kernel runs with armcpu-edge=0 so sched_cpu_init_completed()
+(and therefore pcs.pcs_init_completed) is never called: the Edge scheduler's
+consistency check cannot pass with the current ArmCpu topology.  IOPMrootDomain
+sleep then reaches IOCPUSleepKernel(), whose sched_override_available_cores_for_sleep()
+unconditionally panics with "Attempting to sleep before all CPUS are registered"
+before the board's PON standby path can run.
+
+When pcs_init_completed is false there is no cluster-powerdown state to override;
+keep the cluster_powerdown_lock contract (override locks it, restore unlocks it)
+and skip the PCS bookkeeping so platform standby can proceed.
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -8102,7 +8102,9 @@
+ sched_override_available_cores_for_sleep(void)
+ {
+ 	if (!pcs.pcs_init_completed) {
+-		panic("Attempting to sleep before all CPUS are registered");
++		/* armcpu-edge=0 leaves PCS uninitialized; hold the lock contract only. */
++		lck_mtx_lock(&cluster_powerdown_lock);
++		return;
+ 	}
+ 
+ 	lck_mtx_lock(&cluster_powerdown_lock);
+@@ -8135,6 +8137,11 @@
+ {
+ 	lck_mtx_assert(&cluster_powerdown_lock, LCK_MTX_ASSERT_OWNED);
+ 
++	if (!pcs.pcs_init_completed) {
++		lck_mtx_unlock(&cluster_powerdown_lock);
++		return;
++	}
++
+ 	struct pulled_thread_queue *threadq = pulled_thread_queue_prepare();
+ 
+ 	spl_t s = splsched();

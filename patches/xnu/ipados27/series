@@ -33,3 +33,4 @@
 0034-tb710fu-ipados27-air-cache-bundle-mount.patch
 0035-tb710fu-ipados27-air-cache-union.patch
 ../core/0025-tb710fu-platform-sleep.patch
+0036-tb710fu-ipados27-sleep-without-pcs.patch
