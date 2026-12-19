@@ -1,0 +1,61 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 96aebc0..58fce30 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8749,6 +8749,33 @@ done:
+ 		kfree_data(path, 256);
+ 	}
+ }
++/* Backboardd writes its compiled .nmir3 AIR shaders into /private/var/mobile/Library/Caches/com.apple.backboardd/air-v3 (0755),
++ * which sandboxed Metal clients such as iconservicesagent and apps cannot read, so each of them cold-compiles 100+ shaders
++ * through the CPU compiler on first use (a Settings launch stalls for tens of seconds behind that). They can read the
++ * NativeAdrenoMetal.bundle they loaded, so show the same live directory there as air-cache and the plugin's read-only seed
++ * cache hits for every process. Stage 0 not mounted, 1 mounted; status is the lookup/mount error. */
++volatile int native_air_cache_stage = 0;
++volatile int native_air_cache_status = -1;
++static void
++native_air_cache_view(proc_t p, user_addr_t scratch)
++{
++	static const char source[] = "/private/var/mobile/Library/Caches/com.apple.backboardd/air-v3";
++	static const char point[] = "/System/Library/Extensions/NativeAdrenoMetal.bundle/air-cache";
++	vnode_t vp = NULLVP;
++	vfs_context_t ctx = vfs_context_current();
++	int error = vnode_lookup(source, 0, &vp, ctx);
++	if (!error) {
++		vnode_put(vp);
++		vp = NULLVP;
++		error = vnode_lookup(point, 0, &vp, ctx);
++		if (!error) {
++			vnode_put(vp);
++			error = native_cryptex_os_bind(p, scratch, source, point, 0);
++		}
++	}
++	native_air_cache_status = error;
++	native_air_cache_stage = error ? 0 : 1;
++}
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8803,6 +8830,7 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-834w-1210h@2x~ipad.wallpaper/"
+ 	    "7570.iPadOS_17_Floating-834w-1210h@2x~ipad.ca/Red-Light.png", &native_gpu_addon6_stage, &native_gpu_addon6_status);
+ 	native_cryptex_os_view(p, scratch);
++	native_air_cache_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);
+ }
+@@ -9192,12 +9220,12 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	if (!error) native_owner_data_stage = 4;
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
+-	printf("TB710FU addon: files=%d written=%d same=%d failed=%d err=%d ext=%d/%d dmn=%d/%d wp=%d/%d wpf=%d/%d wp834=%d/%d wpf834=%d/%d union=%d/%d ls=%d staged=%d\n",
++	printf("TB710FU addon: files=%d written=%d same=%d failed=%d err=%d ext=%d/%d dmn=%d/%d wp=%d/%d wpf=%d/%d wp834=%d/%d wpf834=%d/%d union=%d/%d ls=%d air=%d/%d staged=%d\n",
+ 	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed, native_gpu_addon_error,
+ 	    native_gpu_addon_stage, native_gpu_addon_status, native_gpu_addon2_stage, native_gpu_addon2_status,
+ 	    native_gpu_addon3_stage, native_gpu_addon3_status, native_gpu_addon4_stage, native_gpu_addon4_status,
+ 	    native_gpu_addon5_stage, native_gpu_addon5_status, native_gpu_addon6_stage, native_gpu_addon6_status,
+-	    native_staged_union_stage, native_staged_union_status, native_ls_store_status, native_staged_apps_stage);
++	    native_staged_union_stage, native_staged_union_status, native_ls_store_status, native_air_cache_stage, native_air_cache_status, native_staged_apps_stage);
+ #if defined(XNU_TB710FU_IPADOS27_SERVICES) && XNU_TB710FU_IPADOS27_SERVICES
+ 	/* Apply the launchd disable-jobs/watchdogd policy now that Data is writable, and signal the CDC display thread that
+ 	 * root is ready so GopDisplay wakes at once instead of waiting out its post-root settle ceiling. */
