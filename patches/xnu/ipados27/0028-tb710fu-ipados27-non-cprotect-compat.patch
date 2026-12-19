@@ -31,6 +31,13 @@ remain completely unaffected.
  		if (batched) {
 --- a/bsd/kern/kern_descrip.c
 +++ b/bsd/kern/kern_descrip.c
+@@ -75,5 +75,6 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/filedesc.h>
++#include <sys/content_protection.h>
+ #include <sys/kernel.h>
+ #include <sys/vnode_internal.h>
 @@ -4485,12 +4485,19 @@
  		VATTR_INIT(&va);
  		VATTR_WANTED(&va, va_dataprotect_class);
