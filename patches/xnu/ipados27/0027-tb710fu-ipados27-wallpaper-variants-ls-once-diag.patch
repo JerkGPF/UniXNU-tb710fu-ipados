@@ -1,0 +1,83 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8233,6 +8233,10 @@
+ volatile int native_gpu_addon3_status = -1;
+ volatile int native_gpu_addon4_stage = 0;
+ volatile int native_gpu_addon4_status = -1;
++volatile int native_gpu_addon5_stage = 0;
++volatile int native_gpu_addon5_status = -1;
++volatile int native_gpu_addon6_stage = 0;
++volatile int native_gpu_addon6_status = -1;
+ static void
+ native_gpu_addon_mount(proc_t p, user_addr_t scratch, user_addr_t offset, const char *source, size_t source_size,
+     const char *point, size_t point_size, const char *visible, const char *own, volatile int *stage, volatile int *status)
+@@ -8646,9 +8650,16 @@
+ static void
+ native_ls_store_drop(proc_t p, user_addr_t scratch)
+ {
++	static const char marker[] = "/private/var/ngpu/ls-store-rebuilt-2";
+ 	static const char *const parents[] = {"/private/var/mobile/Containers/Data/InternalDaemon", "/private/var/containers/Data/InternalDaemon",
+ 		                              "/private/var/containers/Data/System"};
+ 	static const char prefix[] = "com.apple.LaunchServices-";
++	vnode_t mark = NULLVP;
++	if (!vnode_lookup(marker, 0, &mark, vfs_context_current())) {
++		vnode_put(mark);
++		native_ls_store_status = -2;
++		return;
++	}
+ 	char (*containers)[64] = kalloc_data(128 * 64, Z_WAITOK);
+ 	char (*files)[64] = kalloc_data(8 * 64, Z_WAITOK);
+ 	char *path = kalloc_data(256, Z_WAITOK);
+@@ -8679,6 +8690,7 @@
+ 			}
+ 		}
+ 	}
++	(void)native_gpu_addon_write(marker, (const uint8_t *)"2\n", 2, 0644, vfs_context_current());
+ 	native_ls_store_status = removed * 1000 + looked;
+ done:
+ 	if (containers) {
+@@ -8726,6 +8738,24 @@
+ 	    "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/assets/Red Light.HEIC",
+ 	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/"
+ 	    "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/Red-Light.png", &native_gpu_addon4_stage, &native_gpu_addon4_status);
++	/* The 834w-1210h variant of the same default wallpaper (the logical screen class of the 11-inch iPads), so whichever variant
++	 * the wallpaper service selects has PNG images in place of HEIC ones. */
++	static const char wallpaper834_source[] = "/private/var/ngpu/wallpaper834",
++	    wallpaper834_point[] = "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
++	    "7570.iPadOS_17-834w-1210h@2x~ipad.wallpaper/7570.iPadOS_17_Background-834w-1210h@2x~ipad.ca";
++	native_gpu_addon_mount(p, scratch, 0x000, wallpaper834_source, sizeof(wallpaper834_source), wallpaper834_point, sizeof(wallpaper834_point),
++	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-834w-1210h@2x~ipad.wallpaper/"
++	    "7570.iPadOS_17_Background-834w-1210h@2x~ipad.ca/assets/Background Light.HEIC",
++	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-834w-1210h@2x~ipad.wallpaper/"
++	    "7570.iPadOS_17_Background-834w-1210h@2x~ipad.ca/Background-Light.png", &native_gpu_addon5_stage, &native_gpu_addon5_status);
++	static const char floating834_source[] = "/private/var/ngpu/wallpaper834-floating",
++	    floating834_point[] = "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
++	    "7570.iPadOS_17-834w-1210h@2x~ipad.wallpaper/7570.iPadOS_17_Floating-834w-1210h@2x~ipad.ca";
++	native_gpu_addon_mount(p, scratch, 0x200, floating834_source, sizeof(floating834_source), floating834_point, sizeof(floating834_point),
++	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-834w-1210h@2x~ipad.wallpaper/"
++	    "7570.iPadOS_17_Floating-834w-1210h@2x~ipad.ca/assets/Red Light.HEIC",
++	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-834w-1210h@2x~ipad.wallpaper/"
++	    "7570.iPadOS_17_Floating-834w-1210h@2x~ipad.ca/Red-Light.png", &native_gpu_addon6_stage, &native_gpu_addon6_status);
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);
+@@ -9116,6 +9146,18 @@
+ 	if (!error) native_owner_data_stage = 4;
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
++	printf("TB710FU addon: files=%d written=%d same=%d failed=%d err=%d ext=%d/%d dmn=%d/%d wp=%d/%d wpf=%d/%d wp834=%d/%d wpf834=%d/%d union=%d/%d ls=%d staged=%d\n",
++	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed, native_gpu_addon_error,
++	    native_gpu_addon_stage, native_gpu_addon_status, native_gpu_addon2_stage, native_gpu_addon2_status,
++	    native_gpu_addon3_stage, native_gpu_addon3_status, native_gpu_addon4_stage, native_gpu_addon4_status,
++	    native_gpu_addon5_stage, native_gpu_addon5_status, native_gpu_addon6_stage, native_gpu_addon6_status,
++	    native_staged_union_stage, native_staged_union_status, native_ls_store_status, native_staged_apps_stage);
++#if defined(XNU_TB710FU_IPADOS27_SERVICES) && XNU_TB710FU_IPADOS27_SERVICES
++	/* Apply the launchd disable-jobs/watchdogd policy now that Data is writable, and signal the CDC display thread that
++	 * root is ready so GopDisplay wakes at once instead of waiting out its post-root settle ceiling. */
++	extern int native_boot_watchdog_policy_apply(proc_t, user_addr_t);
++	if (!error) (void)native_boot_watchdog_policy_apply(p, scratch);
++#endif
+ done:
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;

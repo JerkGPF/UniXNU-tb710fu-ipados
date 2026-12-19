@@ -28,6 +28,7 @@ static const char policy_watchdogd[] = "<key>com.apple.watchdogd</key><true/>";
 static const char policy_tail[] = "</dict></plist>\n";
 
 volatile int tb710fu_watchdog_policy_status = -1;
+extern void tb710fu_cdc_notify_root_ready(void) __attribute__((weak_import));
 
 static int
 append_job(char *policy, size_t cap, const char **cursor)
@@ -95,6 +96,9 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
 
     if (!enabled && !jobs[0]) {
         tb710fu_watchdog_policy_status = 0;
+        if (tb710fu_cdc_notify_root_ready) {
+            tb710fu_cdc_notify_root_ready();
+        }
         return 0;
     }
 
@@ -210,6 +214,9 @@ done:
          * kernel side of the same boot argument (patch 0050) is what keeps that exit
          * from becoming a panic, so report both halves in one place. */
         printf("TB710FU boot-policy: launchd override written; kernel watchdogd exit guard armed\n");
+    }
+    if (tb710fu_cdc_notify_root_ready) {
+        tb710fu_cdc_notify_root_ready();
     }
     return error;
 }

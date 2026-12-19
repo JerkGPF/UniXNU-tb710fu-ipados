@@ -43,7 +43,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: UniXNU/Adreno740
-          ref: fabdf173f4de125f4e5d09c961539658694e95f6
+          ref: 0bd6c5e4528833401bd635224862c3f111587866
           path: UniXNU/drivers/Adreno740
           persist-credentials: false
 
@@ -59,7 +59,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: UniXNU/NativeMetal
-          ref: 677cdbbbf86035ee912ffb716b95d8339c5664fe
+          ref: bb5a94e9436866d5ed7327c5229421c84f547f07
           path: NativeMetal
           persist-credentials: false
 
@@ -140,9 +140,15 @@ jobs:
                       }
                   }
               }
+          #if !TARGET_OS_OSX
+              // Our addon always deploys the publish marker beside the bundle; a sandboxed client may be refused
+              // file-read-metadata on system paths, so never fail Metal discovery on iOS over the marker file.
+              return YES;
+          #else
               // Also honor explicit env override for standalone CLI harness testing.
               const char *env = getenv("NATIVE_ADRENO_METAL_FORCE_PUBLISH");
               return (env && env[0] == '1') ? YES : NO;
+          #endif
           }
           '''
           p.write_text(s[:start] + new + s[end:])
@@ -193,6 +199,7 @@ jobs:
           __attribute__((constructor)) static void nm_v2_init_framebuffer_format(void) {
           const char *prog = getprogname();
           if (!prog || strcmp(prog, "backboardd") != 0) return;
+          if (!nm_v2_bootarg_set("fb-bgra=1")) return;
           setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
           setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
           setenv("CA_FP16_MIN_HEADROOM", "1e30", 1);
@@ -210,10 +217,8 @@ jobs:
           (void)nm_v2_fb_write_task(0x1e7021104 + slide, &never, sizeof never);
           const uint8_t off = 0;
           (void)nm_v2_fb_write_task(0x1e702116c + 156 + slide, &off, sizeof off);
-          if (nm_v2_bootarg_set("fb-bgra=1")) {
           const unsigned mark = nm_v2_patch_framebuffer_branch(0x184461928 + slide);
           nm_v2_diag_logf("fb-bgra: branch patch mark=0x%x", mark);
-          }
           }
           }
           #endif
@@ -221,6 +226,130 @@ jobs:
           s = s.replace(ctor, code + ctor)
           p.write_text(s)
           print('patched NativeMetal framebuffer format (fb-bgra=1)')
+          PY
+
+      - name: Patch NativeMetal GPU driver diagnostics
+        env:
+          NATIVE_METAL_DIR: ${{ github.workspace }}/NativeMetal
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path(os.environ['NATIVE_METAL_DIR']) / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'
+          s = p.read_text()
+          anchor = 'extern "C" void sys_icache_invalidate(void *start, size_t len);'
+          assert s.count(anchor) == 1, 'diag helper anchor'
+          helper = '''static io_service_t nm_v2_drv_port = 0;
+          static void nm_v2_drv_marker(uint32_t value) {
+              if (!nm_v2_drv_port) return;
+              io_connect_t c = 0;
+              if (nm_v2_IOServiceOpen(nm_v2_drv_port, mach_task_self(), (0x4147u << 16) | (value & 0xffffu), &c) == KERN_SUCCESS) {
+                  nm_v2_IOServiceClose(c);
+              }
+          }
+          static void nm_v2_drv_reportf(const char *fmt, ...) {
+              if (!nm_v2_drv_port || !fmt) return;
+              char buf[64];
+              va_list ap;
+              va_start(ap, fmt);
+              vsnprintf(buf, sizeof buf, fmt, ap);
+              va_end(ap);
+              nm_v2_drv_marker(0x7fffu);
+              for (const unsigned char *c = (const unsigned char *)buf; *c; ++c) {
+                  nm_v2_drv_marker(0x7000u | *c);
+              }
+          }
+          '''
+          s = s.replace(anchor, helper + anchor, 1)
+          old = '''    if (!port || !nm_check_publish_marker()) {
+                  return nil;
+              }
+              NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
+              if (!state) {
+                  return nil;
+              }
+              Class cls = nm_v2_metal_device_class();
+              if (!cls) {
+                  return nil;
+              }
+              id deviceObj = [[cls alloc] init];
+              if (!deviceObj) {
+                  return nil;
+              }
+          '''
+          new = '''    nm_v2_drv_port = port;
+              nm_v2_drv_marker(1);
+              if (!port || !nm_check_publish_marker()) {
+                  nm_v2_drv_reportf("init fail marker");
+                  return nil;
+              }
+              NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
+              if (!state) {
+                  nm_v2_drv_reportf("init fail state");
+                  return nil;
+              }
+              Class cls = nm_v2_metal_device_class();
+              if (!cls) {
+                  nm_v2_drv_reportf("init fail class");
+                  return nil;
+              }
+              id deviceObj = [[cls alloc] init];
+              if (!deviceObj) {
+                  nm_v2_drv_reportf("init fail obj");
+                  return nil;
+              }
+          '''
+          assert s.count(old) == 1, ('diag init anchor', s.count(old))
+          s = s.replace(old, new)
+          old = '''    nm_v2_fill_base_limits(deviceObj);
+              return (NativeAdrenoMetalDevice *)deviceObj;
+          }
+          '''
+          new = '''    nm_v2_fill_base_limits(deviceObj);
+              nm_v2_drv_reportf("init ok");
+              return (NativeAdrenoMetalDevice *)deviceObj;
+          }
+          '''
+          assert s.count(old) == 1, ('diag init ok anchor', s.count(old))
+          s = s.replace(old, new)
+          old = '''    NMV2DeviceState *st = nm_v2_state(self);
+              if (!st || !st->_dev || length == 0) return nil;
+          '''
+          new = '''    NMV2DeviceState *st = nm_v2_state(self);
+              if (!st || !st->_dev || length == 0) {
+                  nm_v2_drv_reportf("buf fail st=%d dev=%d len=%lu", st ? 1 : 0, (st && st->_dev) ? 1 : 0, (unsigned long)length);
+                  return nil;
+              }
+          '''
+          assert s.count(old) == 1, ('diag buf early anchor', s.count(old))
+          s = s.replace(old, new)
+          old = '''                                    nm_v2_fetch_dev_err(st->_dev, errBuf, sizeof(errBuf)));
+                              return nil;
+          '''
+          assert s.count(old) == 1, ('diag pooled anchor', s.count(old))
+          new = '''                                    nm_v2_fetch_dev_err(st->_dev, errBuf, sizeof(errBuf)));
+                              nm_v2_drv_reportf("buf fail pool rc=%d len=%lu", allocRc, (unsigned long)length);
+                              return nil;
+          '''
+          s = s.replace(old, new)
+          old = '''            nm_v2_oslog_err("newBuffer -> nil (large rc=%d len=%lu active=%u alloc_mb=%llu detail=%s)",
+                                      allocRc, (unsigned long)length, ms.active_resources,
+                                      (unsigned long long)(ms.allocated_bytes >> 20),
+                                      nm_v2_fetch_dev_err(st->_dev, errBuf, sizeof(errBuf)));
+                      return nil;
+          '''
+          assert s.count(old) == 1, ('diag large anchor', s.count(old))
+          new = '''            nm_v2_oslog_err("newBuffer -> nil (large rc=%d len=%lu active=%u alloc_mb=%llu detail=%s)",
+                                      allocRc, (unsigned long)length, ms.active_resources,
+                                      (unsigned long long)(ms.allocated_bytes >> 20),
+                                      nm_v2_fetch_dev_err(st->_dev, errBuf, sizeof(errBuf)));
+                      nm_v2_drv_reportf("buf fail large rc=%d len=%lu", allocRc, (unsigned long)length);
+                      return nil;
+          '''
+          s = s.replace(old, new)
+          p.write_text(s)
+          print('patched NativeMetal GPU driver diagnostics')
           PY
 
       - name: Build iPadOS 27 NativeAdrenoMetal bundle

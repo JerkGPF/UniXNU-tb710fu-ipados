@@ -1557,6 +1557,16 @@ static unsigned gDisplayThreadStarted;
  * after CDC start, tb710fu-gop-settle=<ms> overrides) before calling
  * native_tb710fu_gop_display_start(). 0 means "not armed yet". */
 static uint64_t gDisplaySafeStart;
+static volatile uint32_t gRootReady;
+
+/* Called by BootWatchdogPolicy once root/Data are mounted and boot-policy is applied (or skipped): GopDisplay wakes
+ * right away instead of waiting out the whole post-root settle ceiling (same event as tb710fu macOS 27.3). */
+void tb710fu_cdc_notify_root_ready(void)
+{
+    if (__atomic_exchange_n(&gRootReady, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        thread_wakeup((event_t)&gRootReady);
+    }
+}
 
 static void cdc_display_thread(void *argument, wait_result_t wait_result)
 {
@@ -1568,17 +1578,39 @@ static void cdc_display_thread(void *argument, wait_result_t wait_result)
            (unsigned long long)gCdc.controller.setup_requests,
            (unsigned long long)gCdc.controller.transmitted);
     /* Sleepable hold on this low-priority thread only: the poll loop keeps
-     * answering EP0 and streaming COM5 while the settle window runs out. */
-    if (gDisplaySafeStart != 0) {
+     * answering EP0 and streaming COM5 while waiting for root/boot-policy
+     * readiness (with gDisplaySafeStart as a safety ceiling). */
+    const uint64_t wait_start = mach_absolute_time();
+    if (gDisplaySafeStart != 0 && !__atomic_load_n(&gRootReady, __ATOMIC_ACQUIRE)) {
         const uint64_t now = mach_absolute_time();
         if (now < gDisplaySafeStart) {
             uint64_t remaining_ns = 0;
             absolutetime_to_nanoseconds(gDisplaySafeStart - now, &remaining_ns);
-            cdc_log("TB710FU CDC: GopDisplay holding %llu ms for the post-root settle window\n",
+            cdc_log("TB710FU CDC: GopDisplay waiting for root-ready (max %llu ms)\n",
                    (unsigned long long)(remaining_ns / NSEC_PER_MSEC));
-            (void)assert_wait_deadline((event_t)&gDisplaySafeStart, THREAD_UNINT, gDisplaySafeStart);
-            thread_block(THREAD_CONTINUE_NULL);
+            if (assert_wait_deadline((event_t)&gRootReady, THREAD_UNINT, gDisplaySafeStart) == THREAD_WAITING) {
+                if (__atomic_load_n(&gRootReady, __ATOMIC_ACQUIRE)) {
+                    clear_wait(current_thread(), THREAD_AWAKENED);
+                } else {
+                    (void)thread_block(THREAD_CONTINUE_NULL);
+                }
+            }
         }
+    }
+    const unsigned root_ready = __atomic_load_n(&gRootReady, __ATOMIC_ACQUIRE);
+    uint64_t waited_ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - wait_start, &waited_ns);
+    if (root_ready) {
+        /* Brief post-root settle so load_init_program -> ASP: AMFI finishes cleanly. */
+        uint64_t post_dl = 0;
+        clock_interval_to_deadline(250u, NSEC_PER_MSEC, &post_dl);
+        (void)assert_wait_deadline((event_t)&gDisplaySafeStart, THREAD_UNINT, post_dl);
+        (void)thread_block(THREAD_CONTINUE_NULL);
+        cdc_log("TB710FU CDC: GopDisplay woke on root-ready (waited %llu ms + 250 ms post-root)\n",
+               (unsigned long long)(waited_ns / NSEC_PER_MSEC));
+    } else {
+        cdc_log("TB710FU CDC: GopDisplay proceeding on settle ceiling (%llu ms)\n",
+               (unsigned long long)(waited_ns / NSEC_PER_MSEC));
     }
     if (tb710fu_a750_start) {
         cdc_log("TB710FU CDC: invoking A750 GPU bring-up before GopDisplay\n");

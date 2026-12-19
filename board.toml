@@ -213,7 +213,7 @@ kernel_args = [
   "gpu-addon=1",
   "fb-bgra=1",
   "owner-staged-apps=1",
-  "exec-env=iconservicesagent:FORCE_SOFTWARE_RENDERER=0,CI_ENABLE_METAL_GPU=0",
+  "exec-env=iconservicesagent:CI_ENABLE_MPS=0",
   "tb710fu-touch=3",
   "tb710fu-keys=1",
   "tb710fu-backlight=2",

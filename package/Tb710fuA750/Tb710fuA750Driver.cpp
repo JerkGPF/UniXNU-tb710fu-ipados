@@ -103,6 +103,26 @@ struct NativeAdrenoMetalDiagView {
 };
 extern NativeAdrenoMetalDiagView native_adreno_metal_diag;
 
+struct NativeAdrenoClientTextView {
+    char name[20];
+    char text[64];
+};
+extern NativeAdrenoClientTextView native_adreno_client_text[8];
+
+/* Optional fb-gpu=1 presenter handoff: TB710FU keeps GopDisplay in GOP CPU-present mode (fb-gpu=0), where the presenter
+ * itself returns NotReady / nullptr. The Adreno740 publish unit still requires these two symbols at static link. */
+IOReturn native_gop_handoff_call(uint32_t op, task_t task, const void *in, size_t inSize,
+                                 void *out, size_t outSize)
+{
+    (void)op; (void)task; (void)in; (void)inSize; (void)out; (void)outSize;
+    return kIOReturnNotReady;
+}
+
+IOMemoryDescriptor *native_gop_handoff_memory(void)
+{
+    return nullptr;
+}
+
 volatile uint32_t native_gpu_dcvs[15];
 
 // Optional UFS pipeline-cache export hook (NativeAdrenoPublish.cpp declares it
@@ -1953,12 +1973,10 @@ IOReturn stagePublishGraphics()
         return kIOReturnNoResources;
     }
 #if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
-    /* iPadOS renders in SBRendererService/backboardd and its sandbox profiles
-     * name no class of this driver; the framework's NativeSandboxGrantProcess
-     * hook admits only these named clients. */
-    accel->setProperty("NativeSandboxGrantProcess",
-        "SBRendererServic,SpringBoard,backboardd,WallpaperAgent,iconservicesagen,"
-        "Spotlight,RecentsAvocado,DockFolderViewSe,weatherd,Preferences");
+    /* iPadOS sandbox profiles name no class of this driver; "*" admits every Metal client that runs the plugin
+     * (render server, iconservicesagent, PosterBoard, poster/widget extensions, apps). The kernel's
+     * native_sandbox_grant ("*") and native_kobj_map_grant carry the open and the BO map past MACF. */
+    accel->setProperty("NativeSandboxGrantProcess", "*");
 #endif
 
     IOReturn kr = gSubmit.attach(vm, &gCpRing);
@@ -2176,6 +2194,12 @@ extern "C" void tb710fu_a750_report(void)
            native_adreno_metal_diag.opener[0], native_adreno_metal_diag.opener[1], native_adreno_metal_diag.opener[2],
            native_adreno_metal_diag.starter[0], native_adreno_metal_diag.starter[1], native_adreno_metal_diag.starter[2],
            native_adreno_metal_diag.name_reader, native_adreno_metal_diag.report);
+    for (unsigned i = 0; i < 8; ++i) {
+        if (native_adreno_client_text[i].name[0]) {
+            printf("TB710FU A750: metal text[%s]=%s\n",
+                   native_adreno_client_text[i].name, native_adreno_client_text[i].text);
+        }
+    }
     printf("TB710FU A750: llcc gfx=%u(v=%08x b=%u r=%04x/%08x) htw=%u dcvs state=%u lvl=%u mhz=%u peak=%u busy=%u%% temp=%d.%dC bcl=%u\n",
            gLlccGfx.stage, gLlccGfx.version, gLlccGfx.banks, gLlccGfx.route[0], gLlccGfx.route[1], gLlccHtw.stage,
            gDcvsState, native_gpu_dcvs[1],
