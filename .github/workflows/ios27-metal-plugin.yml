@@ -109,6 +109,46 @@ jobs:
           cargo --version
           rustc --version
 
+      - name: Patch NativeMetal publish marker lookup for iOS flat bundles
+        env:
+          NATIVE_METAL_DIR: ${{ github.workspace }}/NativeMetal
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path(os.environ['NATIVE_METAL_DIR']) / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'
+          s = p.read_text()
+          start = s.index('static BOOL nm_check_publish_marker(void) {')
+          end = s.index('\n}\n', start) + len('\n}\n')
+          old = s[start:end]
+          assert 'stringByDeletingLastPathComponent' in old, 'unexpected publish marker block'
+          new = '''static BOOL nm_check_publish_marker(void) {
+              Dl_info info{};
+              if (!dladdr((const void *)&nm_check_publish_marker, &info) || !info.dli_fname) {
+                  return YES;
+              }
+              const char *bundle = strstr(info.dli_fname, "/NativeAdrenoMetal.bundle/");
+              if (bundle) {
+                  char markerPath[1024];
+                  const size_t dirLen = (size_t)(bundle - info.dli_fname);
+                  if (dirLen + sizeof("/NativeAdrenoMetal.publish") <= sizeof(markerPath)) {
+                      memcpy(markerPath, info.dli_fname, dirLen);
+                      memcpy(markerPath + dirLen, "/NativeAdrenoMetal.publish", sizeof("/NativeAdrenoMetal.publish"));
+                      if (access(markerPath, F_OK) == 0) {
+                          return YES;
+                      }
+                  }
+              }
+              // Also honor explicit env override for standalone CLI harness testing.
+              const char *env = getenv("NATIVE_ADRENO_METAL_FORCE_PUBLISH");
+              return (env && env[0] == '1') ? YES : NO;
+          }
+          '''
+          p.write_text(s[:start] + new + s[end:])
+          print('patched NativeMetal publish marker lookup for iOS flat bundle layout')
+          PY
+
       - name: Build iPadOS 27 NativeAdrenoMetal bundle
         working-directory: UniXNU
         env:

@@ -210,6 +210,7 @@ kernel_args = [
   "gpu-power=9",
   "gpu-metal=1",
   "gpu-dcvs=1",
+  "gpu-addon=1",
   "tb710fu-touch=3",
   "tb710fu-keys=1",
   "tb710fu-backlight=2",
