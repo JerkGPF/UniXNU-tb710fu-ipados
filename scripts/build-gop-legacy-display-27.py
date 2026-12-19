@@ -229,10 +229,20 @@ def patch_display_fence_wait():
         '        fenceTimer->setTimeoutUS(200);\n        return false;',
         '        if(!fenceTimer)return true;\n        fenceTimer->setTimeoutUS(200);\n        return false;', 1)
     text = text.replace(
+        '        gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),known?3:4,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);\n        if(!fenceTimer)return true;',
+        '        if(ns>=2000000000ull){fenceFor=nullptr;return true;}\n        gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),known?3:4,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);\n        if(!fenceTimer)return true;', 1)
+    text = text.replace(
         '        noteSurface(surface,memory);\n        const bool half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));',
         '''        noteSurface(surface,memory);
-        /* TB710FU iPadOS 27: wait for the GPU fences submitted with a swap before reading its surface. */
-        if(!gpuWrote(request)){transferred=true;return;}
+        /* TB710FU iPadOS 27: wait for the GPU fences submitted with a swap before reading its surface.
+         * Skip the wait when the fence query itself is unavailable, and cap the wait in gpuWrote so a stuck
+         * counter cannot wedge presentation. */
+        {
+            uint32_t wsub=0,wret=0;
+            const bool fenceKnown=(&native_adreno_fences_detail?native_adreno_fences_detail(&wsub,&wret,nullptr):
+                                   (&native_adreno_fences && native_adreno_fences(&wsub,&wret)));
+            if(fenceKnown && !gpuWrote(request)){transferred=true;return;}
+        }
         const bool half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));''', 1)
     require(marker in text, 'display fence wait patch did not apply')
     source.write_text(text)
