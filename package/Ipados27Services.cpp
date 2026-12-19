@@ -103,6 +103,16 @@ bool ml_static_mfree_prepare(vm_offset_t vaddr, vm_size_t size)
     return false;
 }
 
+/* Optional macOS-only IOMemoryDescriptor pager-close hook (tb710fu xnu
+ * gpupool-device-pager-close); absent on iPadOS 27, so report unsupported. */
+int iokit_physical_descriptor_close_notify(void *md, void (*handler)(void *), void *ctx)
+{
+    (void)md;
+    (void)handler;
+    (void)ctx;
+    return 46; /* KERN_NOT_SUPPORTED */
+}
+
 /* Optional SoftwareAES telemetry counters referenced by BootWatchdogPolicy.c. */
 volatile uint32_t native_aes_kat_status = 0;
 volatile uint32_t native_aes_registered = 0;
