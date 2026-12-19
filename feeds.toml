@@ -21,3 +21,10 @@ name = "XnuPrelink"
 kind = "kit"
 git = "https://github.com/UniXNU/XnuPrelink.git"
 commit = "440589b0c31625f17edf363e24b3c82c51c70bb9"
+
+# Same ArmCpu revision as UniXNU's SM8650 SPI-IPI serialization and platform-sleep driver.
+[[source]]
+name = "Tb710fuArmCpu"
+kind = "refer"
+git = "https://github.com/UniXNU/ArmCpu.git"
+commit = "071fc8efce52268918ce8d839c6a2721ab3d8bbf"

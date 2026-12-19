@@ -74,6 +74,10 @@
  */
 #define TB710FU_PANEL_COMPATIBLE    "lenovo,nt36532-wqhd"
 #define TB710FU_GPIO_PANEL_RESET    133u                  /* panel@0 reset-gpios */
+/* Flip-cover Hall sensor (TB710FU-Archlinux: GPIO66 ACTIVE_LOW | PULL_UP, 60ms debounce;
+ * GPIO81 is Pogo keyboard plug-detect, not the lid cover). */
+#define TB710FU_GPIO_COVER_HALL     66u
+#define TB710FU_COVER_DEBOUNCE_TICKS 6u                   /* 6 * 10 ms = 60 ms */
 #define TB710FU_PANEL_WIDTH         3200u
 #define TB710FU_PANEL_HEIGHT        2000u
 
@@ -113,6 +117,25 @@
 #define TB710FU_I2C2_BASE           UINT64_C(0x00A88000)
 #define TB710FU_I2C_SE_BYTES        0x4000u
 
+/* Original 3-pin Pogo Keyboard on QUP1_SE7 (TB710FU-Archlinux pogo-pen.dtsi):
+ *   &uart7 (0x00A9C000, SE7): 921600 baud 8N1 half-duplex via GPIO100 tx-en
+ *   gcc_qupv3_wrap1_s7_clk: halt_reg 0x18764, enable_reg 0x52010 bit 16, rcg 0x18770
+ *   GPIO62/63 = qup1_se7 (func 1), GPIO81 = plug (0=attached, 1=detached),
+ *   GPIO100 = tx-en (1=TX, 0=RX), GPIO137 = uart-wake
+ */
+#define TB710FU_SE7_BASE            UINT64_C(0x00A9C000)
+#define TB710FU_SE7_BYTES           0x4000u
+#define TB710FU_GCC_QUP1_VOTE2_OFF  0x10u
+#define TB710FU_GCC_SE7_CBCR        0x18764u
+#define TB710FU_GCC_SE7_RCG_CMD     0x18770u
+#define TB710FU_GCC_SE7_VOTE_MASK   (1u << 16)
+#define TB710FU_GPIO_POGO_TX        62u
+#define TB710FU_GPIO_POGO_RX        63u
+#define TB710FU_FUNC_QUP1_SE7       1u
+#define TB710FU_GPIO_POGO_PLUG      81u
+#define TB710FU_GPIO_POGO_TX_EN     100u
+#define TB710FU_GPIO_POGO_WAKE      137u
+
 /* ---- Pin control: sm8650.dtsi pinctrl@f100000 ----
  *   reg = <0 0x0f100000 0 0x300000>; gpio-controller; #gpio-cells = <2>;
  *   gpio-ranges = <&tlmm 0 0 211>; interrupts = <GIC_SPI 208 ...>;
@@ -150,6 +173,8 @@
 #define TB710FU_SPMI_CORE_BYTES     0x3000u
 #define TB710FU_SPMI_OBS_BASE       UINT64_C(0x0C440000)  /* reg[2] 0x80000 */
 #define TB710FU_SPMI_OBS_BYTES      0x80000u
+#define TB710FU_SPMI_CHNLS_BASE     UINT64_C(0x0C500000)  /* reg[1] 0x400000 */
+#define TB710FU_SPMI_CHNLS_STRIDE   0x1000u
 #define TB710FU_SPMI_CNFG_BASE      UINT64_C(0x0C42D000)  /* reg[4] 0x4000 (ownership table) */
 #define TB710FU_SPMI_CNFG_BYTES     0x4000u
 #define TB710FU_SPMI_EE              0u                   /* the only EE this AP owns */
@@ -169,6 +194,12 @@
 #define TB710FU_PM8550_VOLUP_PID    TB710FU_PM8550_GPIO_PID(TB710FU_PM8550_VOLUME_UP_GPIO)
 #define TB710FU_PM_GPIO_RT_STS      0x10u                /* PMIC_MPP_REG_RT_STS */
 #define TB710FU_PM_GPIO_RT_STS_LOW  0x01u                /* active-low pad: 0 = pressed */
+
+/* PM8550 4-channel MVFLASH LED controller (pmic@1/led-controller@ee00, channels 1 & 4) */
+#define TB710FU_PM8550_FLASH_PID    0xEEu
+#define TB710FU_PM8550_FLASH_PPID   ((TB710FU_PMIC_SID_PM8550 << 8) | TB710FU_PM8550_FLASH_PID)
+#define TB710FU_TORCH_MAX_MA        200                  /* led-max-microamp = 200000 */
+#define TB710FU_TORCH_AUTO_OFF_NS   (60ULL * 1000000000ULL)
 
 #define TB710FU_KEY_DEBOUNCE_MS     15u                  /* volume-up debounce-interval */
 #define TB710FU_KEY_POLL_MS         10u

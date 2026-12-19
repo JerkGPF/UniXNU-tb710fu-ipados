@@ -12,6 +12,7 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void tb710fu_cpufreq_start(void) __attribute__((weak_import));
 extern "C" int tb710fu_input_start(void) __attribute__((weak_import));
+extern "C" void tb710fu_sensors_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_a750_prepare_firmware(void) __attribute__((weak_import));
 extern "C" void tb710fu_adsp_probe(void) __attribute__((weak_import));
 extern "C" void tb710fu_battery_start(void) __attribute__((weak_import));
@@ -120,9 +121,9 @@ int iokit_physical_descriptor_close_notify(void *md, void (*handler)(void *), vo
     return 46; /* KERN_NOT_SUPPORTED */
 }
 
-/* Optional OTG/display-port and backlight-panel callbacks referenced weakly by the battery and
- * ADSP archives. This image does not link Tb710fuOtg or the newer panel-percentage backlight API
- * yet; strong fallbacks keep the arm64e prelink free of unresolved weak imports. */
+/* Optional OTG/display-port callbacks referenced weakly by the battery and ADSP archives.
+ * This image does not link Tb710fuOtg; strong fallbacks keep the arm64e prelink free of
+ * unresolved weak imports. The panel-percentage backlight API is provided by Tb710fuInput. */
 void tb710fu_otg_ucsi_update(int connected, int usb, int partner, uint32_t status)
 {
     (void)connected;
@@ -142,20 +143,6 @@ void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uint8_t mux_ct
     (void)pin_assignment;
     (void)hpd_state;
     (void)hpd_irq;
-}
-
-int tb710fu_backlight_panel_get(int *percent)
-{
-    if (percent) {
-        *percent = 0;
-    }
-    return -1;
-}
-
-int tb710fu_backlight_panel_set(int percent)
-{
-    (void)percent;
-    return -1;
 }
 
 /* Optional macOS CDC display/driver/shell hooks referenced by CdcXnu.c.
@@ -265,10 +252,13 @@ extern "C" void native_tb710fu_ipados_services_start(void)
     if (tb710fu_input_start) {
         tb710fu_input_start();
     }
-    printf("TB710FU iPadOS Services: started (cpufreq=%d adsp=%d battery=%d input=%d a750=%d)\n",
+    if (tb710fu_sensors_start) {
+        tb710fu_sensors_start();
+    }
+    printf("TB710FU iPadOS Services: started (cpufreq=%d adsp=%d battery=%d input=%d sensors=%d a750=%d)\n",
            tb710fu_cpufreq_start ? 1 : 0, tb710fu_adsp_probe ? 1 : 0,
            tb710fu_battery_start ? 1 : 0, tb710fu_input_start ? 1 : 0,
-           tb710fu_a750_prepare_firmware ? 1 : 0);
+           tb710fu_sensors_start ? 1 : 0, tb710fu_a750_prepare_firmware ? 1 : 0);
 }
 
 /* ---------------------------------------------------------------------------

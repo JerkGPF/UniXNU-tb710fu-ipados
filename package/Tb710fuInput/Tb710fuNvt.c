@@ -868,3 +868,66 @@ int tb710fu_nvt_core_process(struct tb710fu_nvt_core *core, const uint8_t *frame
     }
     return candidates > max ? max : candidates;
 }
+
+int tb710fu_nvt_set_pen_support(struct tb710fu_nvt_chip *chip, int enable)
+{
+    uint8_t cmd[2];
+    uint8_t ack = 0xFFu;
+    int retry;
+    int rc;
+
+    if (!chip || !chip->bus) return TB710FU_NVT_ERR_PARAM;
+    cmd[0] = TB710FU_NVT_HOST_CMD_PEN;
+    cmd[1] = enable ? 0x01u : 0x00u;
+    rc = tb710fu_nvt_write(chip, chip->event_buf + TB710FU_NVT_EVENT_HOST_CMD, cmd, sizeof(cmd));
+    if (rc != TB710FU_NVT_OK) return rc;
+
+    for (retry = 0; retry < 5; ++retry) {
+        if (chip->bus->delay_ms) chip->bus->delay_ms(chip->bus->ctx, 20u);
+        rc = tb710fu_nvt_read(chip, chip->event_buf + TB710FU_NVT_EVENT_HOST_CMD, &ack, 1u);
+        if (rc != TB710FU_NVT_OK) return rc;
+        if (ack == 0x00u) return TB710FU_NVT_OK;
+    }
+    return TB710FU_NVT_ERR_TIMEOUT;
+}
+
+int tb710fu_nvt_decode_pen(const uint8_t *report, size_t bytes, struct tb710fu_nvt_pen *out)
+{
+    const uint8_t *p;
+    uint16_t x, y, pressure;
+    int8_t tx, ty;
+
+    if (!report || !out || bytes < TB710FU_NVT_PEN_OFFSET + TB710FU_NVT_PEN_LEN)
+        return TB710FU_NVT_ERR_PARAM;
+
+    p = report + TB710FU_NVT_PEN_OFFSET;
+    memset(out, 0, sizeof(*out));
+    out->format_id = p[0];
+    if (p[0] != 0x01u)
+        return 0;
+
+    x = (uint16_t)(((uint16_t)p[1] << 8) | p[2]);
+    y = (uint16_t)(((uint16_t)p[3] << 8) | p[4]);
+    pressure = (uint16_t)(((uint16_t)p[5] << 8) | p[6]);
+    tx = (int8_t)p[7];
+    ty = (int8_t)p[8];
+
+    if (x > TB710FU_NVT_PEN_MAX_X) x = TB710FU_NVT_PEN_MAX_X;
+    if (y > TB710FU_NVT_PEN_MAX_Y) y = TB710FU_NVT_PEN_MAX_Y;
+    if (pressure > TB710FU_NVT_PEN_MAX_PRESSURE) pressure = TB710FU_NVT_PEN_MAX_PRESSURE;
+    if (tx > TB710FU_NVT_PEN_MAX_TILT) tx = TB710FU_NVT_PEN_MAX_TILT;
+    if (tx < -TB710FU_NVT_PEN_MAX_TILT) tx = -TB710FU_NVT_PEN_MAX_TILT;
+    if (ty > TB710FU_NVT_PEN_MAX_TILT) ty = TB710FU_NVT_PEN_MAX_TILT;
+    if (ty < -TB710FU_NVT_PEN_MAX_TILT) ty = -TB710FU_NVT_PEN_MAX_TILT;
+
+    out->x = x;
+    out->y = y;
+    out->pressure = pressure;
+    out->tilt_x = tx;
+    out->tilt_y = ty;
+    out->distance = (uint16_t)(((uint16_t)p[9] << 8) | p[10]);
+    out->btn1 = p[11] & 0x01u;
+    out->btn2 = (p[11] >> 1) & 0x01u;
+    out->battery = p[12];
+    return 1;
+}

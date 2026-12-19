@@ -32,6 +32,7 @@ archives = [
   "build-tb710fu-cdc-log.py",
   "build-tb710fu-ipados27-services.py",
   "build-tb710fu-input.py",
+  "build-tb710fu-sensors.py",
   "component:AppleKeyStoreState",
   "build-tb710fu-source-storage-archive.py",
   "build-gop-legacy-display-27.py",
@@ -178,7 +179,6 @@ kernel_args = [
   "native-source-storage=1",
   "native-ufs-root=1",
   "tb710fu-cdc=1",
-  "tb710fu-gop-settle=15000",
   "tb710fu-root-partition=unixnu",
   "smp=1",
   "armcpu-spi-ipi=1",
@@ -220,6 +220,7 @@ kernel_args = [
   "tb710fu-touch=3",
   "tb710fu-keys=1",
   "tb710fu-backlight=2",
+  "tb710fu-als=1",
   "vsync=60",
   "appsync=1",
 ]

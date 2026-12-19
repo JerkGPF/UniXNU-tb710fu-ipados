@@ -31,6 +31,10 @@
 #define TB710FU_HID_SLOT_STOP               87u
 #define TB710FU_HID_SLOT_NEW_REPORT_DESC    180u
 #define TB710FU_HID_SLOT_HANDLE_REPORT      181u
+#define TB710FU_HID_SLOT_NEW_VENDOR_ID      174u
+#define TB710FU_HID_SLOT_NEW_PRODUCT_ID     175u
+#define TB710FU_HID_SLOT_GET_REPORT         182u
+#define TB710FU_HID_SLOT_SET_REPORT         183u
 #define TB710FU_HID_INSTANCE_BYTES          0xD0u
 
 static const uint16_t tb710fu_hid_slot_diversity[TB710FU_HID_VTABLE_SLOTS] = {

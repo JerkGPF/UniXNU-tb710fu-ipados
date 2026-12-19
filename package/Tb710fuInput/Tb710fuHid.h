@@ -40,6 +40,9 @@
 #define TB710FU_HID_KEY_BYTES         1u
 #define TB710FU_HID_POINTER_BYTES     5u
 #define TB710FU_HID_POINTER_MAX       32767u
+#define TB710FU_HID_PEN_REPORT_ID     4u
+#define TB710FU_HID_PEN_BYTES         10u
+#define TB710FU_HID_POGO_MOUSE_BYTES  4u
 
 #define TB710FU_HID_KEY_POWER         (1u << 0)
 #define TB710FU_HID_KEY_VOLUME_UP     (1u << 1)
@@ -58,6 +61,10 @@ extern const uint8_t tb710fu_hid_keys_descriptor[];
 extern const unsigned tb710fu_hid_keys_descriptor_bytes;
 extern const uint8_t tb710fu_hid_pointer_descriptor[];
 extern const unsigned tb710fu_hid_pointer_descriptor_bytes;
+extern const uint8_t tb710fu_hid_pen_descriptor[];
+extern const unsigned tb710fu_hid_pen_descriptor_bytes;
+extern const uint8_t tb710fu_hid_pogo_mouse_descriptor[];
+extern const unsigned tb710fu_hid_pogo_mouse_descriptor_bytes;
 
 /* Pack one touch report. Returns the filled length (TB710FU_HID_TOUCH_BYTES) or
  * 0 on a malformed argument. `contacts` must hold `count` entries; slots
@@ -71,6 +78,16 @@ unsigned tb710fu_hid_key_report(unsigned keys, uint8_t *report, size_t bytes);
 /* Pack one absolute pointer report (button + 16-bit X/Y in 0..32767). */
 unsigned tb710fu_hid_pointer_report(int down, uint16_t x, uint16_t y,
                                     uint8_t *report, size_t bytes);
+
+/* Pack one active stylus report (Report ID 4 + 9-byte payload = 10 bytes). */
+unsigned tb710fu_hid_pen_report(int in_range, int tip, int barrel1, int barrel2,
+                                uint16_t x, uint16_t y, uint16_t pressure,
+                                int8_t tilt_x, int8_t tilt_y,
+                                uint8_t *report, size_t bytes);
+
+/* Pack one relative touchpad mouse report (buttons, dx, dy, wheel = 4 bytes). */
+unsigned tb710fu_hid_pogo_mouse_report(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel,
+                                       uint8_t *report, size_t bytes);
 
 /* Minimal HID item interpreter used by the host tests: returns the total
  * number of Input-report bits the descriptor declares for `report_id`, or 0
