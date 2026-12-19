@@ -2193,6 +2193,8 @@ void touch_start(void)
 // already mapped for keys. No sleeping, logging or HID calls in this path.
 Tb710fuWakeFilter gWakeFilter;
 uint32_t gKeyResume;
+/* Set from kIOMessageSystemWillSleep until the sleep either completes (ArmCpu restore) or is cancelled. */
+volatile uint32_t gSleepTransition;
 uint32_t gWakeByPower;
 uint32_t gWakeByCover;
 bool gStandbyCoverClosed;
@@ -2231,6 +2233,7 @@ int checkStandbyPower(uint32_t intid)
 void restoreStandby()
 {
     // Consumed by the normal poller before it can submit another HID report.
+    __atomic_store_n(&gSleepTransition, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gKeyResume, 1u, __ATOMIC_RELEASE);
 }
 
@@ -2244,15 +2247,20 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
     const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE);
     const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE);
     if (message == kIOMessageSystemWillSleep) {
+        __atomic_store_n(&gSleepTransition, 1u, __ATOMIC_RELEASE);
         (void)tb710fu_backlight_power(false);
         TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
                     armcpu_sleep_stats.entries,
                     (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));
+    } else if (message == kIOMessageSystemWillNotSleep) {
+        __atomic_store_n(&gSleepTransition, 0u, __ATOMIC_RELEASE);
+        TB710FU_LOG("standby: sleep cancelled\n");
     } else if (message == kIOMessageSystemWillPowerOn && root) {
         const char *why = cover ? "TB710FU hall cover"
                                 : (power ? "TB710FU power key" : "TB710FU standby wake");
         root->claimSystemWakeEvent(root, 1u, why);
     } else if (message == kIOMessageSystemHasPoweredOn) {
+        __atomic_store_n(&gSleepTransition, 0u, __ATOMIC_RELEASE);
         const auto &st = armcpu_sleep_stats;
         uint64_t hz = 0;
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
@@ -2422,11 +2430,19 @@ void keys_loop(void)
         }
         if (sysSleepDeadlineNs != 0u && now >= sysSleepDeadlineNs) {
             sysSleepDeadlineNs = 0u;
+            /* iPadOS 27's own powerd drives idle sleep with a cancellable transition; a
+             * kernel kIOPMSleepNow is a demand sleep that cannot be aborted, so a wake
+             * press during the long PM teardown left tasks suspended and the screen frozen.
+             * Keep the request opt-in for diagnostics only. */
             if (display_is_off() &&
                 __atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE)) {
-                if (auto *root = ::IOService::getPMRootDomain()) {
-                    TB710FU_LOG("standby: requesting IOPMrootDomain sleep (kIOPMSleepNow)\n");
-                    (void)root->receivePowerNotification(kIOPMSleepNow);
+                unsigned keysleep = 0;
+                PE_parse_boot_argn("tb710fu-keys-sleep", &keysleep, sizeof(keysleep));
+                if (keysleep != 0u) {
+                    if (auto *root = ::IOService::getPMRootDomain()) {
+                        TB710FU_LOG("standby: requesting IOPMrootDomain sleep (kIOPMSleepNow)\n");
+                        (void)root->receivePowerNotification(kIOPMSleepNow);
+                    }
                 }
             }
         }
@@ -2462,12 +2478,19 @@ void keys_loop(void)
                 wakeHidHoldUntilNs = 0;
                 if (display_is_off()) {
                     pwrWoke = true;
-                    TB710FU_LOG("keys: power down (asleep) -> wake + HID wake\n");
-                    if (auto *root = ::IOService::getPMRootDomain()) {
-                        root->requestUserActive(gKeysDevice, "PowerButton");
+                    if (__atomic_load_n(&gSleepTransition, __ATOMIC_ACQUIRE) != 0u &&
+                        __atomic_load_n(&gKeyResume, __ATOMIC_ACQUIRE) == 0u) {
+                        /* PM has already committed to sleep; a wake HID here races the
+                         * teardown and can wedge the transition. Let it finish. */
+                        TB710FU_LOG("keys: power down during sleep entry -> ignored\n");
+                    } else {
+                        TB710FU_LOG("keys: power down (asleep) -> wake + HID wake\n");
+                        if (auto *root = ::IOService::getPMRootDomain()) {
+                            root->requestUserActive(gKeysDevice, "PowerButton");
+                        }
+                        wakeHidHoldUntilNs = now + 120000000ull;
+                        __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
                     }
-                    wakeHidHoldUntilNs = now + 120000000ull;
-                    __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
                 } else {
                     pwrWoke = false;
                     pwrDownNs = now;
