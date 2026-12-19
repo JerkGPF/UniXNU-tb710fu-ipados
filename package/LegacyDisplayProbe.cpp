@@ -175,6 +175,13 @@ int native_legacy_display_blanked(void) {
 void native_legacy_display_mark_awake(void) {
     __atomic_store_n(&native_legacy_panel_blanked, 0u, __ATOMIC_RELEASE);
 }
+int native_legacy_vblank_hz(void) {
+    unsigned vsync = 0u;
+    if (PE_parse_boot_argn("vsync", &vsync, sizeof(vsync)) && vsync >= 30u && vsync <= 480u) {
+        return (int)vsync;
+    }
+    return 60;
+}
 volatile uint32_t native_legacy_frame_kind[NATIVE_LEGACY_FRAMES];
 volatile uint32_t native_legacy_frame_time[NATIVE_LEGACY_FRAMES];
 volatile uint64_t native_legacy_frame_stats[NATIVE_LEGACY_FRAMES][5];
