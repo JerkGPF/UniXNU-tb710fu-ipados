@@ -47,8 +47,6 @@ REQUIRED_SYMBOLS = (
     '_tb710fu_a750_prepare_firmware',
     '_tb710fu_a750_start',
     '_tb710fu_a750_report',
-    '_native_gop_handoff_call',
-    '_native_gop_handoff_memory',
 )
 
 

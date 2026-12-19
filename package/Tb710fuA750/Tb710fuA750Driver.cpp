@@ -105,21 +105,6 @@ extern NativeAdrenoMetalDiagView native_adreno_metal_diag;
 
 volatile uint32_t native_gpu_dcvs[15];
 
-// Official NativeAdrenoPublish.cpp declares these two strong symbols for optional
-// fb-gpu=1 presenter handoff. On TB710FU, GopDisplay stays in GOP CPU-present
-// mode (fb-gpu=0), where NativeGOPPresenter itself returns NotReady / nullptr.
-IOReturn native_gop_handoff_call(uint32_t op, task_t task, const void *in, size_t inSize,
-                                 void *out, size_t outSize)
-{
-    (void)op; (void)task; (void)in; (void)inSize; (void)out; (void)outSize;
-    return kIOReturnNotReady;
-}
-
-IOMemoryDescriptor *native_gop_handoff_memory(void)
-{
-    return nullptr;
-}
-
 // Optional UFS pipeline-cache export hook (NativeAdrenoPublish.cpp declares it
 // weak_import, which static XNU ld requires resolved). Returning -1 matches the
 // absent-provider behavior when optional UFS BootLog export is disabled.

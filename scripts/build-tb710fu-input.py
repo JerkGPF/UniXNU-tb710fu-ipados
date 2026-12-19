@@ -50,7 +50,7 @@ C_SOURCES = [PACKAGE / name for name in (
     'Tb710fuSpmi.c',
     'Tb710fuKeys.c',
     'Tb710fuAddonFw.c',
-)] + [A750 / 'Tb710fuAddon.c']
+)]
 CPP_SOURCES = [PACKAGE / name for name in (
     'Tb710fuInputProbe.cpp',
     'Tb710fuBacklightPm.cpp',
