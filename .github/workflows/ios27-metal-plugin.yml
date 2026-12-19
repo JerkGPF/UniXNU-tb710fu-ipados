@@ -2,6 +2,10 @@ name: TB710FU iPadOS 27 NativeAdrenoMetal plugin
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ipados-27]
+    paths:
+      - '.github/workflows/ios27-metal-plugin.yml'
 
 permissions:
   contents: read
