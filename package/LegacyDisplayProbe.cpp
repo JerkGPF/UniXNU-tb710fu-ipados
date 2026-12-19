@@ -563,17 +563,47 @@ extern void native_keystore_probe(void);
 // name, busy count, and whether the service's own matching has finished.
 // [0] the latest busy set, [1..3] matching threads that are not idle, for the diagnostic page (BootLog.c).
 extern "C" {char native_iokit_busy_text[4][192];}
+extern "C" void tb710fu_software_aes_probe(void) __attribute__((weak_import));
+extern "C" void tb710fu_network_stack_probe(void) __attribute__((weak_import));
+extern "C" volatile int tb710fu_software_aes_state __attribute__((weak_import));
+extern "C" volatile int tb710fu_netstack_state __attribute__((weak_import));
+extern "C" volatile uint32_t tb710fu_netstack_opens __attribute__((weak_import));
+extern "C" volatile uint32_t tb710fu_netstack_props __attribute__((weak_import));
+extern "C" volatile uint32_t native_aes_registered __attribute__((weak_import));
+extern "C" volatile uint32_t native_aes_kat_status __attribute__((weak_import));
+extern "C" volatile uint32_t native_aes_completed __attribute__((weak_import));
+extern "C" volatile uint32_t native_aes_nonce_key_uses __attribute__((weak_import));
 namespace {
 void busyReport(void *, wait_result_t) {
     char last[400] = "";
+    bool quietReported = false;
     for (unsigned round = 1; round <= 60; ++round) {
         IOSleep(10000);
         IOService *root = IOService::getServiceRoot();
         const UInt32 busy = root ? root->getBusyState() : 0;
-        char line[400];
-        int at = snprintf(line, sizeof line, "IOKit busy %u:", (unsigned)busy);
-        unsigned shown = 0;
-        if (busy) {
+        const int aesState = &tb710fu_software_aes_state ? tb710fu_software_aes_state : 0;
+        const unsigned aesReg = &native_aes_registered ? native_aes_registered : 0;
+        const unsigned aesKat = &native_aes_kat_status ? native_aes_kat_status : 0;
+        const int netState = &tb710fu_netstack_state ? tb710fu_netstack_state : 0;
+        if (!busy) {
+            if (!quietReported) {
+                quietReported = true;
+                char quiet[240];
+                snprintf(quiet, sizeof quiet, "IOKit quiet at %us: aes=%d(reg=%u kat=%u ops=%u nonce=%u) netstack=%d(open=%u prop=%u)",
+                         round * 10, aesState, aesReg, aesKat,
+                         &native_aes_completed ? native_aes_completed : 0,
+                         &native_aes_nonce_key_uses ? native_aes_nonce_key_uses : 0,
+                         netState, &tb710fu_netstack_opens ? tb710fu_netstack_opens : 0,
+                         &tb710fu_netstack_props ? tb710fu_netstack_props : 0);
+                IOLog("%s\n", quiet);
+                printf("%s\n", quiet);
+                strlcpy(last, quiet, sizeof last);
+                snprintf(native_iokit_busy_text[0], sizeof native_iokit_busy_text[0], "%u s %.170s", round * 10, quiet);
+            }
+        } else {
+            char line[400];
+            int at = snprintf(line, sizeof line, "IOKit busy %u aes=%d(reg=%u kat=%u) net=%d:", (unsigned)busy, aesState, aesReg, aesKat, netState);
+            unsigned shown = 0;
             if (IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively)) {
                 while (OSObject *object = it->getNextObject()) {
                     IOService *service = OSDynamicCast(IOService, object);
@@ -594,11 +624,11 @@ void busyReport(void *, wait_result_t) {
                 }
                 it->release();
             }
-        }
-        if (strcmp(line, last)) {
-            IOLog("%s\n", line);
-            strlcpy(last, line, sizeof last);
-            snprintf(native_iokit_busy_text[0], sizeof native_iokit_busy_text[0], "%u s %.170s", round * 10, line);
+            if (strcmp(line, last)) {
+                IOLog("%s\n", line);
+                strlcpy(last, line, sizeof last);
+                snprintf(native_iokit_busy_text[0], sizeof native_iokit_busy_text[0], "%u s %.170s", round * 10, line);
+            }
         }
         if (!busy && round > 3) break;
     }
@@ -607,6 +637,10 @@ void busyReport(void *, wait_result_t) {
 }  // namespace
 
 void native_legacy_display_late_probe(void) {
+    // First: register SoftwareAES (IOAESAccelerator) so AppleImage4 finishes matching /defaults and IOKit goes quiet,
+    // and IONetworkStack so configd's InterfaceNamer opens it and publishes IOKit-quiet to SCDynamicStore.
+    if (tb710fu_software_aes_probe) tb710fu_software_aes_probe();
+    if (tb710fu_network_stack_probe) tb710fu_network_stack_probe();
     {thread_t thread = nullptr; if (kernel_thread_start(busyReport, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);}
     native_keystore_probe();
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;

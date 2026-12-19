@@ -16,7 +16,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static void
  native_ls_store_drop(proc_t p, user_addr_t scratch)
  {
-+	static const char marker[] = "/private/var/ngpu/ls-store-rebuilt-2";
++	static const char marker[] = "/private/var/ngpu/ls-store-rebuilt-3";
  	static const char *const parents[] = {"/private/var/mobile/Containers/Data/InternalDaemon", "/private/var/containers/Data/InternalDaemon",
  		                              "/private/var/containers/Data/System"};
  	static const char prefix[] = "com.apple.LaunchServices-";
@@ -33,7 +33,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			}
  		}
  	}
-+	(void)native_gpu_addon_write(marker, (const uint8_t *)"2\n", 2, 0644, vfs_context_current());
++	(void)native_gpu_addon_write(marker, (const uint8_t *)"3\n", 2, 0644, vfs_context_current());
  	native_ls_store_status = removed * 1000 + looked;
  done:
  	if (containers) {

@@ -114,12 +114,6 @@ int iokit_physical_descriptor_close_notify(void *md, void (*handler)(void *), vo
     return 46; /* KERN_NOT_SUPPORTED */
 }
 
-/* Optional SoftwareAES telemetry counters referenced by BootWatchdogPolicy.c. */
-volatile uint32_t native_aes_kat_status = 0;
-volatile uint32_t native_aes_registered = 0;
-volatile uint32_t native_aes_completed = 0;
-volatile uint32_t native_aes_nonce_key_uses = 0;
-
 /* Optional macOS CDC display/driver/shell hooks referenced by CdcXnu.c.
  * On iPadOS 27, display bring-up runs via native_legacy_display_probe(). */
 void native_tb710fu_gop_display_start(void) {}
