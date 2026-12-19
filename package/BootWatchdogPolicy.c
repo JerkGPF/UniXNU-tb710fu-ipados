@@ -271,6 +271,21 @@ tb710fu_dump_procs(void)
 static uint8_t gShellLsBuf[TB710FU_SHELL_LS_BYTES];
 static char gShellCatBuf[TB710FU_SHELL_CAT_BYTES];
 
+static int
+shell_contains(const char *haystack, const char *needle)
+{
+    const size_t length = strlen(needle);
+    if (length == 0) {
+        return 1;
+    }
+    for (const char *at = haystack; *at != '\0'; ++at) {
+        if (*at == *needle && strncmp(at, needle, length) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static const char
 *shell_type(enum vtype type)
 {
@@ -390,7 +405,7 @@ tb710fu_shell_ls(const char *arg)
         char name[sizeof(((struct dirent *)0)->d_name)];
         memcpy(name, entry->d_name, entry->d_namlen);
         name[entry->d_namlen] = '\0';
-        if (filter != NULL && strstr(name, filter) == NULL) {
+        if (filter != NULL && !shell_contains(name, filter)) {
             offset += entry->d_reclen;
             continue;
         }
