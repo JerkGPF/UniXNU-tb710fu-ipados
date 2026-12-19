@@ -362,35 +362,45 @@ jobs:
           import os
           p = Path(os.environ['NATIVE_METAL_DIR']) / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'
           s = p.read_text()
-          old = '''        if (!cacheHit) {
-                      sAirCacheColdMisses.fetch_add(1u, std::memory_order_relaxed);
-                  }
-          '''
-          new = '''        if (!cacheHit) {
-                      const uint32_t cold = sAirCacheColdMisses.fetch_add(1u, std::memory_order_relaxed) + 1u;
-                      if (cold <= 4u || (cold & 31u) == 0u) {
-                          nm_v2_drv_reportf("air cold=%u q=%u w=%u s=%u cd=%d sd=%d", cold,
-                                            sAirCacheTotalQueries.load(std::memory_order_relaxed),
-                                            sAirCacheWritableHits.load(std::memory_order_relaxed),
-                                            sAirCacheSysHits.load(std::memory_order_relaxed),
-                                            cacheDir ? 1 : 0, sysCacheDir ? 1 : 0);
-                      }
-                  }
-          '''
-          assert s.count(old) == 1, ('air cold anchor', s.count(old))
-          s = s.replace(old, new)
           old = '''            if (q == 1u || (q & 31u) == 0u) {
                           os_log(nm_v2_os_log(),
           '''
           new = '''            if (q == 1u || (q & 31u) == 0u) {
-                          nm_v2_drv_reportf("air q=%u w=%u s=%u cold=%u cd=%d sd=%d", q,
+                          nm_v2_drv_reportf("air q=%u w=%u s=%u z=%u p=%u f=%d", q,
                                             sAirCacheWritableHits.load(std::memory_order_relaxed),
                                             sAirCacheSysHits.load(std::memory_order_relaxed),
-                                            sAirCacheColdMisses.load(std::memory_order_relaxed) + (cacheHit ? 0u : 1u),
-                                            cacheDir ? 1 : 0, sysCacheDir ? 1 : 0);
+                                            sAirCacheSeedHits.load(std::memory_order_relaxed),
+                                            sAirCachePackHits.load(std::memory_order_relaxed),
+                                            (cacheDir ? 1 : 0) | (sysCacheDir ? 2 : 0) | (seedDir ? 4 : 0) | (seedPack ? 8 : 0));
                           os_log(nm_v2_os_log(),
           '''
           assert s.count(old) == 1, ('air query anchor', s.count(old))
+          s = s.replace(old, new)
+          old = '''                if (needArmTeardown) {
+                              [st _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
+                          }
+                      }
+                  }
+          #else
+          '''
+          new = '''                if (needArmTeardown) {
+                              [st _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
+                          }
+                      }
+                  }
+                  {
+                      const uint32_t coldNow = sAirCacheColdMisses.load(std::memory_order_relaxed);
+                      if (coldNow <= 4u || (coldNow & 31u) == 0u) {
+                          nm_v2_drv_reportf("air c=%u q=%u z=%u f=%d hk=%d ast=%d", coldNow,
+                                            sAirCacheTotalQueries.load(std::memory_order_relaxed),
+                                            sAirCacheSeedHits.load(std::memory_order_relaxed),
+                                            (cacheDir ? 1 : 0) | (sysCacheDir ? 2 : 0) | (seedDir ? 4 : 0) | (seedPack ? 8 : 0),
+                                            haveKey ? 1 : 0, (int)ast);
+                      }
+                  }
+          #else
+          '''
+          assert s.count(old) == 1, ('air cold anchor', s.count(old))
           s = s.replace(old, new)
           p.write_text(s)
           print('patched NativeMetal shader-cache diagnostics')
