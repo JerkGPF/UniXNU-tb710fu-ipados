@@ -190,6 +190,7 @@ kernel_args = [
   "disable-watchdogd=1",
   "sched_preemption_disable_debug_mode=0",
   "interrupt-masked-debug-mode=0",
+  "validation_disables=0x11040",
   "lite=1",
   "aks=1",
   "aks-sls=3",
