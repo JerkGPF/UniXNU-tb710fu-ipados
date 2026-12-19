@@ -237,12 +237,10 @@ def patch_display_fence_wait():
         /* TB710FU iPadOS 27: wait for the GPU fences submitted with a swap before reading its surface.
          * Skip the wait when the fence query itself is unavailable, and cap the wait in gpuWrote so a stuck
          * counter cannot wedge presentation. */
-        {
-            uint32_t wsub=0,wret=0;
-            const bool fenceKnown=(&native_adreno_fences_detail?native_adreno_fences_detail(&wsub,&wret,nullptr):
-                                   (&native_adreno_fences && native_adreno_fences(&wsub,&wret)));
-            if(fenceKnown && !gpuWrote(request)){transferred=true;return;}
-        }
+        /* Always go through gpuWrote: it returns true when no fence interface is linked, and a
+         * transient query failure (IOLockTryLock contention while the compositor submits) must
+         * retry on fenceTimer instead of copying an unfinished surface. */
+        if(!gpuWrote(request)){transferred=true;return;}
         const bool half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));''', 1)
     require(marker in text, 'display fence wait patch did not apply')
     source.write_text(text)
