@@ -5,25 +5,32 @@ The iPadOS 27 starter kernel runs with armcpu-edge=0 so sched_cpu_init_completed
 consistency check cannot pass with the current ArmCpu topology.  IOPMrootDomain
 sleep then reaches IOCPUSleepKernel(), whose sched_override_available_cores_for_sleep()
 unconditionally panics with "Attempting to sleep before all CPUS are registered"
-before the board's PON standby path can run.
+before the board's PON standby path can run.  In addition, because
+sched_cpu_init_completed() never ran check_all_cpus_are_done_starting(), the
+secondary processors are still in PROCESSOR_OFFLINE_STARTED_NOT_WAITED rather
+than PROCESSOR_OFFLINE_RUNNING; processor_doshutdown() then asserts on the
+first secondary CPU at machine.c:282.
 
-When pcs_init_completed is false there is no cluster-powerdown state to override;
-keep the cluster_powerdown_lock contract (override locks it, restore unlocks it)
-and skip the PCS bookkeeping so platform standby can proceed.
+When pcs_init_completed is false there is no cluster-powerdown state to override:
+acquire cluster_powerdown_lock, call check_all_cpus_are_done_starting() so the
+secondary CPUs become PROCESSOR_OFFLINE_RUNNING just as the normal
+suspend_cluster_powerdown path does, and return.  Restore releases the lock.
+Normal PCS systems are unchanged.
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -8102,7 +8102,9 @@
+@@ -8102,7 +8102,10 @@
  sched_override_available_cores_for_sleep(void)
  {
  	if (!pcs.pcs_init_completed) {
 -		panic("Attempting to sleep before all CPUS are registered");
-+		/* armcpu-edge=0 leaves PCS uninitialized; hold the lock contract only. */
++		/* armcpu-edge=0 leaves PCS uninitialized; settle CPU startup states and hold the lock contract. */
 +		lck_mtx_lock(&cluster_powerdown_lock);
++		check_all_cpus_are_done_starting(PROCESSOR_BEFORE_ENTERING_SLEEP);
 +		return;
  	}
  
  	lck_mtx_lock(&cluster_powerdown_lock);
-@@ -8135,6 +8137,11 @@
+@@ -8135,6 +8138,11 @@
  {
  	lck_mtx_assert(&cluster_powerdown_lock, LCK_MTX_ASSERT_OWNED);
  
