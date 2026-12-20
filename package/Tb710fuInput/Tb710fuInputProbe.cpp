@@ -81,7 +81,6 @@ int tb710fu_fw_open_addon_path(const char *path, void **handle, uint64_t *size) 
 int tb710fu_fw_read(void *handle, uint64_t offset, void *to, size_t length) __attribute__((weak_import));
 void tb710fu_fw_close(void *handle) __attribute__((weak_import));
 int native_legacy_display_blanked(void) __attribute__((weak_import));
-void native_legacy_display_mark_awake(void) __attribute__((weak_import));
 unsigned native_legacy_vblank_hz(void) __attribute__((weak_import));
 void tb710fu_interaction_started(uint64_t now) __attribute__((weak_import));
 }
@@ -117,14 +116,6 @@ bool display_is_off(void)
 {
     if (tb710fu_backlight_is_off()) return true;
     return native_legacy_display_blanked && native_legacy_display_blanked();
-}
-
-void display_mark_awake(void)
-{
-    (void)tb710fu_backlight_power(true);
-    if (native_legacy_display_mark_awake) {
-        native_legacy_display_mark_awake();
-    }
 }
 
 /* Plain data so the file has no static constructors: every global below is
@@ -284,6 +275,9 @@ volatile int32_t  gTorchMa = 0;
 volatile uint64_t gTorchDeadlineNs = 0u;
 volatile int32_t  gDtwEnabled = 1;
 volatile uint32_t gDtwWakes = 0u;
+/* Short HID Consumer Power tap requested by a wake path (power key, Hall cover or
+ * double-tap); the keys thread emits it so SpringBoard/backboardd wakes the display. */
+volatile uint64_t gWakeHidHoldUntilNs = 0u;
 volatile uint32_t gTouchReady = 0u;
 volatile uint32_t gKeysReady = 0u;
 volatile uint32_t gTouchSpiMode = 0u;
@@ -1772,7 +1766,9 @@ void touch_loop(void)
                             dtwHaveFirst = false;
                             waitForLift = true;
                             const uint32_t wakes = __atomic_add_fetch(&gDtwWakes, 1u, __ATOMIC_RELAXED);
-                            display_mark_awake();
+                            /* Let the keys thread tap Consumer Power: iPadOS 27's backboardd wakes the panel on
+                             * that HID event; lighting the backlight alone leaves a black screen. */
+                            __atomic_store_n(&gWakeHidHoldUntilNs, tNow + 120000000ull, __ATOMIC_RELEASE);
                             if (IOPMrootDomain *root = ::IOService::getPMRootDomain()) {
                                 root->requestUserActive(gKeysDevice, "DoubleTap");
                             }
@@ -2361,14 +2357,14 @@ void keys_loop(void)
     bool pwrWoke = false;
     bool releasingWake = false;
     uint64_t holdUntilNs = 0;
-    uint64_t wakeHidHoldUntilNs = 0;
 
     while (!gStop) {
         uint8_t pressed = 0u;
         const uint64_t now = now_ns();
 
         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
-            pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = wakeHidHoldUntilNs = 0;
+            pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
+            __atomic_store_n(&gWakeHidHoldUntilNs, 0ull, __ATOMIC_RELEASE);
             wakePromoteRetryNs = 0u;
             wakePromoteReason = nullptr;
             prevStable = 0;
@@ -2394,7 +2390,7 @@ void keys_loop(void)
                 if (auto *root = ::IOService::getPMRootDomain()) {
                     root->requestUserActive(gKeysDevice, reason);
                 }
-                wakeHidHoldUntilNs = now + 120000000ull;
+                __atomic_store_n(&gWakeHidHoldUntilNs, now + 120000000ull, __ATOMIC_RELEASE);
                 if (cover) __atomic_add_fetch(&gCoverOpens, 1u, __ATOMIC_RELAXED);
                 else __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
                 /* Retry requestUserActive once after 200 ms in case IOPMrootDomain
@@ -2475,7 +2471,7 @@ void keys_loop(void)
                 wakePromoteRetryNs = 0u;
                 wakePromoteReason = nullptr;
                 holdUntilNs = 0;
-                wakeHidHoldUntilNs = 0;
+                __atomic_store_n(&gWakeHidHoldUntilNs, 0ull, __ATOMIC_RELEASE);
                 if (display_is_off()) {
                     pwrWoke = true;
                     if (__atomic_load_n(&gSleepTransition, __ATOMIC_ACQUIRE) != 0u &&
@@ -2488,7 +2484,7 @@ void keys_loop(void)
                         if (auto *root = ::IOService::getPMRootDomain()) {
                             root->requestUserActive(gKeysDevice, "PowerButton");
                         }
-                        wakeHidHoldUntilNs = now + 120000000ull;
+                        __atomic_store_n(&gWakeHidHoldUntilNs, now + 120000000ull, __ATOMIC_RELEASE);
                         __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
                     }
                 } else {
@@ -2520,7 +2516,8 @@ void keys_loop(void)
         {
             uint8_t hidSample = prevStable;
             if (now < holdUntilNs && !pwrWoke) hidSample |= TB710FU_KEY_SAMPLE_POWER;
-            if (now < wakeHidHoldUntilNs) hidSample |= TB710FU_KEY_SAMPLE_POWER;
+            if (now < __atomic_load_n(&gWakeHidHoldUntilNs, __ATOMIC_ACQUIRE))
+                hidSample |= TB710FU_KEY_SAMPLE_POWER;
             keys_submit(tb710fu_keys_hid_bits(hidSample));
         }
 
@@ -2561,7 +2558,7 @@ void keys_loop(void)
                                 if (auto *root = ::IOService::getPMRootDomain()) {
                                     root->requestUserActive(gKeysDevice, "HallCover");
                                 }
-                                wakeHidHoldUntilNs = now + 120000000ull;
+                                __atomic_store_n(&gWakeHidHoldUntilNs, now + 120000000ull, __ATOMIC_RELEASE);
                                 __atomic_add_fetch(&gCoverOpens, 1u, __ATOMIC_RELAXED);
                             }
                         }
@@ -3118,6 +3115,7 @@ void input_worker(void *, wait_result_t)
     IOSleep(500);
 
     tb710fu_backlight_init();
+    tb710fu_backlight_service_start();
 
     if (gOptions.touch_stage != (int)TB710FU_TOUCH_OFF) {
         if (!touch_prepare()) {

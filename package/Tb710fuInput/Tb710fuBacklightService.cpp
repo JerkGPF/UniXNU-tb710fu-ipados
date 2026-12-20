@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// iPadOS 27 panel brightness service for the TB710FU SY7758 backlight.
+//
+// CoreBrightness (backboardd) finds a backlight through a service with
+// `backlight-control = true` that conforms to AppleARMBacklight, reads the
+// level/nits ranges from IODisplayParameters, then sets `brightness-nits`
+// (signed 16.16 nits) on iPadOS 27, or `brightness` + `FadePeriod` on older
+// systems. This class cannot itself be named AppleARMBacklight: AppleARMPlatform
+// already owns that class name and a duplicate panics on registration. Instead,
+// like repo/UniXNU-sheng/package/AppleARMBacklight.cpp, it impersonates the
+// AppleARMBacklight metaclass via getMetaClass after finding it by name.
+//
+// The actual I2C writes stay in Tb710fuBacklightPm.cpp; this service only owns
+// the IOService property/interface contract and hands levels to the existing
+// thread_call worker.
+
+#include <IOKit/IOService.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSSymbol.h>
+#include <mach/kmod.h>
+#include <pexpert/pexpert.h>
+#include <string.h>
+
+#include "Tb710fuInput.h"
+extern "C" {
+#include "Tb710fuBacklightCore.h"
+}
+
+extern kmod_info_t g_kernel_kmod_info;
+extern "C" void tb710fu_backlight_service_static_init(void)
+    __asm__("__GLOBAL__sub_I_Tb710fuBacklightService.cpp");
+
+namespace {
+constexpr uint32_t kMinNits = TB710FU_BACKLIGHT_MIN_NITS;
+constexpr uint32_t kMidNits = TB710FU_BACKLIGHT_MID_NITS;
+constexpr uint32_t kMaxNits = TB710FU_BACKLIGHT_MAX_NITS;
+constexpr uint32_t kMaxLevel = TB710FU_SY7758_MAX_LEVEL;
+unsigned gRequests;
+uint32_t gStarted;
+}
+
+class Tb710fuBacklightService : public IOService {
+    OSDeclareDefaultStructors(Tb710fuBacklightService)
+
+    static inline const OSMetaClass *gAppleClass = nullptr;
+    static inline bool gImpersonating = false;
+    static const OSMetaClass *appleMetaClass(const OSMetaClassBase *) {return gAppleClass;}
+
+    bool impersonate() {
+        enum {kSlots = 320, kGetMetaClass = 7};
+        const OSSymbol *name = OSSymbol::withCString("AppleARMBacklight");
+        gAppleClass = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
+        OSSafeReleaseNULL(name);
+        if (!gAppleClass) return false;
+#if __has_feature(ptrauth_calls)
+        // arm64e: copied vtables would not authenticate; getMetaClass itself
+        // answers the AppleARMBacklight metaclass once this flag is set.
+        __atomic_store_n(&gImpersonating, true, __ATOMIC_RELEASE);
+        return true;
+#endif
+        uintptr_t *copy = static_cast<uintptr_t *>(IOMalloc(kSlots * sizeof(uintptr_t)));
+        if (!copy) return false;
+        memcpy(copy, *reinterpret_cast<uintptr_t **>(this), kSlots * sizeof(uintptr_t));
+        copy[kGetMetaClass] = reinterpret_cast<uintptr_t>(&appleMetaClass);
+        __asm__ volatile("dmb ish" ::: "memory");
+        *reinterpret_cast<uintptr_t **>(this) = copy;
+        return true;
+    }
+
+    void publish(uint32_t value) {
+        OSDictionary *brightness = OSDictionary::withCapacity(3);
+        OSDictionary *milliNits = OSDictionary::withCapacity(3);
+        OSDictionary *parameters = OSDictionary::withCapacity(2);
+        OSNumber *min = OSNumber::withNumber(0ULL, 32);
+        OSNumber *max = OSNumber::withNumber(kMaxLevel, 32);
+        OSNumber *current = OSNumber::withNumber(value, 32);
+        OSNumber *minMilli = OSNumber::withNumber((uint64_t)kMinNits * 1000ULL, 32);
+        OSNumber *maxMilli = OSNumber::withNumber((uint64_t)kMaxNits * 1000ULL, 32);
+        const unsigned milli = tb710fu_backlight_milli_nits_for_level(value, kMaxNits);
+        OSNumber *currentMilli = OSNumber::withNumber(milli, 32);
+        if (brightness && milliNits && parameters && min && max && current &&
+            minMilli && maxMilli && currentMilli) {
+            brightness->setObject("min", min);
+            brightness->setObject("max", max);
+            brightness->setObject("value", current);
+            milliNits->setObject("min", minMilli);
+            milliNits->setObject("max", maxMilli);
+            milliNits->setObject("value", currentMilli);
+            parameters->setObject("brightness", brightness);
+            // BrightnessControl takes the nits range and current nits from here on iPadOS 27.
+            parameters->setObject("BrightnessMilliNits", milliNits);
+            setProperty("IODisplayParameters", parameters);
+        }
+        OSSafeReleaseNULL(min); OSSafeReleaseNULL(max); OSSafeReleaseNULL(current);
+        OSSafeReleaseNULL(minMilli); OSSafeReleaseNULL(maxMilli); OSSafeReleaseNULL(currentMilli);
+        OSSafeReleaseNULL(brightness); OSSafeReleaseNULL(milliNits); OSSafeReleaseNULL(parameters);
+    }
+
+    void publishCalibration() {
+        const int32_t table[] = {(int32_t)(kMinNits << 16), (int32_t)(kMidNits << 16),
+                                 (int32_t)(kMaxNits << 16)};
+        if (OSData *marketing = OSData::withBytes(table, sizeof table)) {
+            setProperty("backlight-marketing-table", marketing);
+            marketing->release();
+        }
+        // LmaxProduct is read as 4 bytes of 16.16; Lmin/MidProduct are numbers.
+        if (OSData *value = OSData::withBytes(&table[2], sizeof table[2])) {
+            setProperty("LmaxProduct", value);
+            value->release();
+        }
+        const struct {const char *key; uint32_t nits;} products[] = {
+            {"LminProduct", kMinNits}, {"LmidProduct", kMidNits},
+        };
+        for (const auto &product : products) {
+            if (OSNumber *value = OSNumber::withNumber(product.nits, 32)) {
+                setProperty(product.key, value);
+                value->release();
+            }
+        }
+        OSDictionary *calibration = OSDictionary::withCapacity(6);
+        if (!calibration) return;
+        const struct {const char *key; uint32_t nits;} fields[] = {
+            {"lMinProduct", kMinNits}, {"lMidProduct", kMidNits}, {"lMaxProduct", kMaxNits},
+            {"lMinPanel", kMinNits}, {"lMidPanel", kMidNits}, {"lMaxPanel", kMaxNits},
+        };
+        for (const auto &field : fields) {
+            if (OSNumber *number = OSNumber::withNumber((uint64_t)field.nits << 16, 32)) {
+                calibration->setObject(field.key, number);
+                number->release();
+            }
+        }
+        setProperty("backlight-calibration-parameters", calibration);
+        calibration->release();
+    }
+
+public:
+    IOReturn setProperties(OSObject *properties) override {
+        OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
+        if (!dictionary) return kIOReturnBadArgument;
+        uint32_t goal = 0;
+        int32_t raw = 0;
+        const char *source = nullptr;
+        if (OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"))) {
+            raw = (int32_t)nits->unsigned32BitValue();
+            goal = tb710fu_backlight_level_for_nits(raw, kMaxNits);
+            source = "brightness-nits";
+        } else if (OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"))) {
+            raw = (int32_t)brightness->unsigned32BitValue();
+            goal = raw < 0 ? 0u : (uint32_t)raw > kMaxLevel ? kMaxLevel : (uint32_t)raw;
+            source = "brightness";
+        } else {
+            return kIOReturnSuccess;
+        }
+        if (gRequests < 8u) {
+            ++gRequests;
+            printf("TB710FU BacklightSvc: %s raw=0x%x -> level %u\n",
+                   source, (unsigned)raw, goal);
+        }
+        if (goal) {
+            tb710fu_backlight_submit_level(goal);
+            publish(goal);
+        }
+        return kIOReturnSuccess;
+    }
+
+    bool startService() {
+        IOService *provider = IOService::getPlatform();
+        if (!provider) provider = IOService::getResourceService();
+        if (!provider || !attach(provider)) return false;
+        uint32_t control = 1;
+        PE_parse_boot_argn("backlight-control", &control, sizeof control);
+        const bool impersonated = control == 1u && impersonate() && gAppleClass != nullptr;
+        if (impersonated) {
+            // CoreBrightness/backboardd's sandbox only lets these processes set
+            // properties on AppleARMBacklight; the grant is checked by
+            // zzwb-native-sandbox-grant-set-properties.patch in our XNU series.
+            setProperty("NativeSandboxGrantProcess", "backboardd,WindowServer,corebrightnessd");
+            setProperty("backlight-control", true);
+            const uint8_t force = 1;
+            if (OSData *data = OSData::withBytes(&force, sizeof force)) {
+                setProperty("force-brightness-control", data);
+                data->release();
+            }
+        }
+        publishCalibration();
+        int percent = 0;
+        (void)tb710fu_backlight_panel_get(&percent);
+        uint32_t current = 0;
+        tb710fu_backlight_auto_get_info(nullptr, nullptr, nullptr, &current);
+        if (!current) {
+            current = tb710fu_backlight_level_for_percent((unsigned)(percent > 0 ? percent : 50));
+        }
+        const bool native = tb710fu_backlight_start_native(&percent);
+        publish(current);
+        registerService();
+        printf("TB710FU BacklightSvc: published (AppleARMBacklight=%u native=%u level=%u/%u nits=%u..%u)\n",
+               impersonated ? 1u : 0u, native ? 1u : 0u, current, (unsigned)kMaxLevel,
+               (unsigned)kMinNits, (unsigned)kMaxNits);
+        return true;
+    }
+};
+
+#if __has_feature(ptrauth_calls)
+Tb710fuBacklightService::MetaClass Tb710fuBacklightService::gMetaClass;
+const OSMetaClass * const Tb710fuBacklightService::metaClass = &Tb710fuBacklightService::gMetaClass;
+const OSMetaClass * const Tb710fuBacklightService::superClass = &IOService::gMetaClass;
+Tb710fuBacklightService::Tb710fuBacklightService(const OSMetaClass *meta) : IOService(meta) {}
+Tb710fuBacklightService::~Tb710fuBacklightService() {}
+const OSMetaClass *Tb710fuBacklightService::getMetaClass() const
+{
+    return __atomic_load_n(&gImpersonating, __ATOMIC_ACQUIRE) && gAppleClass ? gAppleClass : &gMetaClass;
+}
+OSMetaClassConstructorInit(Tb710fuBacklightService, IOService, )
+OSDefineDefaultStructors(Tb710fuBacklightService, IOService)
+#else
+OSDefineMetaClassAndStructors(Tb710fuBacklightService, IOService)
+#endif
+
+extern "C" void tb710fu_backlight_service_start(void)
+{
+    int enabled = 1;
+    PE_parse_boot_argn("tb710fu-backlight", &enabled, sizeof enabled);
+    if (enabled == 0) {
+        printf("TB710FU BacklightSvc: skipped (tb710fu-backlight=0)\n");
+        return;
+    }
+    if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!modHandle) {
+        printf("TB710FU BacklightSvc: preModLoad failed\n");
+        __atomic_store_n(&gStarted, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    tb710fu_backlight_service_static_init();
+    const OSReturn status = OSMetaClass::postModLoad(modHandle);
+    if (status != kOSReturnSuccess) {
+        printf("TB710FU BacklightSvc: postModLoad failed %x\n", (unsigned)status);
+        __atomic_store_n(&gStarted, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    Tb710fuBacklightService *service = OSTypeAlloc(Tb710fuBacklightService);
+    if (!service) return;
+    if (!service->init()) {
+        service->release();
+        return;
+    }
+    if (!service->startService()) {
+        printf("TB710FU BacklightSvc: failed to publish\n");
+        service->release();
+        return;
+    }
+    service->release();
+}

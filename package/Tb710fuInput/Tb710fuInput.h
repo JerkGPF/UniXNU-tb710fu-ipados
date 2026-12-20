@@ -40,6 +40,8 @@ int tb710fu_backlight_panel_get(int *percent);
 int tb710fu_backlight_panel_set(int percent);
 bool tb710fu_backlight_start_native(int *percent);
 void tb710fu_backlight_submit_native(uint64_t bits);
+void tb710fu_backlight_submit_level(uint32_t level);
+void tb710fu_backlight_service_start(void);
 
 /* Ambient-light auto-brightness control (fed by Tb710fuSensors STK6B9X ALS). */
 void tb710fu_backlight_auto_enable(int enabled);

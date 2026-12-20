@@ -55,6 +55,7 @@ BSD_SOURCES = [PACKAGE / 'Tb710fuBacklightControl.c']
 CPP_SOURCES = [PACKAGE / name for name in (
     'Tb710fuInputProbe.cpp',
     'Tb710fuBacklightPm.cpp',
+    'Tb710fuBacklightService.cpp',
 )]
 HEADERS = [PACKAGE / name for name in (
     'Tb710fuStandby.h', 'Tb710fuInputHardware.h', 'Tb710fuInputConfig.h', 'Tb710fuInputHidSlots.h',

@@ -1026,6 +1026,25 @@ extern "C" void tb710fu_backlight_submit_native(uint64_t bits)
     } while (true);
 }
 
+extern "C" void tb710fu_backlight_submit_level(uint32_t level)
+{
+    const auto call = __atomic_load_n(&gBlNativeCall, __ATOMIC_ACQUIRE);
+    if (!call) return;
+    level = tb710fu_backlight_clamp(level);
+    if (!level) return;
+    uint64_t previous = __atomic_load_n(&gBlNativeRequest, __ATOMIC_RELAXED);
+    do {
+        if (static_cast<uint32_t>(previous) == level) return;
+        const uint32_t sequence = static_cast<uint32_t>(previous >> 32) + 1u;
+        const uint64_t next = (uint64_t(sequence) << 32) | level;
+        if (__atomic_compare_exchange_n(&gBlNativeRequest, &previous, next, true,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            thread_call_enter(call);
+            return;
+        }
+    } while (true);
+}
+
 extern "C" void tb710fu_backlight_report(void)
 {
     printf("TB710FU Backlight: enabled=%u off=%u rc=%d sleeps=%u wakes=%u sets=%u native=%u votes=%x/%x/%x\n",
