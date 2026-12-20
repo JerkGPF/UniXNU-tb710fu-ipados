@@ -43,6 +43,13 @@ jobs:
           ref: fabdf173f4de125f4e5d09c961539658694e95f6
           path: .work/Adreno740
           persist-credentials: false
+      - name: Check out pinned QcaBluetooth userland builder
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/QcaBluetooth
+          ref: 2e10ce0cb3282d24ba511dc3ac11b9d108ec2073
+          path: .work/QcaBluetooth
+          persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.13'
@@ -77,6 +84,18 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk macosx --show-sdk-version
           df -h .
+      - name: Install userland Python tooling
+        run: |
+          set -euo pipefail
+          python3 -m pip install unicorn==2.1.4
+      - name: Build iPadOS 27 Wi-Fi and Bluetooth userland
+        run: |
+          set -euo pipefail
+          python3 tools/build-ipados27-userland.py \
+            --qca-bluetooth .work/QcaBluetooth \
+            --unixnu .work/UniXNU \
+            --inputs assets/ipados27 \
+            --out .work/artifacts/userland
       - name: Record runner compiler identity
         run: |
           set -euo pipefail
@@ -197,6 +216,13 @@ jobs:
         with:
           name: tb710fu-ipados27-kernel-${{ github.run_id }}
           path: .work/artifacts/
+          if-no-files-found: warn
+      - name: Upload iPadOS 27 userland artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-ipados27-userland-${{ github.run_id }}
+          path: .work/artifacts/userland
           if-no-files-found: warn
           include-hidden-files: false
           retention-days: 5

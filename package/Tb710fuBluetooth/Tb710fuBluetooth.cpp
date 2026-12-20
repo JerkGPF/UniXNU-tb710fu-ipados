@@ -1083,8 +1083,9 @@ void btWorker(void *, wait_result_t)
         return;
     }
 
-    /* bt=4: expose native macOS /dev/cu.BLTH serial HCI + /arm-io/bluetooth IOService
-     * (matching SM8650 caihong PadBluetooth.cpp:407-431) so macOS bluetoothd & System Settings work.
+    /* bt=4: expose the HCI controller to iPadOS 27's bluetoothd through the UART.SK kernel control
+     * and Skywalk pipe (QcaBluetooth qbt_transport.c), with /arm-io/bluetooth and a matching
+     * IOService named "bluetooth" carrying transport-encoding 1 and the transport speed.
      * gBdAddr is in HCI little-endian order (from Read_BD_ADDR); convert to big-endian for Apple
      * local-mac-address / /chosen/mac-address-bluetooth0. */
     uint8_t btAddr[6] = {};
@@ -1124,28 +1125,38 @@ void btWorker(void *, wait_result_t)
     };
     const int ttyRc = qbt_transport_init(&kTtyOps);
     qbt_transport_power_result(true, 0, gBuildLabel, gGeni.baud);
-    btprintf("cu.BLTH tty init rc=%d baud=%u addr=%02x:%02x:%02x:%02x:%02x:%02x\n",
+    btprintf("uart.sk transport init rc=%d baud=%u addr=%02x:%02x:%02x:%02x:%02x:%02x\n",
              ttyRc, (unsigned)gGeni.baud,
              btAddr[0], btAddr[1], btAddr[2], btAddr[3], btAddr[4], btAddr[5]);
 
+    uint32_t wireEncoding = 1u;       /* iPadOS 27 UART.SK kernel control transport */
+    uint32_t wireSpeed = gGeni.baud;
+    IORegistryEntry *node = IORegistryEntry::fromPath("/arm-io/bluetooth", gIODTPlane);
+    if (node) {
+        if (OSData *e = OSDynamicCast(OSData, node->getProperty("transport-encoding")))
+            if (e->getLength() == 4) memcpy(&wireEncoding, e->getBytesNoCopy(), 4);
+        if (OSData *s = OSDynamicCast(OSData, node->getProperty("transport-speed")))
+            if (s->getLength() == 4) memcpy(&wireSpeed, s->getBytesNoCopy(), 4);
+        if (!node->getProperty("local-mac-address")) node->setProperty("local-mac-address", btAddr, 6);
+        node->release();
+    }
+    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+    if (chosen) {
+        if (!chosen->getProperty("mac-address-bluetooth0")) chosen->setProperty("mac-address-bluetooth0", btAddr, 6);
+        chosen->release();
+    }
     IOService *radio = new IOService;
     if (radio && radio->init()) {
         radio->setName("bluetooth");
         radio->setProperty("compatible", "qcom,wcn7850-bt");
         radio->setProperty("device_type", "bluetooth");
-        uint32_t serialEncoding = 3u; /* macOS 26C5035r serial HCI transport */
-        uint32_t speed = gGeni.baud;
-        radio->setProperty("transport-encoding", &serialEncoding, sizeof(serialEncoding));
-        radio->setProperty("transport-speed", &speed, sizeof(speed));
+        radio->setProperty("transport-encoding", &wireEncoding, sizeof(wireEncoding));
+        radio->setProperty("transport-speed", &wireSpeed, sizeof(wireSpeed));
         radio->setProperty("local-mac-address", btAddr, 6);
-        IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
-        if (chosen) {
-            chosen->setProperty("mac-address-bluetooth0", btAddr, 6);
-            chosen->release();
-        }
         if (radio->attach(IOService::getPlatform())) {
             radio->registerService();
-            btprintf("published native macOS bluetooth IOService (transport=3, /dev/cu.BLTH)\n");
+            btprintf("published iPadOS bluetooth IOService (transport=%u, speed=%u, UART.SK)\n",
+                     (unsigned)wireEncoding, (unsigned)wireSpeed);
         } else {
             radio->release();
         }

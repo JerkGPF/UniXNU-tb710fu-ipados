@@ -1,0 +1,39 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8838,6 +8838,36 @@
+ 	native_gpu_addon_mount(p, scratch, 0x600, daemons_source, sizeof(daemons_source), daemons_point, sizeof(daemons_point),
+ 	    "/System/Library/LaunchDaemons/com.apple.backboardd.plist",
+ 	    "/System/Library/LaunchDaemons/org.blu-sharky.adrenoprobed.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
++	/* iPadOS 27 reads its launchd jobs from the compiled cache under /System/Library/xpc, not
++	 * from /System/Library/LaunchDaemons. Overlay the owner cache: stock jobs plus the signed
++	 * Wi-Fi supplicant job and the BlueTool overrides. */
++	static const char xpc_source[] = "/private/var/ngpu/xpc", xpc_point[] = "/System/Library/xpc";
++	static volatile int native_xpc_stage = 0, native_xpc_status = -1;
++	native_gpu_addon_mount(p, scratch, 0x600, xpc_source, sizeof(xpc_source), xpc_point, sizeof(xpc_point),
++	    "/System/Library/xpc/foreground_user_endpoints.plist", "/System/Library/xpc/launchd.plist",
++	    &native_xpc_stage, &native_xpc_status);
++	/* xpcproxy requires a system executable entry point; the signed supplicant is exposed over
++	 * the sealed /usr/libexec through a read-only union. */
++	static const char wifi_bin_source[] = "/private/var/ngpu/wifi-bin", wifi_bin_point[] = "/usr/libexec";
++	static volatile int native_wifi_bin_stage = 0, native_wifi_bin_status = -1;
++	native_gpu_addon_mount(p, scratch, 0x600, wifi_bin_source, sizeof(wifi_bin_source), wifi_bin_point, sizeof(wifi_bin_point),
++	    "/usr/libexec/launchd_cache_loader", "/usr/libexec/unixnu-wpa_supplicant",
++	    &native_wifi_bin_stage, &native_wifi_bin_status);
++	/* iPadOS 27 native Bluetooth runtime (QcaBluetooth adapter for the original 24A446
++	 * bluetoothd): capability dylib under /usr/lib first, then the executables under /usr/sbin. */
++	static const char bt_lib_source[] = "/private/var/ngpu/bluetooth-lib", bt_lib_point[] = "/usr/lib";
++	static const char bt_bin_source[] = "/private/var/ngpu/bluetooth-bin", bt_bin_point[] = "/usr/sbin";
++	static volatile int native_bt_lib_stage = 0, native_bt_lib_status = -1;
++	static volatile int native_bt_bin_stage = 0, native_bt_bin_status = -1;
++	native_gpu_addon_mount(p, scratch, 0x600, bt_lib_source, sizeof(bt_lib_source), bt_lib_point, sizeof(bt_lib_point),
++	    "/usr/lib/dyld", "/usr/lib/QcaBTType0.dylib", &native_bt_lib_stage, &native_bt_lib_status);
++	if (native_bt_lib_stage == 5 && !native_bt_lib_status) {
++		native_gpu_addon_mount(p, scratch, 0x600, bt_bin_source, sizeof(bt_bin_source), bt_bin_point, sizeof(bt_bin_point),
++		    "/usr/sbin/notifyd", "/usr/sbin/QcaBluetooth.runtime", &native_bt_bin_stage, &native_bt_bin_status);
++	}
++	printf("TB710FU runtime: xpc=%d/%d wifi-bin=%d/%d bt-lib=%d/%d bt-bin=%d/%d\n",
++	    native_xpc_stage, native_xpc_status, native_wifi_bin_stage, native_wifi_bin_status,
++	    native_bt_lib_stage, native_bt_lib_status, native_bt_bin_stage, native_bt_bin_status);
+ 	/* iPadOS 27 (24A446): the default wallpaper 7570's 1032w-1376h variant, with PNG images in place of its HEIC ones. */
+ 	static const char wallpaper_source[] = "/private/var/ngpu/wallpaper",
+ 	    wallpaper_point[] = "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"

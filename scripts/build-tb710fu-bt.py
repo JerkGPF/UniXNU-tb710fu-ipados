@@ -35,7 +35,9 @@ OUT = ROOT / 'build/tb710fu-bt'
 RECORD_C = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
 RECORD_BSD = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/crc32.o.json'
 RECORD_CPP = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
-BSD_SOURCES = [PACKAGE / 'Tb710fuBtTty.c']
+# iPadOS 27 bluetoothd talks to an HCI controller through the UART.SK kernel control and a
+# Skywalk pipe (QcaBluetooth qbt_transport.c), not the macOS /dev/cu.BLTH serial device.
+BSD_SOURCES = [PACKAGE / 'qbt_transport.c']
 C_SOURCES = [
     PACKAGE / 'Tb710fuBluetoothGeni.c',
     PACKAGE / 'Tb710fuBluetoothClock.c',
@@ -72,6 +74,7 @@ HEADERS = [
     PACKAGE / 'Tb710fuBluetoothQca.h',
     PACKAGE / 'Tb710fuBluetoothPower.h',
     PACKAGE / 'Tb710fuBluetoothFirmware.h',
+    PACKAGE / 'qbt_transport.h',
 ]
 TARGET = 'arm64e-apple-ios27.0'
 ARCHIVE_NAME = 'libTb710fuBt.a'
