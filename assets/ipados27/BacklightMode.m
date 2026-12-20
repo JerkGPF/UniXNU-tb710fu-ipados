@@ -18,10 +18,13 @@ extern int notify_post(const char *name);
 - (void)brightnessNotificationPowerOn;
 @end
 
+typedef kern_return_t (*SetCFPropertyFn)(io_registry_entry_t, CFStringRef, CFTypeRef);
+
 static BOOL (*originalInit)(id, SEL, long long);
 static id (*originalInitProxy)(id, SEL, id);
 static void (*originalPowerOn)(id, SEL);
 static void (*originalPowerOff)(id, SEL);
+static SetCFPropertyFn gSetCFProperty;
 static void *gProxy;
 static volatile io_service_t gMarkerService;
 
@@ -38,11 +41,12 @@ static BOOL initBLControl(id self, SEL command, long long mode) {
 // brightness state. The CA proxy's own power notifications are logged and also called directly.
 static void set_marker(int value) {
     const io_service_t service = gMarkerService;
-    if (!service) return;
+    const SetCFPropertyFn set_property = gSetCFProperty;
+    if (!service || !set_property) return;
     int marker = value;
     CFNumberRef number = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &marker);
     if (number) {
-        IORegistryEntrySetCFProperty(service, CFSTR("FadePeriod"), number);
+        set_property(service, CFSTR("FadePeriod"), number);
         CFRelease(number);
     }
 }
@@ -106,7 +110,7 @@ static void *brightness_watch(void *unused) {
             CFMutableDictionaryRef match = IOServiceMatching("AppleARMBacklight");
             if (match) {
                 io_iterator_t iterator = 0;
-                if (IOServiceGetMatchingServices(kIOMasterPortDefault, match, &iterator) == KERN_SUCCESS) {
+                if (IOServiceGetMatchingServices(0, match, &iterator) == KERN_SUCCESS) {
                     service = IOIteratorNext(iterator);
                     IOObjectRelease(iterator);
                 }
@@ -144,6 +148,7 @@ __attribute__((constructor)) static void start(void) {
     if (strcmp(getprogname(), "backboardd")) return;
     @autoreleasepool {
         dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW);
+        gSetCFProperty = (SetCFPropertyFn)dlsym(RTLD_DEFAULT, "IORegistryEntrySetCFProperty");
         Method method = class_getInstanceMethod(objc_getClass("BrightnessSystemInternal"), sel_registerName("initBLControl:"));
         char type[16] = "";
         if (method) method_getArgumentType(method, 2, type, sizeof(type));
