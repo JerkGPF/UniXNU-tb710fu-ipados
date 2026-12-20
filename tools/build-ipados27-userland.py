@@ -36,7 +36,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 WPA_ARCHIVE_SHA256 = '08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6'
 BACKBOARDD_SHA256 = 'fbba7fd2925990dd859b24629ecab5cdbf6f2fac8c1c357ec0f9e412ded75559'
-BACKLIGHT_MODE_SHA256 = 'a0ca3d1cb42ad549690fb4610549091f747ca6129ccdefc5dba15b4c5be2fb18'
+BACKLIGHT_MODE_SHA256 = '7e36daa5fa650945eae91621705a2aff7ed11dc7aa080ddd897d1733aa0cd806'
 BACKLIGHT_DYLIB = '/usr/lib/UniXNUBacklightMode.dylib'
 
 
@@ -236,7 +236,7 @@ def build_backlight_mode(inputs, work, out, pagesize):
     sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
     dylib = out / 'bluetooth-lib/UniXNUBacklightMode.dylib'
     flags = ['-target', 'arm64e-apple-ios27.0', '-isysroot', sdk, '-fobjc-arc', '-O2',
-             '-Wall', '-Wextra', '-Werror', '-framework', 'Foundation']
+             '-Wall', '-Wextra', '-Werror', '-framework', 'Foundation', '-framework', 'IOKit']
     run(['xcrun', 'clang', *flags, '-dynamiclib', inputs / 'BacklightMode.m',
          '-install_name', BACKLIGHT_DYLIB, '-Wl,-reexport_framework,Foundation',
          '-Wl,-compatibility_version,3000', '-Wl,-current_version,5027.0.69', '-o', dylib])

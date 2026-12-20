@@ -3,15 +3,82 @@
 // request. The board reports a virtual platform for AMFI (ADT vmm-present) and many other frameworks read the same answer, so it stays
 // true. Only backboardd's choice changes: initBLControl: gets the mode a physical device gets (1 instead of 3).
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
+#import <pthread.h>
 #import <stdlib.h>
 #import <string.h>
+#import <unistd.h>
+
+extern int notify_post(const char *name);
 
 static BOOL (*originalInit)(id, SEL, long long);
 
 static BOOL initBLControl(id self, SEL command, long long mode) {
     return originalInit(self, command, mode == 3 ? 1 : mode);
+}
+
+// The panel is blanked through the compositor's blank swap, which makes CoreBrightness dim its
+// display model to 0 (brightness-nits 0). Nothing on this port posts CA's display power-on
+// notification when the display comes back, so CoreBrightness stays dark and a slider drag is
+// computed against 0 forever. Watch the backlight service's brightness-nits property: our kernel
+// republishes the saved level (0 -> nonzero) when the first frame after a blank restores the
+// panel, and post CA's power-on notification at that transition so CoreBrightness restores its
+// brightness state.
+static void set_marker(io_service_t service, int marker) {
+    int value = marker;
+    CFNumberRef number = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &value);
+    if (number) {
+        IORegistryEntrySetCFProperty(service, CFSTR("FadePeriod"), number);
+        CFRelease(number);
+    }
+}
+
+static long long read_nits(io_service_t service) {
+    long long value = -1;
+    CFTypeRef property = IORegistryEntryCreateCFProperty(service, CFSTR("brightness-nits"), kCFAllocatorDefault, 0);
+    if (!property) return value;
+    if (CFGetTypeID(property) == CFNumberGetTypeID()) {
+        CFNumberGetValue((CFNumberRef)property, kCFNumberLongLongType, &value);
+    }
+    CFRelease(property);
+    return value;
+}
+
+static void *brightness_watch(void *unused) {
+    (void)unused;
+    @autoreleasepool {
+        io_service_t service = 0;
+        for (int tries = 0; tries < 150 && !service; ++tries) {
+            CFMutableDictionaryRef match = IOServiceMatching("AppleARMBacklight");
+            if (match) {
+                io_iterator_t iterator = 0;
+                if (IOServiceGetMatchingServices(kIOMasterPortDefault, match, &iterator) == KERN_SUCCESS) {
+                    service = IOIteratorNext(iterator);
+                    IOObjectRelease(iterator);
+                }
+            }
+            if (!service) usleep(100000);
+        }
+        if (!service) return NULL;
+        long long last = read_nits(service);
+        if (last >= 0) set_marker(service, 0x1000 | (int)(last == 0 ? 0 : 1));
+        for (;;) {
+            usleep(200000);
+            const long long nits = read_nits(service);
+            if (last == 0 && nits > 0) {
+                set_marker(service, 0x2001);
+                const int rc = notify_post("notificationPowerOn");
+                set_marker(service, 0x2100 | (rc & 0xff));
+                usleep(1000000);
+                const long long after = read_nits(service);
+                set_marker(service, after == 0 ? 0x3000 : 0x3001);
+            }
+            last = nits;
+        }
+    }
+    return NULL;
 }
 
 __attribute__((constructor)) static void start(void) {
@@ -26,6 +93,10 @@ __attribute__((constructor)) static void start(void) {
             return;
         }
         originalInit = (void *)method_setImplementation(method, (IMP)initBLControl);
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, brightness_watch, NULL) == 0) {
+            pthread_detach(thread);
+        }
         NSLog(@"[UniXNU backlight] physical brightness control selected");
     }
 }
