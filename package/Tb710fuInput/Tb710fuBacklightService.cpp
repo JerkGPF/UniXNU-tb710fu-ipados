@@ -42,8 +42,19 @@ constexpr uint32_t kMaxNits = TB710FU_BACKLIGHT_MAX_NITS;
 constexpr uint32_t kMaxLevel = TB710FU_SY7758_MAX_LEVEL;
 unsigned gRequests;
 unsigned gPublished;
+unsigned gSetCalls;
+unsigned gNitsCalls;
+unsigned gZeroCalls;
+unsigned gPublishCalls;
+unsigned gPublishFail;
+int32_t gLastRaw;
+uint32_t gLastGoal;
+uint32_t gLastPublished;
 uint32_t gStarted;
 }
+
+class Tb710fuBacklightService;
+static Tb710fuBacklightService *volatile gService;
 
 class Tb710fuBacklightService : public IOService {
     OSDeclareDefaultStructors(Tb710fuBacklightService)
@@ -73,7 +84,12 @@ class Tb710fuBacklightService : public IOService {
         return true;
     }
 
-    void publish(uint32_t value) {
+    static int32_t quantizedNitsForLevel(uint32_t level) {
+        const unsigned milli = tb710fu_backlight_milli_nits_for_level(level, kMaxNits);
+        return (int32_t)((((uint64_t)milli << 16) + 500ULL) / 1000ULL);
+    }
+
+    void publish(uint32_t value, int32_t rawNits) {
         OSDictionary *brightness = OSDictionary::withCapacity(3);
         OSDictionary *milliNits = OSDictionary::withCapacity(3);
         OSDictionary *parameters = OSDictionary::withCapacity(2);
@@ -84,6 +100,7 @@ class Tb710fuBacklightService : public IOService {
         OSNumber *maxMilli = OSNumber::withNumber((uint64_t)kMaxNits * 1000ULL, 32);
         const unsigned milli = tb710fu_backlight_milli_nits_for_level(value, kMaxNits);
         OSNumber *currentMilli = OSNumber::withNumber(milli, 32);
+        bool ok = false;
         if (brightness && milliNits && parameters && min && max && current &&
             minMilli && maxMilli && currentMilli) {
             brightness->setObject("min", min);
@@ -95,12 +112,19 @@ class Tb710fuBacklightService : public IOService {
             parameters->setObject("brightness", brightness);
             // BrightnessControl takes the nits range and current nits from here on iPadOS 27.
             parameters->setObject("BrightnessMilliNits", milliNits);
-            const bool ok = setProperty("IODisplayParameters", parameters);
-            if (gPublished < 16u) {
-                ++gPublished;
-                printf("TB710FU BacklightSvc: publish level=%u milli=%u ok=%u\n",
-                       value, milli, ok ? 1u : 0u);
+            ok = setProperty("IODisplayParameters", parameters);
+            if (OSNumber *nits = OSNumber::withNumber((uint32_t)(rawNits > 0 ? rawNits : 0), 32)) {
+                setProperty("brightness-nits", nits);
+                nits->release();
             }
+        }
+        gLastPublished = value;
+        ++gPublishCalls;
+        if (!ok) ++gPublishFail;
+        if (gPublished < 128u) {
+            ++gPublished;
+            printf("TB710FU BacklightSvc: publish level=%u milli=%u nitsRaw=0x%x ok=%u\n",
+                   value, milli, (unsigned)rawNits, ok ? 1u : 0u);
         }
         OSSafeReleaseNULL(min); OSSafeReleaseNULL(max); OSSafeReleaseNULL(current);
         OSSafeReleaseNULL(minMilli); OSSafeReleaseNULL(maxMilli); OSSafeReleaseNULL(currentMilli);
@@ -145,35 +169,55 @@ class Tb710fuBacklightService : public IOService {
     }
 
 public:
+    void republish(uint32_t level) {
+        publish(level, quantizedNitsForLevel(level));
+    }
+
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
         if (!dictionary) return kIOReturnBadArgument;
+        ++gSetCalls;
         uint32_t goal = 0;
         int32_t raw = 0;
         const char *source = nullptr;
+        bool isNits = false;
         if (OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"))) {
             raw = (int32_t)nits->unsigned32BitValue();
             goal = tb710fu_backlight_level_for_nits(raw, kMaxNits);
             source = "brightness-nits";
+            isNits = true;
         } else if (OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"))) {
             raw = (int32_t)brightness->unsigned32BitValue();
             goal = raw < 0 ? 0u : (uint32_t)raw > kMaxLevel ? kMaxLevel : (uint32_t)raw;
             source = "brightness";
         } else {
-            if (gRequests < 32u) {
+            if (gRequests < 128u) {
                 ++gRequests;
-                printf("TB710FU BacklightSvc: setProperties keys=%u\n",
-                       dictionary->getCount());
+                OSNumber *slider = OSDynamicCast(OSNumber, dictionary->getObject("DisplayBrightnessSliderPosition"));
+                OSNumber *fade = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
+                OSNumber *cap = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits-cap"));
+                printf("TB710FU BacklightSvc: setProperties keys=%u slider=%d fade=%d cap=%d\n",
+                       dictionary->getCount(),
+                       slider ? (int)slider->unsigned32BitValue() : -1,
+                       fade ? (int)fade->unsigned32BitValue() : -1,
+                       cap ? (int)cap->unsigned32BitValue() : -1);
             }
             return kIOReturnSuccess;
         }
-        if (gRequests < 32u) {
+        if (isNits) {
+            ++gNitsCalls;
+            if (goal == 0u) ++gZeroCalls;
+        }
+        gLastRaw = raw;
+        gLastGoal = goal;
+        if (gRequests < 128u) {
             ++gRequests;
-            printf("TB710FU BacklightSvc: %s raw=0x%x -> level %u\n",
-                   source, (unsigned)raw, goal);
+            printf("TB710FU BacklightSvc: %s raw=0x%x -> level %u (set#%u nits#%u zero#%u)\n",
+                   source, (unsigned)raw, goal, gSetCalls, gNitsCalls, gZeroCalls);
         }
         if (goal) tb710fu_backlight_submit_level(goal);
-        publish(goal);
+        const int32_t publishNits = isNits ? (raw > 0 ? raw : 0) : quantizedNitsForLevel(goal);
+        publish(goal, publishNits);
         return kIOReturnSuccess;
     }
 
@@ -205,7 +249,8 @@ public:
             current = tb710fu_backlight_level_for_percent((unsigned)(percent > 0 ? percent : 50));
         }
         const bool native = tb710fu_backlight_start_native(&percent);
-        publish(current);
+        publish(current, quantizedNitsForLevel(current));
+        __atomic_store_n(&gService, this, __ATOMIC_RELEASE);
         registerService();
         printf("TB710FU BacklightSvc: published (AppleARMBacklight=%u native=%u level=%u/%u nits=%u..%u)\n",
                impersonated ? 1u : 0u, native ? 1u : 0u, current, (unsigned)kMaxLevel,
@@ -264,4 +309,22 @@ extern "C" void tb710fu_backlight_service_start(void)
         return;
     }
     service->release();
+}
+
+extern "C" void tb710fu_backlight_service_sync(void)
+{
+    Tb710fuBacklightService *service = __atomic_load_n(&gService, __ATOMIC_ACQUIRE);
+    if (!service) return;
+    uint32_t current = 0;
+    tb710fu_backlight_auto_get_info(nullptr, nullptr, nullptr, &current);
+    if (!current) return;
+    service->republish(current);
+}
+
+extern "C" void tb710fu_backlight_service_report(void)
+{
+    printf("TB710FU BacklightSvc: setCalls=%u nitsCalls=%u zeroCalls=%u lastRaw=0x%x lastGoal=%u "
+           "pubCalls=%u lastPub=%u pubFail=%u logged=%u/%u\n",
+           gSetCalls, gNitsCalls, gZeroCalls, (unsigned)gLastRaw, gLastGoal,
+           gPublishCalls, gLastPublished, gPublishFail, gRequests, gPublished);
 }

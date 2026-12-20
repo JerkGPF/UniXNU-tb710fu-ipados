@@ -34,6 +34,8 @@ extern "C" {
 
 extern "C" uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value);
 extern "C" void tb710fu_gop_blank_now(void);
+extern "C" void tb710fu_backlight_service_sync(void) __attribute__((weak_import));
+extern "C" void tb710fu_backlight_service_report(void) __attribute__((weak_import));
 
 #define BL_LOG(fmt, ...) IOLog("TB710FU Backlight: " fmt, ##__VA_ARGS__)
 
@@ -828,6 +830,7 @@ extern "C" bool tb710fu_backlight_power(bool on)
     }
     const bool ok = (gBlLastResult == 0);
     IOLockUnlock(lock);
+    if (ok && on && &tb710fu_backlight_service_sync) tb710fu_backlight_service_sync();
     return ok;
 }
 
@@ -1060,4 +1063,5 @@ extern "C" void tb710fu_backlight_report(void)
                (unsigned)e.savedLedEnable, e.curLevel, e.savedLevel, e.pins[0], e.pins[1],
                e.branch, e.fw, e.ifDis, e.clk, e.scl, e.failure);
     }
+    if (&tb710fu_backlight_service_report) tb710fu_backlight_service_report();
 }
