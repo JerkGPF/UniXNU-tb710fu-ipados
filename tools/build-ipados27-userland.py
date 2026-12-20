@@ -20,12 +20,15 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+WPA_ARCHIVE_SHA256 = '08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6'
 
 
 def sha(path):
@@ -57,6 +60,91 @@ def cdhash(path, detached=None):
     return match[1]
 
 
+def build_supplicant(archive, work, ath, target, pagesize):
+    """Build wpa_supplicant 2.12 for iOS arm64e with the native nw_control backend.
+
+    Mirrors drivers/Ath12kWifi/tools/build-supplicant.py and prepare-supplicant.py but
+    verifies the vendored archive directly (the reference tool also demands the Linux
+    and FreeBSD kernel sparse sources). The previous addon shipped a macOS-platform
+    binary, which iPadOS xpcproxy refuses to exec.
+    """
+    if sha(archive) != WPA_ARCHIVE_SHA256:
+        raise SystemExit(f'wpa_supplicant archive hash mismatch: {archive}')
+    source = work / 'wpa-src'
+    source.mkdir()
+    with tarfile.open(archive) as package:
+        for member in package.getmembers():
+            relative = Path(member.name).relative_to('wpa_supplicant-2.12')
+            destination = source / relative
+            if member.isdir():
+                destination.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(package.extractfile(member).read())
+            else:
+                raise SystemExit(f'unsupported archive entry: {relative}')
+
+    def replace(name, old, new):
+        path = source / name
+        text = path.read_text()
+        if text.count(old) != 1:
+            raise SystemExit(f'supplicant backend context changed: {name}')
+        path.write_text(text.replace(old, new))
+
+    replace('src/drivers/drivers.mak', '##### COMMON DRIVERS\n', '''##### COMMON DRIVERS
+
+ifdef CONFIG_DRIVER_SHENG
+DRV_CFLAGS += -DCONFIG_DRIVER_SHENG
+DRV_OBJS += ../src/drivers/driver_sheng.o
+DRV_OBJS += ../src/drivers/nw_control_client.o
+DRV_OBJS += ../src/drivers/nw_control_wire.o
+DRV_OBJS += ../src/drivers/nw_supplicant_frontend.o
+DRV_OBJS += ../src/drivers/nw_wireless_event.o
+NEED_SME=y
+endif
+''')
+    replace('src/drivers/drivers.c', 'const struct wpa_driver_ops *const wpa_drivers[] =',
+            'extern const struct wpa_driver_ops wpa_driver_sheng_ops;\n\nconst struct wpa_driver_ops *const wpa_drivers[] =')
+    replace('src/drivers/drivers.c', '#ifdef CONFIG_DRIVER_NL80211\n',
+            '#ifdef CONFIG_DRIVER_SHENG\n\t&wpa_driver_sheng_ops,\n#endif\n#ifdef CONFIG_DRIVER_NL80211\n')
+    replace('wpa_supplicant/wpa_supplicant.c', '\tssid->auth_failures++;',
+            '#ifdef CONFIG_DRIVER_SHENG\n\tnw_supplicant_auth_failed(wpa_s, reason);\n#endif\n\n\tssid->auth_failures++;')
+    replace('wpa_supplicant/wpa_supplicant.c', '#include "ctrl_iface.h"',
+            '#include "ctrl_iface.h"\n#ifdef CONFIG_DRIVER_SHENG\n#include "nw_supplicant_frontend.h"\n#endif')
+    for relative, origin in {
+        'src/drivers/driver_sheng.c': ath / 'userspace/driver_sheng.c',
+        'src/drivers/nw_control_client.c': ath / 'userspace/nw_control_client.c',
+        'src/drivers/nw_control_wire.c': ath / 'src/nw_control_wire.c',
+        'src/drivers/nw_supplicant_frontend.c': ath / 'userspace/nw_supplicant_frontend.c',
+        'src/drivers/nw_wireless_event.c': ath / 'userspace/nw_wireless_event.c',
+        'src/l2_packet/l2_packet_sheng.c': ath / 'userspace/l2_packet_sheng.c',
+        'wpa_supplicant/.config': ath / 'userspace/supplicant.config',
+    }.items():
+        link = source / relative
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        link.symlink_to(origin.resolve())
+
+    output = work / 'wpa-ios'
+    output.mkdir()
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    link_flags = ['-target', 'arm64e-apple-ios27.0', '-isysroot', sdk]
+    flags = ['-O2', '-g', '-Wall', '-MMD', '-Werror=implicit-function-declaration',
+             '-I' + str(ath / 'include'), '-I' + str(ath / 'userspace'),
+             '-I' + str(source / 'wpa_supplicant')] + link_flags
+    compiler = shutil.which('clang')
+    if not compiler:
+        raise SystemExit('clang is required for wpa_supplicant')
+    command = ['make', f'-j{os.cpu_count() or 4}', 'wpa_supplicant', 'V=1', f'CC={compiler}',
+               f'BUILDDIR={output}', f'EXTRA_CFLAGS={shlex.join(flags)}', f'LDFLAGS={shlex.join(link_flags)}']
+    with (output / 'build.log').open('w') as log:
+        subprocess.run([str(p) for p in command], cwd=source / 'wpa_supplicant', stdout=log, stderr=subprocess.STDOUT, check=True)
+    binary = source / 'wpa_supplicant/wpa_supplicant'
+    if not binary.is_file():
+        raise SystemExit('supplicant build did not produce a binary')
+    return binary
+
+
 def sign_supplicant(binary, work):
     entitlements = work / 'supplicant.entitlements.plist'
     entitlements.write_bytes(plistlib.dumps({'com.apple.private.security.no-container': True}))
@@ -83,7 +171,7 @@ def main():
     out.mkdir(parents=True)
     runtime = load_runtime_builder(args.unixnu)
 
-    for required in ('bluetoothd', 'launchd.plist', 'foreground_user_endpoints.plist', 'unixnu-wpa_supplicant'):
+    for required in ('bluetoothd', 'launchd.plist', 'foreground_user_endpoints.plist', 'wpa_supplicant-2.12.tar.gz'):
         if not (inputs / required).is_file():
             raise SystemExit(f'missing vendored input: {inputs / required}')
 
@@ -114,7 +202,8 @@ def main():
         (out / 'bluetooth-bin/QcaBluetooth.runtime').write_text(json.dumps(marker, sort_keys=True) + '\n')
 
         supplicant = out / 'wifi-bin/unixnu-wpa_supplicant'
-        shutil.copyfile(inputs / 'unixnu-wpa_supplicant', supplicant)
+        shutil.copyfile(build_supplicant(inputs / 'wpa_supplicant-2.12.tar.gz', work,
+                                         ROOT / 'drivers/Ath12kWifi', 'ios', int(args.pagesize)), supplicant)
         supplicant.chmod(0o755)
         sign_supplicant(supplicant, work)
 

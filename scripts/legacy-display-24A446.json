@@ -1522,6 +1522,7 @@
   ]
  ],
  "methods": {
+  "protectionBits": 263,
   "isMainDisplay": 186,
   "getDotPitch": 190,
   "supportedFrameInfo": 216,
@@ -2003,7 +2004,7 @@
    "opaque262_183416",
    "Ev"
   ],
-  "opaque263": [
+  "protectionBits": [
    "opaque263_161875",
    "Ev"
   ],

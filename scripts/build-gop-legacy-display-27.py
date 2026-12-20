@@ -88,7 +88,10 @@ PROTOTYPES = {
     # Slot 366: swap_wait_gated calls it (this only, result logged) after a swap waited 5 s, then cancels its own queue (slot 367).
     'cancelSwapsAfterTimeout': 'bool cancelSwapsAfterTimeout()',
     # Slot 316 initializes optional family state and returns void; x0 is not an IOSurface result.
-    'create_default_fb_surface': 'void create_default_fb_surface()'}
+    'create_default_fb_surface': 'void create_default_fb_surface()',
+    # Slot 367 (macOS 26C5035r) / 263 (iPadOS 24A446): IOMobileFramebuffer::protection_bits() (div 0x3ede)
+    # feeds IOMobileFramebufferGetProtectionOptions (selector 82); returning 0 prevents protected IOSurfaces.
+    'protectionBits': 'uint64_t protectionBits()'}
 # A macOS fixture carries its own prototypes (the reference labels plus the family hooks it implements).
 PROTOTYPES = abi.get('prototypes', PROTOTYPES)
 by_slot = {slot: name for name, slot in abi['methods'].items()}
@@ -108,6 +111,7 @@ MACOS_CONSTANTS = ('#define NATIVE_LEGACY_MACOS 1\n'
     f"static constexpr unsigned kLegacySwapInfoTime={D.get('swap_info_time', 0)},kLegacySwapInfoHeld={D.get('swap_info_held', 0)};\n"
     f"static constexpr unsigned kNotifyAsyncReference={N.get('async_reference', 0)},kNotifyMask={N.get('mask', 0)},kNotifyLastTime={N.get('last_time', 0)};\n"
     ) if MACOS else ''
+PROTECTION_DEFINE = '#define NATIVE_LEGACY_PROTECTION_BITS 1\n' if 'protectionBits' in abi['methods'] else ''
 header = f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Opaque ABI storage for the original iPadOS 27 (24A446) class, generated from {ABI_PATH.name}. Each original slot is declared
 // under a name whose pointer-authentication discriminator is the original slot's diversity (the names below), so original
@@ -123,7 +127,7 @@ static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
 #define NATIVE_LEGACY_CANCEL_SWAPS 1
-{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
+{PROTECTION_DEFINE}{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
  unsigned char originalPrivate[{abi['instance_size']}-sizeof(IOService)];
@@ -278,9 +282,80 @@ def patch_display_scanout_pacing():
     require(marker in text, 'display scanout pacing patch did not apply')
     source.write_text(text)
 
+def patch_display_protection_bits():
+    """Advertise no Apple DCP content protection from the GOP framebuffer.
+
+    IOMobileFramebuffer::protection_bits() defaults to 0x7, so QuartzCore/WindowServer can
+    allocate CPU-unmappable protected IOSurfaces; our CPU-copy backend then cannot read them
+    (rejected swaps / black or corrupted frames) and protected clients abort in
+    WSCompositeDestinationCreateWithMetalTexture. GopFramebuffer#18 added this override; the
+    pinned component predates it, so add it to the owned subclass here.
+    """
+    source = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+    text = source.read_text()
+    marker = 'TB710FU iPadOS 27: advertise no content protection (slot 263 protectionBits)'
+    if marker in text or 'uint64_t protectionBits() override' in text:
+        return
+    anchor = '    bool isMainDisplay() override {return primary;}'
+    require(anchor in text, 'display main display anchor missing')
+    text = text.replace(anchor,
+        '    /* TB710FU iPadOS 27: advertise no content protection (slot 263 protectionBits). */\n'
+        '    uint64_t protectionBits() override {return 0;}\n' + anchor, 1)
+    source.write_text(text)
+
+def patch_display_retire_wedge():
+    """Do not wedge `transferred` when retiring a swap fails (GopFramebuffer 33e1ccb).
+
+    If the family already moved or cancelled the request, retireSwap() returns false; the
+    old finishTransfer() left transferred=true forever, so no later swap was kicked and the
+    screen froze. Clear the latch when retirement is enabled and kick the next head.
+    """
+    source = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+    text = source.read_text()
+    marker = 'TB710FU iPadOS 27: clear a failed swap retirement instead of wedging the queue'
+    if marker in text:
+        return
+    old = '''    bool retireSwap(const OriginalLegacySwapRequest *request,bool force) {
+        unsigned retire=0,cpuPresent=0;
+        PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));
+        PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));
+        if(!(retire==1 || cpuPresent==1 || force))return false;
+        if(!activateOnlyPendingSwap(request))return false;'''
+    new = '''    bool retirementEnabled(bool force) const {
+        if(force)return true;
+        unsigned retire=0,cpuPresent=0;
+        PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));
+        PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));
+        return retire==1 || cpuPresent==1;
+    }
+    bool retireSwap(const OriginalLegacySwapRequest *request,bool force) {
+        if(!retirementEnabled(force))return false;
+        if(!activateOnlyPendingSwap(request))return false;'''
+    require(text.count(old) == 1, 'display retireSwap anchor missing')
+    text = text.replace(old, new, 1)
+    old2 = '''        if(!retireSwap(request,force))return;
+        // The unchanged family has retired this generation and released its current reference. Permit the next independently validated'''
+    new2 = '''        /* TB710FU iPadOS 27: clear a failed swap retirement instead of wedging the queue. */
+        if(!retireSwap(request,force)) {
+            if(!retirementEnabled(force))return;
+            removeValidated(request);
+            transferred=false;
+            const OriginalLegacySwapRequest *head=pendingSwapRequest();
+            if(head && head!=request)kickSwapQueue();
+            return;
+        }
+        // The unchanged family has retired this generation and released its current reference. Permit the next independently validated'''
+    require(text.count(old2) == 1, 'display finishTransfer anchor missing')
+    text = text.replace(old2, new2, 1)
+    require(marker in text, 'display retire wedge patch did not apply')
+    source.write_text(text)
+
 if not MACOS:
     patch_display_fence_wait()
     patch_display_scanout_pacing()
+    if 'protectionBits' in abi['methods']:
+        patch_display_protection_bits()
+    patch_display_retire_wedge()
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 
 

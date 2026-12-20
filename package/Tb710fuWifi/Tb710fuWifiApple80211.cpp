@@ -488,6 +488,10 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
   note_frame(frame, held, false);
   if (gRxProfile) note_order(frame, held);
   mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
+  // Deliver the whole Ethernet frame to /dev/bpf before stripping its header (ifnet_input does not
+  // call bpf_tap_in; IPConfiguration's ARP client reads replies through BPF, without this ARP/IPv4
+  // publish and Wi-Fi status sync can stall for 60 s — same fix as sheng WifiNet.cpp).
+  bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0);
   mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
   mbuf_setnextpkt(m, nullptr);
   if (gRxTail) mbuf_setnextpkt(gRxTail, m); else gRxHead = m;
