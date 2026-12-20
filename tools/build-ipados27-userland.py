@@ -135,7 +135,7 @@ def main():
                                             job_overrides=bt_report['launchd_job_overrides'])
         # Pinned UniXNU 0c1bac3d hardcodes the 4096-byte page (the TB710FU page size).
         signature = runtime.sign_launchd_cache(cache)
-        shutil.copyfile(cache.with_suffix('.plist.sig'), out / 'xpc/launchd.plist.sig')
+        # sign_launchd_cache writes out/xpc/launchd.plist.sig beside the cache already.
         shutil.copyfile(inputs / 'foreground_user_endpoints.plist', out / 'xpc/foreground_user_endpoints.plist')
 
         hashes = {
