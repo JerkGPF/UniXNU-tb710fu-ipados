@@ -5,12 +5,17 @@ Outputs the layout the kernel mounts over sealed system paths (XNU patch 0037):
   xpc/launchd.plist[.sig]           merged launchd cache (stock jobs + supplicant + BlueTool overrides)
   xpc/foreground_user_endpoints.plist
   wifi-bin/unixnu-wpa_supplicant    signed WPA supplicant for /usr/libexec
+  wifi-bin/backboardd               signed 24A446 backboardd with the BacklightMode hook
+  wifi-bin/UniXNUBacklightMode.dylib  backboardd hook selecting physical BLControl (not VMBLControl)
   bluetooth-lib/QcaBTType0.dylib    native capability adapter for the 24A446 bluetoothd
   bluetooth-bin/{BlueTool,bluetoothd,QcaBluetooth.runtime}
   manifest.json                     cdhashes for the trust cache and sha256 identities
 
 QcaBluetooth provides the patched bluetoothd/BlueTool/QcaBTType0 builder. The
 original 24A446 binaries and launchd cache are vendored inputs (assets/ipados27).
+backboardd is patched the same way UniXNU's appsync runtime does it: the
+Foundation dependency is renamed to the re-exporting hook dylib, then re-signed
+with the original identifier/entitlements preserved.
 """
 import argparse
 import hashlib
@@ -22,6 +27,7 @@ import plistlib
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -29,6 +35,9 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 WPA_ARCHIVE_SHA256 = '08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6'
+BACKBOARDD_SHA256 = 'fbba7fd2925990dd859b24629ecab5cdbf6f2fac8c1c357ec0f9e412ded75559'
+BACKLIGHT_MODE_SHA256 = 'a0ca3d1cb42ad549690fb4610549091f747ca6129ccdefc5dba15b4c5be2fb18'
+BACKLIGHT_DYLIB = '/usr/libexec/UniXNUBacklightMode.dylib'
 
 
 def sha(path):
@@ -154,6 +163,103 @@ def sign_supplicant(binary, work):
     run(['codesign', '--verify', '--strict', str(binary)])
 
 
+def add_dylib(data, name, expected_sha256):
+    """Point the Foundation dependency at a dylib that re-exports Foundation (UniXNU appsync/macho.py)."""
+    if hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise SystemExit('OS executable does not match the 24A446 source pin')
+    if len(data) < 32:
+        raise SystemExit('truncated Mach-O header')
+    magic, cpu, subtype, kind, count, size = struct.unpack_from('<6I', data)
+    if (magic, cpu, subtype, kind) != (0xfeedfacf, 0x100000c, 0x80000002, 2):
+        raise SystemExit('expected an arm64e MH_EXECUTE image')
+    end = 32 + size
+    if end > len(data):
+        raise SystemExit('truncated load commands')
+    at, replacements = 32, []
+    foundation = b'/System/Library/Frameworks/Foundation.framework/Foundation'
+    for _ in range(count):
+        if at + 8 > end:
+            raise SystemExit('truncated load command')
+        command, length = struct.unpack_from('<II', data, at)
+        if length < 8 or length % 8 or at + length > end:
+            raise SystemExit('invalid load command size')
+        if command in (0xc, 0x80000018, 0x8000001f, 0x80000023):
+            if length < 24:
+                raise SystemExit('truncated dependency')
+            offset = struct.unpack_from('<I', data, at + 8)[0]
+            if not 24 <= offset < length:
+                raise SystemExit('invalid dependency name offset')
+            if data[at + offset:at + length].split(b'\0', 1)[0] == name.encode():
+                raise SystemExit('dependency already present')
+            if data[at + offset:at + length].split(b'\0', 1)[0] == foundation:
+                if command != 0xc:
+                    raise SystemExit('Foundation is not a required dependency')
+                replacements.append((at + offset, length - offset))
+        at += length
+    if at != end:
+        raise SystemExit('load command count differs from size')
+    raw = name.encode() + b'\0'
+    if len(replacements) != 1:
+        raise SystemExit('expected exactly one Foundation dependency')
+    start, length = replacements[0]
+    if len(raw) > length:
+        raise SystemExit('adapter path does not fit the dependency command')
+    result = bytearray(data)
+    result[start:start + length] = raw.ljust(length, b'\0')
+    return bytes(result)
+
+
+def codesign_detail(path):
+    result = subprocess.run(['codesign', '-d', '--verbose=4', str(path)],
+                            check=True, capture_output=True, text=True).stderr
+    return {name: re.search(r'^' + key + r'=(.+)$', result, re.M)[1]
+            for name, key in (('cdhash', 'CDHash'), ('identifier', 'Identifier'))}
+
+
+def codesign_entitlements(path):
+    result = subprocess.run(['codesign', '-d', '--entitlements', ':-', str(path)],
+                            check=True, capture_output=True, text=True).stdout
+    return plistlib.loads(result.encode()) if result.strip() else {}
+
+
+def build_backlight_mode(inputs, work, out, pagesize):
+    """Build the backboardd BacklightMode hook and patch the 24A446 backboardd.
+
+    ADT vmm-present makes MobileGestalt answer IsVirtualDevice, so iPadOS 27 CoreBrightness
+    selects VMBLControl, which drops every brightness request. The hook changes only
+    backboardd's initBLControl: to call the physical mode (1 instead of 3).
+    """
+    if sha(inputs / 'backboardd') != BACKBOARDD_SHA256:
+        raise SystemExit('vendored backboardd hash mismatch')
+    if sha(inputs / 'BacklightMode.m') != BACKLIGHT_MODE_SHA256:
+        raise SystemExit('vendored BacklightMode.m hash mismatch')
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    dylib = out / 'wifi-bin/UniXNUBacklightMode.dylib'
+    flags = ['-target', 'arm64e-apple-ios27.0', '-isysroot', sdk, '-fobjc-arc', '-O2',
+             '-Wall', '-Wextra', '-Werror', '-framework', 'Foundation']
+    run(['xcrun', 'clang', *flags, '-dynamiclib', inputs / 'BacklightMode.m',
+         '-install_name', BACKLIGHT_DYLIB, '-Wl,-reexport_framework,Foundation',
+         '-Wl,-compatibility_version,3000', '-Wl,-current_version,5027.0.69', '-o', dylib])
+    run(['codesign', '--force', '--sign', '-', '--pagesize', str(pagesize),
+         '--digest-algorithm', 'sha256', '--identifier', 'org.unixnu.backlightmode', dylib])
+    run(['codesign', '--verify', '--strict', dylib])
+
+    before = codesign_detail(inputs / 'backboardd')
+    before_entitlements = codesign_entitlements(inputs / 'backboardd')
+    target = out / 'wifi-bin/backboardd'
+    target.write_bytes(add_dylib((inputs / 'backboardd').read_bytes(), BACKLIGHT_DYLIB, BACKBOARDD_SHA256))
+    target.chmod(0o755)
+    run(['codesign', '--force', '--sign', '-', '--pagesize', str(pagesize),
+         '--digest-algorithm', 'sha256', '--preserve-metadata=identifier,entitlements,flags', target])
+    run(['codesign', '--verify', '--strict', target])
+    after = codesign_detail(target)
+    if after['identifier'] != before['identifier']:
+        raise SystemExit('backboardd identifier changed')
+    if codesign_entitlements(target) != before_entitlements:
+        raise SystemExit('backboardd entitlements changed')
+    print(f'patched backboardd: {target} ({target.stat().st_size} B), hook {dylib}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--qca-bluetooth', type=Path, required=True)
@@ -171,7 +277,8 @@ def main():
     out.mkdir(parents=True)
     runtime = load_runtime_builder(args.unixnu)
 
-    for required in ('bluetoothd', 'launchd.plist', 'foreground_user_endpoints.plist', 'wpa_supplicant-2.12.tar.gz'):
+    for required in ('bluetoothd', 'backboardd', 'BacklightMode.m', 'launchd.plist',
+                     'foreground_user_endpoints.plist', 'wpa_supplicant-2.12.tar.gz'):
         if not (inputs / required).is_file():
             raise SystemExit(f'missing vendored input: {inputs / required}')
 
@@ -206,6 +313,7 @@ def main():
                                          ROOT / 'drivers/Ath12kWifi', 'ios', int(args.pagesize)), supplicant)
         supplicant.chmod(0o755)
         sign_supplicant(supplicant, work)
+        build_backlight_mode(inputs, work, out, int(args.pagesize))
 
         daemons = work / 'daemons'
         daemons.mkdir()
@@ -231,6 +339,8 @@ def main():
             'bluetooth-bin/BlueTool': cdhash(out / 'bluetooth-bin/BlueTool'),
             'bluetooth-bin/bluetoothd': cdhash(out / 'bluetooth-bin/bluetoothd'),
             'bluetooth-lib/QcaBTType0.dylib': cdhash(out / 'bluetooth-lib/QcaBTType0.dylib'),
+            'wifi-bin/UniXNUBacklightMode.dylib': cdhash(out / 'wifi-bin/UniXNUBacklightMode.dylib'),
+            'wifi-bin/backboardd': cdhash(out / 'wifi-bin/backboardd'),
             'wifi-bin/unixnu-wpa_supplicant': cdhash(out / 'wifi-bin/unixnu-wpa_supplicant'),
             'xpc/launchd.plist': signature['cdhash'],
         }
@@ -241,6 +351,8 @@ def main():
             'target': 'arm64e-apple-ios27.0',
             'pagesize': int(args.pagesize),
             'bluetoothd_input_sha256': sha(inputs / 'bluetoothd'),
+            'backboardd_input_sha256': BACKBOARDD_SHA256,
+            'backlight_mode_input_sha256': BACKLIGHT_MODE_SHA256,
             'launchd_merge': {key: merge[key] for key in ('original_jobs', 'added_jobs', 'job_overrides')},
             'cdhashes': hashes,
             'files': files,
