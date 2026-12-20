@@ -322,13 +322,13 @@ def main():
             'ProgramArguments': [
                 '/usr/libexec/unixnu-wpa_supplicant', '-Dsheng', '-ien0',
                 '-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf', '-d',
+                '-f/private/var/ngpu/wpa.log',
             ],
             'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 3,
             'UserName': 'root', 'Umask': 0o77, 'ProcessType': 'Interactive',
-            # Join/scan failures leave no trace in the kernel log otherwise; read with
-            # the CDC shell `cat /private/var/ngpu/wpa.log`.
-            'StandardOutPath': '/private/var/ngpu/wpa.log',
-            'StandardErrorPath': '/private/var/ngpu/wpa.log',
+            # -f uses wpa_supplicant's line-buffered debug file (CONFIG_DEBUG_FILE);
+            # read with the CDC shell `cat /private/var/ngpu/wpa.log`.
+            'StandardErrorPath': '/private/var/ngpu/wpa.err',
         }
         (daemons / 'org.unixnu.wifi.supplicant.plist').write_bytes(plistlib.dumps(job))
         cache = out / 'xpc/launchd.plist'
