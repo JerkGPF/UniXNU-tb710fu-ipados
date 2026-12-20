@@ -6,7 +6,7 @@ Outputs the layout the kernel mounts over sealed system paths (XNU patch 0037):
   xpc/foreground_user_endpoints.plist
   wifi-bin/unixnu-wpa_supplicant    signed WPA supplicant for /usr/libexec
   wifi-bin/backboardd               signed 24A446 backboardd with the BacklightMode hook
-  wifi-bin/UniXNUBacklightMode.dylib  backboardd hook selecting physical BLControl (not VMBLControl)
+  bluetooth-lib/UniXNUBacklightMode.dylib  backboardd hook selecting physical BLControl (not VMBLControl)
   bluetooth-lib/QcaBTType0.dylib    native capability adapter for the 24A446 bluetoothd
   bluetooth-bin/{BlueTool,bluetoothd,QcaBluetooth.runtime}
   manifest.json                     cdhashes for the trust cache and sha256 identities
@@ -37,7 +37,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WPA_ARCHIVE_SHA256 = '08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6'
 BACKBOARDD_SHA256 = 'fbba7fd2925990dd859b24629ecab5cdbf6f2fac8c1c357ec0f9e412ded75559'
 BACKLIGHT_MODE_SHA256 = 'a0ca3d1cb42ad549690fb4610549091f747ca6129ccdefc5dba15b4c5be2fb18'
-BACKLIGHT_DYLIB = '/usr/libexec/UniXNUBacklightMode.dylib'
+BACKLIGHT_DYLIB = '/usr/lib/UniXNUBacklightMode.dylib'
 
 
 def sha(path):
@@ -234,7 +234,7 @@ def build_backlight_mode(inputs, work, out, pagesize):
     if sha(inputs / 'BacklightMode.m') != BACKLIGHT_MODE_SHA256:
         raise SystemExit('vendored BacklightMode.m hash mismatch')
     sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
-    dylib = out / 'wifi-bin/UniXNUBacklightMode.dylib'
+    dylib = out / 'bluetooth-lib/UniXNUBacklightMode.dylib'
     flags = ['-target', 'arm64e-apple-ios27.0', '-isysroot', sdk, '-fobjc-arc', '-O2',
              '-Wall', '-Wextra', '-Werror', '-framework', 'Foundation']
     run(['xcrun', 'clang', *flags, '-dynamiclib', inputs / 'BacklightMode.m',
@@ -339,7 +339,7 @@ def main():
             'bluetooth-bin/BlueTool': cdhash(out / 'bluetooth-bin/BlueTool'),
             'bluetooth-bin/bluetoothd': cdhash(out / 'bluetooth-bin/bluetoothd'),
             'bluetooth-lib/QcaBTType0.dylib': cdhash(out / 'bluetooth-lib/QcaBTType0.dylib'),
-            'wifi-bin/UniXNUBacklightMode.dylib': cdhash(out / 'wifi-bin/UniXNUBacklightMode.dylib'),
+            'bluetooth-lib/UniXNUBacklightMode.dylib': cdhash(out / 'bluetooth-lib/UniXNUBacklightMode.dylib'),
             'wifi-bin/backboardd': cdhash(out / 'wifi-bin/backboardd'),
             'wifi-bin/unixnu-wpa_supplicant': cdhash(out / 'wifi-bin/unixnu-wpa_supplicant'),
             'xpc/launchd.plist': signature['cdhash'],
