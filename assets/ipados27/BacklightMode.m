@@ -13,7 +13,17 @@
 
 extern int notify_post(const char *name);
 
+@interface NSObject (CBBrightnessProxyWake)
+- (void)brightnessNotificationPowerOff;
+- (void)brightnessNotificationPowerOn;
+@end
+
 static BOOL (*originalInit)(id, SEL, long long);
+static id (*originalInitProxy)(id, SEL, id);
+static void (*originalPowerOn)(id, SEL);
+static void (*originalPowerOff)(id, SEL);
+static void *gProxy;
+static volatile io_service_t gMarkerService;
 
 static BOOL initBLControl(id self, SEL command, long long mode) {
     return originalInit(self, command, mode == 3 ? 1 : mode);
@@ -25,10 +35,12 @@ static BOOL initBLControl(id self, SEL command, long long mode) {
 // computed against 0 forever. Watch the backlight service's brightness-nits property: our kernel
 // republishes the saved level (0 -> nonzero) when the first frame after a blank restores the
 // panel, and post CA's power-on notification at that transition so CoreBrightness restores its
-// brightness state.
-static void set_marker(io_service_t service, int marker) {
-    int value = marker;
-    CFNumberRef number = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &value);
+// brightness state. The CA proxy's own power notifications are logged and also called directly.
+static void set_marker(int value) {
+    const io_service_t service = gMarkerService;
+    if (!service) return;
+    int marker = value;
+    CFNumberRef number = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &marker);
     if (number) {
         IORegistryEntrySetCFProperty(service, CFSTR("FadePeriod"), number);
         CFRelease(number);
@@ -44,6 +56,46 @@ static long long read_nits(io_service_t service) {
     }
     CFRelease(property);
     return value;
+}
+
+static void hook_power_on(id self, SEL command) {
+    (void)self;
+    (void)command;
+    set_marker(0x4001);
+    if (originalPowerOn) originalPowerOn(self, command);
+    set_marker(0x4002);
+}
+
+static void hook_power_off(id self, SEL command) {
+    (void)self;
+    (void)command;
+    set_marker(0x4101);
+    if (originalPowerOff) originalPowerOff(self, command);
+    set_marker(0x4102);
+}
+
+static id hook_init_proxy(id self, SEL command, id display) {
+    id result = originalInitProxy ? originalInitProxy(self, command, display) : nil;
+    if (result) gProxy = (__bridge void *)result;
+    return result;
+}
+
+static void swizzle_proxy(Class cls) {
+    if (!cls) return;
+    Method off = class_getInstanceMethod(cls, sel_registerName("brightnessNotificationPowerOff"));
+    if (off && method_getNumberOfArguments(off) == 2 && method_getTypeEncoding(off)[0] == 'v') {
+        originalPowerOff = (void *)method_setImplementation(off, (IMP)hook_power_off);
+    }
+    Method on = class_getInstanceMethod(cls, sel_registerName("brightnessNotificationPowerOn"));
+    if (on && method_getNumberOfArguments(on) == 2 && method_getTypeEncoding(on)[0] == 'v') {
+        originalPowerOn = (void *)method_setImplementation(on, (IMP)hook_power_on);
+    }
+    Method init = class_getInstanceMethod(cls, sel_registerName("initWithCAWindowServerDisplay:"));
+    char arg[16] = "";
+    if (init && method_getNumberOfArguments(init) == 3) method_getArgumentType(init, 2, arg, sizeof(arg));
+    if (init && method_getNumberOfArguments(init) == 3 && method_getTypeEncoding(init)[0] == '@' && arg[0] == '@') {
+        originalInitProxy = (void *)method_setImplementation(init, (IMP)hook_init_proxy);
+    }
 }
 
 static void *brightness_watch(void *unused) {
@@ -62,18 +114,25 @@ static void *brightness_watch(void *unused) {
             if (!service) usleep(100000);
         }
         if (!service) return NULL;
+        gMarkerService = service;
         long long last = read_nits(service);
-        if (last >= 0) set_marker(service, 0x1000 | (int)(last == 0 ? 0 : 1));
+        if (last >= 0) set_marker(0x1000 | (int)(last == 0 ? 0 : 1));
         for (;;) {
             usleep(200000);
             const long long nits = read_nits(service);
             if (last == 0 && nits > 0) {
-                set_marker(service, 0x2001);
+                set_marker(0x2001);
                 const int rc = notify_post("notificationPowerOn");
-                set_marker(service, 0x2100 | (rc & 0xff));
+                set_marker(0x2100 | (rc & 0xff));
+                if (gProxy) {
+                    id proxy = (__bridge id)gProxy;
+                    set_marker(0x2200);
+                    [proxy brightnessNotificationPowerOn];
+                    set_marker(0x2201);
+                }
                 usleep(1000000);
                 const long long after = read_nits(service);
-                set_marker(service, after == 0 ? 0x3000 : 0x3001);
+                set_marker(after == 0 ? 0x3000 : 0x3001);
             }
             last = nits;
         }
@@ -93,6 +152,7 @@ __attribute__((constructor)) static void start(void) {
             return;
         }
         originalInit = (void *)method_setImplementation(method, (IMP)initBLControl);
+        swizzle_proxy(objc_getClass("CBBrightnessProxyCA"));
         pthread_t thread;
         if (pthread_create(&thread, NULL, brightness_watch, NULL) == 0) {
             pthread_detach(thread);
