@@ -321,10 +321,14 @@ def main():
             'Label': 'org.unixnu.wifi.supplicant',
             'ProgramArguments': [
                 '/usr/libexec/unixnu-wpa_supplicant', '-Dsheng', '-ien0',
-                '-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf', '-q', '-s',
+                '-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf', '-d',
             ],
             'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 3,
             'UserName': 'root', 'Umask': 0o77, 'ProcessType': 'Interactive',
+            # Join/scan failures leave no trace in the kernel log otherwise; read with
+            # the CDC shell `cat /private/var/ngpu/wpa.log`.
+            'StandardOutPath': '/private/var/ngpu/wpa.log',
+            'StandardErrorPath': '/private/var/ngpu/wpa.log',
         }
         (daemons / 'org.unixnu.wifi.supplicant.plist').write_bytes(plistlib.dumps(job))
         cache = out / 'xpc/launchd.plist'

@@ -41,6 +41,7 @@ constexpr uint32_t kMidNits = TB710FU_BACKLIGHT_MID_NITS;
 constexpr uint32_t kMaxNits = TB710FU_BACKLIGHT_MAX_NITS;
 constexpr uint32_t kMaxLevel = TB710FU_SY7758_MAX_LEVEL;
 unsigned gRequests;
+unsigned gPublished;
 uint32_t gStarted;
 }
 
@@ -94,7 +95,12 @@ class Tb710fuBacklightService : public IOService {
             parameters->setObject("brightness", brightness);
             // BrightnessControl takes the nits range and current nits from here on iPadOS 27.
             parameters->setObject("BrightnessMilliNits", milliNits);
-            setProperty("IODisplayParameters", parameters);
+            const bool ok = setProperty("IODisplayParameters", parameters);
+            if (gPublished < 16u) {
+                ++gPublished;
+                printf("TB710FU BacklightSvc: publish level=%u milli=%u ok=%u\n",
+                       value, milli, ok ? 1u : 0u);
+            }
         }
         OSSafeReleaseNULL(min); OSSafeReleaseNULL(max); OSSafeReleaseNULL(current);
         OSSafeReleaseNULL(minMilli); OSSafeReleaseNULL(maxMilli); OSSafeReleaseNULL(currentMilli);
@@ -154,17 +160,20 @@ public:
             goal = raw < 0 ? 0u : (uint32_t)raw > kMaxLevel ? kMaxLevel : (uint32_t)raw;
             source = "brightness";
         } else {
+            if (gRequests < 32u) {
+                ++gRequests;
+                printf("TB710FU BacklightSvc: setProperties keys=%u\n",
+                       dictionary->getCount());
+            }
             return kIOReturnSuccess;
         }
-        if (gRequests < 8u) {
+        if (gRequests < 32u) {
             ++gRequests;
             printf("TB710FU BacklightSvc: %s raw=0x%x -> level %u\n",
                    source, (unsigned)raw, goal);
         }
-        if (goal) {
-            tb710fu_backlight_submit_level(goal);
-            publish(goal);
-        }
+        if (goal) tb710fu_backlight_submit_level(goal);
+        publish(goal);
         return kIOReturnSuccess;
     }
 
