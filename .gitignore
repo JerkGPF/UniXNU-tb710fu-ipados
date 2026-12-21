@@ -1,4 +1,4 @@
-﻿.env
+.env
 .env.*
 !.env.example
 *.pem
@@ -24,3 +24,4 @@ inputs/
 *-checkpoints/
 *debug_trace*
 
+!tools/seed/scratch-data-64gib.dbr
