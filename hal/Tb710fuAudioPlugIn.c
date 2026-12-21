@@ -30,6 +30,16 @@ enum {
 #define kInDataSourceID 0x696d6963u /* 'imic' - Internal Microphone */
 #define kSelectorAccs 0x61636373u /* 'accs' private iOS device property */
 #define kSelectorAuto 0x6175746fu /* 'auto' private iOS device property */
+/* CoreAudio device-level volume properties. iPadOS's system volume path
+ * (mediaserverd / Control Center) reads and writes these on the device object,
+ * while the Settings slider also goes through the kObjVolume control; both must
+ * map to the same gain and notify each other. */
+#define kSelDeviceVolumeScalar        0x766f6c6du /* 'volm' */
+#define kSelDeviceVolumeDecibels      0x766f6c64u /* 'vold' */
+#define kSelDeviceVolumeRangeDecibels 0x76646223u /* 'vdb#' */
+#define kSelDeviceVolumeScalarToDb    0x76326462u /* 'v2db' */
+#define kSelDeviceVolumeDbToScalar    0x64623276u /* 'db2v' */
+#define kSelDeviceMute                0x6d757465u /* 'mute' */
 
 #define kPlugInBundleID "org.unixnu.tb710fu.audio"
 #define kDeviceUID      "Tb710fuSpeakersUID"
@@ -396,6 +406,12 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_
         case kAudioDevicePropertyConfigurationApplication:
         case kSelectorAccs:
         case kSelectorAuto:
+        case kSelDeviceVolumeScalar:
+        case kSelDeviceVolumeDecibels:
+        case kSelDeviceVolumeRangeDecibels:
+        case kSelDeviceVolumeScalarToDb:
+        case kSelDeviceVolumeDbToScalar:
+        case kSelDeviceMute:
             return true;
         default: traceRefused(addr->mSelector); return false;
         }
@@ -486,6 +502,10 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o
         *out = true;
     } else if (obj == kObjMute && addr->mSelector == kAudioBooleanControlPropertyValue) {
         *out = true;
+    } else if (obj == kObjDevice &&
+               (addr->mSelector == kSelDeviceVolumeScalar || addr->mSelector == kSelDeviceVolumeDecibels ||
+                addr->mSelector == kSelDeviceMute)) {
+        *out = true;
     } else if (obj == kObjInDataSource && addr->mSelector == kAudioSelectorControlPropertyCurrentItem) {
         *out = true;
     } else if (obj == kObjDevice && addr->mSelector == kAudioDevicePropertyNominalSampleRate) {
@@ -569,6 +589,12 @@ static OSStatus propertySizeFor(AudioObjectID obj, const AudioObjectPropertyAddr
         case kAudioDevicePropertyPreferredChannelLayout:
             *outSize = offsetof(AudioChannelLayout, mChannelDescriptions) + kChannels * sizeof(AudioChannelDescription);
             return kAudioHardwareNoError;
+        case kSelDeviceVolumeScalar:
+        case kSelDeviceVolumeDecibels:
+        case kSelDeviceVolumeScalarToDb:
+        case kSelDeviceVolumeDbToScalar: *outSize = sizeof(Float32); return kAudioHardwareNoError;
+        case kSelDeviceVolumeRangeDecibels: *outSize = sizeof(AudioValueRange); return kAudioHardwareNoError;
+        case kSelDeviceMute: *outSize = sizeof(UInt32); return kAudioHardwareNoError;
         default: traceRefused(addr->mSelector); return kAudioHardwareUnknownPropertyError;
         }
     case kObjOutStream:
@@ -805,6 +831,23 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
             *outSize = need;
             return kAudioHardwareNoError;
         }
+        case kSelDeviceVolumeScalar:
+            pthread_mutex_lock(&gLock); *(Float32 *)outData = gVolumeScalar; pthread_mutex_unlock(&gLock);
+            *outSize = sizeof(Float32); return kAudioHardwareNoError;
+        case kSelDeviceVolumeDecibels:
+            pthread_mutex_lock(&gLock); *(Float32 *)outData = scalarToDb(gVolumeScalar); pthread_mutex_unlock(&gLock);
+            *outSize = sizeof(Float32); return kAudioHardwareNoError;
+        case kSelDeviceVolumeRangeDecibels: {
+            AudioValueRange r = {-96.0, 0.0};
+            *(AudioValueRange *)outData = r; *outSize = sizeof(AudioValueRange); return kAudioHardwareNoError;
+        }
+        case kSelDeviceVolumeScalarToDb:
+            *(Float32 *)outData = scalarToDb(*(Float32 *)outData); *outSize = sizeof(Float32); return kAudioHardwareNoError;
+        case kSelDeviceVolumeDbToScalar:
+            *(Float32 *)outData = dbToScalar(*(Float32 *)outData); *outSize = sizeof(Float32); return kAudioHardwareNoError;
+        case kSelDeviceMute:
+            pthread_mutex_lock(&gLock); *(UInt32 *)outData = gMuted; pthread_mutex_unlock(&gLock);
+            *outSize = sizeof(UInt32); return kAudioHardwareNoError;
         default: return kAudioHardwareUnknownPropertyError;
         }
     case kObjOutStream:
@@ -925,28 +968,32 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
         if (memcmp(inData, &want, sizeof want) != 0) { traceRefused(addr->mSelector); return kAudioHardwareIllegalOperationError; }
         return kAudioHardwareNoError;
     }
-    if ((obj == kObjVolume || obj == kObjInVolume) && inSize == sizeof(Float32)) {
+    if ((obj == kObjVolume || obj == kObjInVolume || obj == kObjDevice) && inSize == sizeof(Float32)) {
+        const int inVolume = (obj == kObjInVolume);
+        const int scalar = (addr->mSelector == kAudioLevelControlPropertyScalarValue ||
+                            addr->mSelector == kSelDeviceVolumeScalar);
+        const int decibel = (addr->mSelector == kAudioLevelControlPropertyDecibelValue ||
+                             addr->mSelector == kSelDeviceVolumeDecibels);
+        if (!scalar && !decibel) return kAudioHardwareUnknownPropertyError;
         Float32 val = *(const Float32 *)inData;
         if (!isfinite(val)) return kAudioHardwareIllegalOperationError;
         pthread_mutex_lock(&gLock);
-        Float32 *slot = (obj == kObjInVolume) ? &gInVolumeScalar : &gVolumeScalar;
-        if (addr->mSelector == kAudioLevelControlPropertyScalarValue) {
-            *slot = val < 0.0f ? 0.0f : (val > 1.0f ? 1.0f : val);
-        } else if (addr->mSelector == kAudioLevelControlPropertyDecibelValue) {
-            *slot = dbToScalar(val);
-        } else {
-            pthread_mutex_unlock(&gLock);
-            return kAudioHardwareUnknownPropertyError;
-        }
-        if (obj == kObjInVolume) {
+        Float32 *slot = inVolume ? &gInVolumeScalar : &gVolumeScalar;
+        *slot = decibel ? dbToScalar(val)
+                        : (val < 0.0f ? 0.0f : (val > 1.0f ? 1.0f : val));
+        if (inVolume) {
             pthread_mutex_unlock(&gLock);
             return kAudioHardwareNoError;
         }
-    } else if (obj == kObjMute && addr->mSelector == kAudioBooleanControlPropertyValue && inSize == sizeof(UInt32)) {
+    } else if ((obj == kObjMute && addr->mSelector == kAudioBooleanControlPropertyValue && inSize == sizeof(UInt32)) ||
+               (obj == kObjDevice && addr->mSelector == kSelDeviceMute && inSize == sizeof(UInt32))) {
         pthread_mutex_lock(&gLock);
         gMuted = (*(const UInt32 *)inData) ? 1u : 0u;
     } else if (obj == kObjInDataSource && addr->mSelector == kAudioSelectorControlPropertyCurrentItem && inSize == sizeof(UInt32)) {
         if (*(const UInt32 *)inData != kInDataSourceID) return kAudioHardwareIllegalOperationError;
+        return kAudioHardwareNoError;
+    } else if ((obj == kObjOutStream || obj == kObjInStream) &&
+               addr->mSelector == kAudioStreamPropertyIsActive && inSize >= sizeof(UInt32)) {
         return kAudioHardwareNoError;
     } else {
         return kAudioHardwareUnsupportedOperationError;
@@ -955,21 +1002,36 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
      * state in that case and apply it when StartIO establishes the connection. */
     int applied = !gShared || applyOutputStateLocked();
     if (!applied) gMuted = 1;
-    const int changedVolume = (obj == kObjVolume || obj == kObjInVolume);
-    const int changedMute = (obj == kObjMute);
+    const int changedVolume = (obj == kObjVolume || obj == kObjInVolume ||
+                               (obj == kObjDevice && (addr->mSelector == kSelDeviceVolumeScalar ||
+                                                      addr->mSelector == kSelDeviceVolumeDecibels)));
+    const int changedMute = (obj == kObjMute ||
+                             (obj == kObjDevice && addr->mSelector == kSelDeviceMute));
     pthread_mutex_unlock(&gLock);
     OSStatus saved = saveOutputState();
     /* Tell the audio server the control moved, so Control Center and the Settings slider stay
-     * in sync (the sheng HAL sends the same notifications on iPadOS). */
+     * in sync (the sheng HAL sends the same notifications on iPadOS). Both the control object
+     * and the device-level properties are announced because iPadOS's system volume path
+     * (mediaserverd) may listen on either one. */
     if (gHost) {
         if (changedVolume) {
-            AudioObjectPropertyAddress changed[2] = {
+            AudioObjectPropertyAddress control[2] = {
                 {kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
                 {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}};
-            gHost->PropertiesChanged(gHost, obj, 2, changed);
+            gHost->PropertiesChanged(gHost, kObjVolume, 2, control);
+            AudioObjectPropertyAddress device[4] = {
+                {kSelDeviceVolumeScalar, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain},
+                {kSelDeviceVolumeDecibels, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain},
+                {kSelDeviceVolumeScalar, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+                {kSelDeviceVolumeDecibels, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}};
+            gHost->PropertiesChanged(gHost, kObjDevice, 4, device);
         } else if (changedMute) {
-            AudioObjectPropertyAddress changed = {kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-            gHost->PropertiesChanged(gHost, obj, 1, &changed);
+            AudioObjectPropertyAddress control = {kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+            gHost->PropertiesChanged(gHost, kObjMute, 1, &control);
+            AudioObjectPropertyAddress device[2] = {
+                {kSelDeviceMute, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain},
+                {kSelDeviceMute, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}};
+            gHost->PropertiesChanged(gHost, kObjDevice, 2, device);
         }
     }
     return applied ? saved : kAudioHardwareUnspecifiedError;

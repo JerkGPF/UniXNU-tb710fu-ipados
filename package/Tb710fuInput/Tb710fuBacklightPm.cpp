@@ -36,6 +36,8 @@ extern "C" {
 extern "C" uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value);
 extern "C" void tb710fu_gop_blank_now(void);
 extern "C" void tb710fu_backlight_service_sync(void) __attribute__((weak_import));
+extern "C" uint64_t tb710fu_touch_last_mach(void) __attribute__((weak_import));
+extern "C" void tb710fu_backlight_service_publish_level(uint32_t level) __attribute__((weak_import));
 extern "C" void tb710fu_backlight_service_report(void) __attribute__((weak_import));
 extern "C" void tb710fu_interaction_started(uint64_t now) __attribute__((weak_import));
 
@@ -411,6 +413,11 @@ uint32_t gAutoGoalChanges = 0u;
 uint32_t gAutoTrimUpdates = 0u;
 uint32_t gAutoMinMlux = 0xFFFFFFFFu;
 uint32_t gAutoMaxMlux = 0u;
+/* user88: CoreBrightness's restored slider value arrives after the first ALS jump and must not
+ * be mistaken for a manual adjustment; auto levels are published back to the backlight service
+ * so the UI slider and CoreBrightness model track the kernel loop. */
+uint32_t gAutoBootEchoLevel = 0u;
+uint32_t gAutoPublishedLevel = 0u;
 
 static uint32_t clamp_auto_level(int32_t v)
 {
@@ -419,18 +426,33 @@ static uint32_t clamp_auto_level(int32_t v)
     return (uint32_t)v;
 }
 
+static bool auto_touch_seen(void)
+{
+    return &tb710fu_touch_last_mach && tb710fu_touch_last_mach() != 0u;
+}
+
 static void record_manual_trim_locked(uint32_t level)
 {
-    if (!gAutoEnabled || !gAutoHasLux || !gAutoBaseLevel) return;
+    if (!gAutoEnabled || !gAutoHasLux || !gAutoBaseLevel || !auto_touch_seen()) {
+        /* Remember what CoreBrightness restored/wrote before the ALS produced a level or
+         * before the user touched the screen; its late echo after the first auto jump must
+         * not become the trim offset. */
+        if (level) gAutoBootEchoLevel = level;
+        return;
+    }
     /* user87: CoreBrightness echoes its own nits value on wake/republish; when it writes back
      * the level the auto loop already chose, that must not be treated as a manual change or
      * the auto target freezes at CoreBrightness's model value. */
     if (gAutoGoalLevel && level + 60u >= gAutoGoalLevel && level <= gAutoGoalLevel + 60u) return;
+    /* user88: ignore the boot-time restored brightness echo until the user actually moves the
+     * slider away from it. */
+    if (gAutoBootEchoLevel && level + 60u >= gAutoBootEchoLevel && level <= gAutoBootEchoLevel + 60u) return;
     int32_t delta = (int32_t)level - (int32_t)gAutoBaseLevel;
     if (delta < -2800) delta = -2800;
     if (delta > 2800) delta = 2800;
     gAutoTrim = delta;
     gAutoGoalLevel = clamp_auto_level((int32_t)gAutoBaseLevel + gAutoTrim);
+    gAutoBootEchoLevel = 0u;
     ++gAutoTrimUpdates;
 }
 
@@ -958,13 +980,20 @@ extern "C" void tb710fu_backlight_auto_lux(uint32_t milli_lux)
         gAutoBaseLevel = base;
         gAutoGoalLevel = goal;
     }
+    uint32_t applied = 0u;
     if (gAutoEnabled && gAutoJumpNext && panel_level_supported() && !tb710fu_backlight_is_off()) {
         if (set_panel_level_locked(gAutoGoalLevel) == 0) {
             ++gAutoSets;
             gAutoJumpNext = false;
+            applied = gEngines[0].savedLevel;
+            gAutoPublishedLevel = applied;
         }
     }
     IOLockUnlock(lock);
+    /* user88: mirror the auto level into IODisplayParameters/CoreBrightness so the slider and
+     * CoreBrightness's model follow the kernel loop instead of fighting it. */
+    if (applied && &tb710fu_backlight_service_publish_level)
+        tb710fu_backlight_service_publish_level(applied);
 }
 
 extern "C" bool tb710fu_backlight_auto_tick(void)
@@ -994,12 +1023,17 @@ extern "C" bool tb710fu_backlight_auto_tick(void)
             next = (goal > cur) ? (cur + step) : (cur - step);
         }
     }
+    uint32_t applied = 0u;
     if (set_panel_level_locked(next) == 0) {
         ++gAutoSets;
         gAutoJumpNext = false;
+        applied = gEngines[0].savedLevel;
+        gAutoPublishedLevel = applied;
     }
     const bool more = (gEngines[0].savedLevel != goal);
     IOLockUnlock(lock);
+    if (applied && &tb710fu_backlight_service_publish_level)
+        tb710fu_backlight_service_publish_level(applied);
     return more;
 }
 
@@ -1014,6 +1048,24 @@ extern "C" void tb710fu_backlight_auto_get_info(uint32_t *out_mlux, int32_t *out
     if (out_goal) *out_goal = gAutoGoalLevel;
     if (out_cur)  *out_cur  = gEngines[0].savedLevel;
     IOLockUnlock(lock);
+}
+
+extern "C" bool tb710fu_backlight_auto_override(uint32_t requested, uint32_t *outLevel)
+{
+    (void)requested;
+    IOLock *lock = ensure_bl_lock();
+    if (!lock) return false;
+    IOLockLock(lock);
+    bool override = false;
+    uint32_t level = 0u;
+    if (!auto_touch_seen() && gAutoEnabled && gAutoHasLux && gAutoGoalLevel &&
+        panel_level_supported() && !tb710fu_backlight_is_off()) {
+        override = true;
+        level = gAutoGoalLevel;
+    }
+    IOLockUnlock(lock);
+    if (override && outLevel) *outLevel = level;
+    return override;
 }
 
 extern "C" void tb710fu_backlight_auto_stats(uint32_t *out)

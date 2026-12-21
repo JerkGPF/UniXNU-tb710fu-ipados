@@ -280,6 +280,13 @@ public:
             printf("TB710FU BacklightSvc: %s raw=0x%x -> level %u (set#%u nits#%u zero#%u)\n",
                    source, (unsigned)raw, goal, gSetCalls, gNitsCalls, gZeroCalls);
         }
+        uint32_t autoLevel = 0u;
+        if (tb710fu_backlight_auto_override(goal, &autoLevel)) {
+            /* CoreBrightness boot/fade echo before any user touch: keep the ALS auto level
+             * and publish it back so its model and slider follow the kernel loop. */
+            publish(autoLevel, quantizedNitsForLevel(autoLevel));
+            return kIOReturnSuccess;
+        }
         if (goal) tb710fu_backlight_submit_level(goal);
         const int32_t publishNits = isNits ? (raw > 0 ? raw : 0) : quantizedNitsForLevel(goal);
         publish(goal, publishNits);
@@ -374,6 +381,13 @@ extern "C" void tb710fu_backlight_service_start(void)
         return;
     }
     service->release();
+}
+
+extern "C" void tb710fu_backlight_service_publish_level(uint32_t level)
+{
+    Tb710fuBacklightService *service = __atomic_load_n(&gService, __ATOMIC_ACQUIRE);
+    if (!service || !level) return;
+    service->republish(level);
 }
 
 extern "C" void tb710fu_backlight_service_sync(void)

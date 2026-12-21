@@ -51,6 +51,9 @@ bool tb710fu_backlight_auto_tick(void);
 void tb710fu_backlight_auto_get_info(uint32_t *out_mlux, int32_t *out_trim,
                                      uint32_t *out_goal, uint32_t *out_cur);
 void tb710fu_backlight_auto_stats(uint32_t *out8);
+/* Before the first touch the system's brightness writes are CoreBrightness boot/fade
+ * echoes, not user slider drags: keep the auto level and report it back to the UI. */
+bool tb710fu_backlight_auto_override(uint32_t requested, uint32_t *outLevel);
 
 /* Native IOHIDDevice sensor bridges (AppleUSBALSService for CoreBrightness
  * System Settings auto-brightness toggle + 3D Accelerometer HID sensor). */

@@ -347,7 +347,10 @@ int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
                                 TB710FU_AUDIO_CHUNK_BYTES / sizeof(uint32_t));
     } else {
         for (uint32_t i = 0; i < samples; ++i) destination[i] = source[i];
-        tb710fu_audio_apply_gain(destination, samples, volumeDb);
+        /* With audio-amp-volume=1 the AW88461 SYSCTRL2 field is the single attenuation
+         * stage; applying the same dB digitally as well attenuated twice and left the
+         * lower half of the CoreAudio slider nearly inaudible. */
+        if (!options.ampVolume) tb710fu_audio_apply_gain(destination, samples, volumeDb);
     }
 
     uint64_t ctr = 0;

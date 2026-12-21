@@ -492,6 +492,88 @@ def patch_display_direct_pipes():
     require(marker in text, 'display direct pipes patch did not apply')
     source.write_text(text)
 
+def patch_display_direct_coherency():
+    """Verify the dual-DSI latch on both links and clean cached surfaces before direct scanout.
+
+    GopFramebuffer 0e1b66a: CTL_FLUSH clearing only proves the shadow registers were accepted, not
+    that both DSI links latched the frame. Flipping again in that window makes the 3200x2000
+    dual-DSI panel show one half new and one half old during rapid updates (app cold start). Take
+    the INTF0/INTF1 frame counters before the flush and wait until both advanced. The DPU also
+    reads DRAM without the CPU D-cache: a cached IOSurface written through cache shows stale or
+    garbled pixels, so clean the surface range unless every page is already non-cacheable.
+    """
+    source = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+    text = source.read_text()
+    marker = 'TB710FU iPadOS 27: dual-DSI latch verification and D-cache clean for direct scanout'
+    if marker in text:
+        return
+    decl_old = 'extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);\n'
+    require(text.count(decl_old) == 1, 'display surface stride declaration missing')
+    text = text.replace(decl_old, decl_old +
+        'extern "C" bool native_legacy_pages_uncached(const uint64_t *,unsigned);\n'
+        'extern "C" void native_legacy_clean_direct_descriptor(IOMemoryDescriptor *,uint64_t,uint64_t);\n', 1)
+    fields_old = ('    uint32_t tbDirectBootIova=kBootIova;\n'
+                  '    uint32_t tbDirectBootStride=kBootStride;\n')
+    require(text.count(fields_old) == 1, 'display direct fields anchor missing')
+    text = text.replace(fields_old, fields_old +
+        '    /* TB710FU iPadOS 27: dual-DSI latch verification and D-cache clean for direct scanout. */\n'
+        '    uint32_t tbFlipFrame[2]={0,0};\n'
+        '    bool tbFlipHaveFrames=false;\n'
+        '    bool tbSlotUncached[kDirectSlots]={};\n', 1)
+    busy_old = '''    bool tbDirectLatchBusy() const {
+        if(!mdp)return false;
+        for(unsigned c=0;c<tbDirectCtlCount;++c)
+            if(mdp[tbDirectCtlFlush[c]/4u]&tbDirectFlushMask)return true;
+        return false;
+    }
+'''
+    require(text.count(busy_old) == 1, 'display direct latch helper anchor missing')
+    text = text.replace(busy_old,
+        '''    bool tbDirectLatchReady() const {
+        if(!mdp)return false;
+        for(unsigned c=0;c<tbDirectCtlCount;++c)
+            if(mdp[tbDirectCtlFlush[c]/4u]&tbDirectFlushMask)return false;
+        if(tbDirectCtlCount==0)return false;
+        if(tbFlipHaveFrames && (mdp[0x350acu/4u]==tbFlipFrame[0] || mdp[0x360acu/4u]==tbFlipFrame[1]))return false;
+        return true;
+    }
+    void tbEnsureDirectCoherent(int slot,uint64_t offset,uint64_t bytes) {
+        if(slot<0 || slot>=int(kDirectSlots) || !directSlots[slot].memory)return;
+        if(tbSlotUncached[slot])return;
+        native_legacy_clean_direct_descriptor(directSlots[slot].memory,offset,bytes);
+    }
+''', 1)
+    flip_old = ('    void flip(uint32_t iova,uint32_t stride) {\n'
+                '        shownStride=stride;\n')
+    require(text.count(flip_old) == 1, 'display direct flip snapshot anchor missing')
+    text = text.replace(flip_old,
+        '    void flip(uint32_t iova,uint32_t stride) {\n'
+        '        // Snapshot both dual-DSI INTF frame counters before CTL_FLUSH so latch completion\n'
+        '        // proves both DSI0 (left) and DSI1 (right) stepped past this flip.\n'
+        '        tbFlipFrame[0]=mdp[0x350acu/4u];\n'
+        '        tbFlipFrame[1]=mdp[0x360acu/4u];\n'
+        '        tbFlipHaveFrames=(tbFlipFrame[0]!=0 && tbFlipFrame[1]!=0);\n'
+        '        shownStride=stride;\n', 1)
+    slot_old = '        slot={surface,memory,iova,directClock,directPages[0]};\n'
+    require(text.count(slot_old) == 1, 'display direct slot anchor missing')
+    text = text.replace(slot_old, slot_old +
+        '        tbSlotUncached[pick]=native_legacy_pages_uncached(directPages,count);\n', 1)
+    flipcall_old = ('                native_legacy_swap_stage(1);\n'
+                    '                flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;\n')
+    require(text.count(flipcall_old) == 1, 'display direct flip call anchor missing')
+    text = text.replace(flipcall_old,
+        '                native_legacy_swap_stage(1);\n'
+        '                uint64_t cleanBytes=(uint64_t)height*sourceStride;\n'
+        '                if(cleanBytes>memory->getLength())cleanBytes=memory->getLength();\n'
+        '                tbEnsureDirectCoherent(slot,0,cleanBytes);\n'
+        '                flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;\n', 1)
+    latch_old = '        if(tbDirectLatchBusy() && ns<50000000ull){latchTimer->setTimeoutUS(150);return;}\n'
+    require(text.count(latch_old) == 1, 'display direct latch wait anchor missing')
+    text = text.replace(latch_old,
+        '        if(!tbDirectLatchReady() && ns<50000000ull){latchTimer->setTimeoutUS(150);return;}\n', 1)
+    require(marker in text, 'display direct coherency patch did not apply')
+    source.write_text(text)
+
 def patch_display_direct_panel_wake():
     """Let DPU direct scanout restore the panel after a compositor blank.
 
@@ -521,6 +603,7 @@ if not MACOS:
     patch_display_scanout_pacing()
     patch_display_direct_panel_wake()
     patch_display_direct_pipes()
+    patch_display_direct_coherency()
     if 'protectionBits' in abi['methods']:
         patch_display_protection_bits()
     patch_display_retire_wedge()
@@ -698,8 +781,49 @@ support.write_text('''// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Generated by build-gop-legacy-display-27.py. The iPadOS 27 IOSurface has no allocation-size getter: bound the copy by the
 // surface's memory descriptor instead. Board probes not yet built for iPadOS 27 start nothing.
 #include <IOKit/IOMemoryDescriptor.h>
+#include <mach/vm_types.h>
+#include <vm/memory_types.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
+extern "C" void clean_dcache64(addr64_t,unsigned,int);
+extern "C" vm_offset_t phystokv(uint64_t);
+extern "C" boolean_t pmap_valid_address(uint64_t);
+extern "C" unsigned int pmap_cache_attributes(ppnum_t);
+extern "C" bool native_legacy_pages_uncached(const uint64_t *pages4k,unsigned count) {
+    if(!pages4k || !count)return false;
+    for(unsigned i=0;i<count;++i) {
+        const uint64_t page=pages4k[i]&~0xfffull;
+        if(!pmap_valid_address(page))continue;
+        if(!(pmap_cache_attributes((ppnum_t)(page>>12))&VM_MEM_NOT_CACHEABLE))return false;
+    }
+    return true;
+}
+extern "C" void native_legacy_clean_direct_descriptor(IOMemoryDescriptor *memory,uint64_t offset,uint64_t bytes) {
+    if(!memory || !bytes)return;
+    const uint64_t total=memory->getLength();
+    if(offset>=total)return;
+    uint64_t end=offset+bytes;
+    if(end<offset || end>total)end=total;
+    __asm__ volatile("dsb sy" ::: "memory");
+    for(uint64_t at=offset;at<end;) {
+        IOByteCount segLen=0;
+        const addr64_t pa=memory->getPhysicalSegment(at,&segLen,kIOMemoryMapperNone);
+        if(!pa || !segLen)break;
+        uint64_t take=segLen;
+        if(take>end-at)take=end-at;
+        if(pmap_valid_address(pa)) {
+            uint64_t done=0;
+            while(done<take) {
+                const unsigned chunk=(take-done>0x100000u)?0x100000u:(unsigned)(take-done);
+                const vm_offset_t kv=phystokv(pa+done);
+                if(kv)clean_dcache64((addr64_t)kv,chunk,0);
+                done+=chunk;
+            }
+        }
+        at+=take;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
 extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 extern "C" OSObject *native_legacy_surface_create(OSObject *,void *,OSDictionary *);
 extern "C" IOReturn native_legacy_surface_allocate(OSObject *);
