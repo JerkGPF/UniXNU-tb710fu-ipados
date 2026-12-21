@@ -126,6 +126,16 @@ static void native_keyevents_probe(void) {
         native_keyevents_status = kIOReturnError;
         return;
     }
+    /* The sandbox names no AppleKeyStore user client class; without this grant every
+     * daemon that opens AKS is refused by MACF before the service sees it. That breaks
+     * remembered Wi-Fi networks, Bluetooth link keys and App Store/installd keychain use.
+     * Same process list as the reference Macos27Services.cpp. */
+    service->setProperty("NativeSandboxGrantProcess",
+                         "contextstored,ContextStoreAgen,linkd,securityd,trustd,airportd,"
+                         "bluetoothd,wifip2pd,audiomxd,pboard,LockScreen,gamecontrollerd,"
+                         "appstored,storeaccountd,storedownloadd,akd,accountsd,amsaccountsd,"
+                         "amsengagementd,commerce,nsurlsessiond,App Store,cloudd,fairplayd,"
+                         "fairplayd.A2,installd,secd");
     native_keyevents_service = (uintptr_t)service;
     native_keyevents_status = kIOReturnSuccess;
     native_keyevents_stage = 3;

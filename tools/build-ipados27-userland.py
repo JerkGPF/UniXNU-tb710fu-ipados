@@ -279,7 +279,7 @@ def main():
 
     for required in ('bluetoothd', 'backboardd', 'BacklightMode.m', 'launchd.plist',
                      'foreground_user_endpoints.plist', 'wpa_supplicant-2.12.tar.gz',
-                     'aw88461_tb710fu.bin'):
+                     'aw88461_tb710fu.bin', 'vpu33_4v.mbn'):
         if not (inputs / required).is_file():
             raise SystemExit(f'missing vendored input: {inputs / required}')
 
@@ -325,6 +325,9 @@ def main():
         shutil.copytree(audio_bundle, out / 'audio/Tb710fuAudio.driver')
         (out / 'firmware').mkdir()
         shutil.copyfile(inputs / 'aw88461_tb710fu.bin', out / 'firmware/aw88461_tb710fu.bin')
+        if sha(inputs / 'vpu33_4v.mbn') != '55a609c982d0c9da2066ad38e8bf858ea48ee80d3c3f4a63bdb776883f2d9f7f':
+            raise SystemExit('vpu33_4v.mbn firmware hash mismatch')
+        shutil.copyfile(inputs / 'vpu33_4v.mbn', out / 'firmware/vpu33_4v.mbn')
 
         daemons = work / 'daemons'
         daemons.mkdir()

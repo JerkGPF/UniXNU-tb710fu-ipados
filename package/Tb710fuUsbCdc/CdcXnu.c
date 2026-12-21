@@ -82,6 +82,8 @@ extern void tb710fu_adsp_report(void)
     __attribute__((weak_import));
 extern void tb710fu_audio_report(void)
     __attribute__((weak_import));
+extern unsigned tb710fu_iris33_report(char *dst, size_t size)
+    __attribute__((weak_import));
 extern void tb710fu_wifi_cdc_command(const char *arg)
     __attribute__((weak_import));
 /* Boot diagnostics: sensor/ALS state. */
@@ -768,7 +770,8 @@ static unsigned cdc_verb(const char *verb)
     static const char *const names[] = {
         NULL, "edl", "reboot", "bootloader", "recovery", "ps",
         "help", "ls", "cat", "stat", "ioreg", "disp", "frame", "gpu",
-        "bl", "input", "wifi", "type", "cpu", "power", "sensors", "audio"
+        "bl", "input", "wifi", "type", "cpu", "power", "sensors", "audio",
+        "iris"
     };
     for (unsigned id = 1u; id < sizeof(names) / sizeof(names[0]); ++id) {
         const char *name = names[id];
@@ -957,6 +960,7 @@ static void cdc_shell_help(void)
     cdc_log("TB710FU SHELL:   power           PMIC GLINK battery, USB input and ADSP state\n");
     cdc_log("TB710FU SHELL:   sensors         ALS/accel/gravity/gyro and HID state\n");
     cdc_log("TB710FU SHELL:   audio           speaker graph, user client and HAL state\n");
+    cdc_log("TB710FU SHELL:   iris            Iris33 VPU / VideoToolbox / AppleAVD state\n");
     cdc_log("TB710FU SHELL:   edl             3 s hands-free EDL reset\n");
     cdc_log("TB710FU SHELL:   reboot          PSCI SYSTEM_RESET\n");
     cdc_log("TB710FU SHELL:   bootloader      reboot into the bootloader\n");
@@ -1073,6 +1077,14 @@ static void cdc_exec_pending_cmd(void)
         cdc_log("TB710FU CDC: cmd=audio\n");
         if (tb710fu_audio_report) tb710fu_audio_report();
         else cdc_log("TB710FU SHELL: audio unavailable\n");
+        return;
+    } else if (cmd == 22u) {
+        cdc_log("TB710FU CDC: cmd=iris\n");
+        if (tb710fu_iris33_report) {
+            static char iris_buf[768];
+            iris_buf[0] = '\0';
+            if (tb710fu_iris33_report(iris_buf, sizeof(iris_buf))) cdc_log("%s", iris_buf);
+        } else cdc_log("TB710FU SHELL: iris unavailable\n");
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;

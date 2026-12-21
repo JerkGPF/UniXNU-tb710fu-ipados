@@ -1,0 +1,199 @@
+Subject: [TB710FU] Batch adjacent A750 indexed indirect draws with identical state
+
+Origin-Commit: 257eb823dc653e954aba42d34d1c95bfffd1a678
+Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
+
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -4606,7 +4606,15 @@
+                 Ok(true)
+             };
+
++        // Coalesce only after pass fusion and lease collection. Never mutate recorded
++        // ops: rollback truncates the list and callers may reuse the same plan.
++        let mut indirect_pass = false;
++        let mut indirect_pipeline = false;
++        let mut consumed_until = 0usize;
+         for (op_idx, &op) in self.ops.iter().enumerate() {
++            if op_idx < consumed_until {
++                continue;
++            }
+             if in_concurrent_compute
+                 && !matches!(
+                     op,
+@@ -4648,6 +4656,16 @@
+                         pass_read_synced.clear();
+                     }
+                     let vis_entry = pass_visibility_for(pass_visibility, pass_id);
++                    indirect_pipeline = false;
++                    static DISABLE_PACKING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++                    indirect_pass = self.chip_id == native_metal_schema::ADRENO750_CHIP_ID
++                        && !*DISABLE_PACKING.get_or_init(|| {
++                            std::env::var("NATIVE_METAL_DISABLE_A750_INDEXED_RUNS").as_deref() == Ok("1")
++                        })
++                        && vis_entry.is_none()
++                        && !has_pass_flag(pass_flags, pass_id, PASS_FLAG_SELF_FEEDBACK
++                            | PASS_FLAG_COLOR_FEEDBACK | PASS_FLAG_UAV_WRITES
++                            | PASS_FLAG_FB_FETCH_BARRIER | PASS_FLAG_MIDPASS_BARRIER);
+                     let sep_stencil_entry = pass_separate_stencil_for(pass_separate_stencil, pass_id);
+                     let mut pay_off = 0u32;
+                     let mut pay_len = 0u32;
+@@ -6298,6 +6316,11 @@
+                         bin_sds_dwords,
+                         sds_bo,
+                     } = arenas.render_pipelines[pipeline as usize];
++                    // A multi-draw packet increments draw_id. Both VS variants must
++                    // be independent of the driver parameter block, including draw_id.
++                    indirect_pipeline = indirect_pass
++                        && ext2.is_some_and(|e| e.vs_driver_param_dwords == 0)
++                        && binning_ext.is_none_or(|b| b.binning_vs_dp_dwords == 0);
+                     let ext2_bos = ext2_bos.of(&arenas.tokens);
+                     let vs_idx = ensure_res(pso.vs_shader, &mut resources, res_index_by_id)?;
+                     let fs_idx = ensure_res(pso.fs_shader, &mut resources, res_index_by_id)?;
+@@ -7275,6 +7298,30 @@
+                     prim_restart_flags,
+                     prim_restart_index,
+                 } => {
++                    let mut draw_count = draw_count;
++                    if indirect_pipeline && draw_count == 1 && stride == 20 {
++                        // Metal supplies one packed 20-byte record per call. Stop on
++                        // every intervening op, even state that emits no PM4 words.
++                        for next in self.ops[op_idx + 1..].iter().take(127) {
++                            let PlannedOp::DrawIndexedPrimitivesIndirect {
++                                prim_type: prim, index_buffer: ib, index_offset: off,
++                                index_type: ty, indirect_buffer: args, indirect_offset: arg_off,
++                                draw_count: 1, stride: 20,
++                                prim_restart_flags: flags, prim_restart_index: restart,
++                            } = *next else { break };
++                            if ib != index_buffer || args != indirect_buffer || prim != prim_type
++                                || off != index_offset || ty != index_type
++                                || flags != prim_restart_flags || restart != prim_restart_index
++                                || indirect_offset.checked_add(u64::from(draw_count) * 20) != Some(arg_off)
++                            {
++                                break;
++                            }
++                            draw_count += 1;
++                        }
++                        // The existing checked span, hazards and two relocations below
++                        // cover exactly this run. Never read the GPU arguments on CPU.
++                        consumed_until = op_idx + draw_count as usize;
++                    }
+                     let ib_idx = ensure_res(index_buffer, &mut resources, res_index_by_id)?;
+                     let ind_idx = ensure_res(indirect_buffer, &mut resources, res_index_by_id)?;
+                     let ib_desc = resources[ib_idx as usize];
+@@ -12090,6 +12137,57 @@
+     }
+
+     #[test]
++    fn a750_indexed_runs_preserve_state_and_bounds() {
++        let (reg, t) = setup();
++        let make = |chip, main_dp, bin_dp, barrier: bool, overflow: bool| {
++            let mut p = new_plan();
++            p.set_chip_id(chip);
++            let color = [RenderPassAttachment {
++                texture: t.rt, resolve_texture: None, load_action: LoadAction::Clear,
++                store_action: StoreAction::Store, clear_value: [0; 4],
++            }];
++            p.begin_render_pass_from_parts(&color, None, 256, 256, 1, RenderMode::Gmem, 0, 0, false, 0).unwrap();
++            let ext = NmRenderPipelineExt2Payload { vs_driver_param_dwords: main_dp, ..Default::default() };
++            let bin = NmRenderPipelineBinningExtPayload { binning_vs_dp_dwords: bin_dp, ..Default::default() };
++            p.bind_render_pipeline_sds_binning_slice_with_bin(
++                pso(&t), None, None, Some(ext), Some(bin), &[], 0, 0, 0, 0, None,
++            ).unwrap();
++            let add = |p: &mut CommandPlan, buf, start, off, flags| {
++                p.draw_indexed_primitives_indirect_ex(PrimitiveType::TriangleList, t.vb, start,
++                    IndexType::UInt16, buf, off, 1, 20, flags, 0).unwrap();
++            };
++            if overflow {
++                add(&mut p, t.ubo, 0, 65516, 0);
++                add(&mut p, t.ubo, 0, 65536, 0);
++            } else {
++                for i in 0..130 { add(&mut p, t.ubo, 0, i * 20, 0); }
++                p.set_blend_color([0.0; 4]).unwrap();
++                add(&mut p, t.ubo, 0, 2600, 0);
++                add(&mut p, t.ubo, 0, 2640, 0);
++                add(&mut p, t.ubo, 2, 2660, 0);
++                add(&mut p, t.ubo, 2, 2680, 1);
++                add(&mut p, t.vb, 2, 2700, 1);
++                if barrier { p.explicit_barrier(true, true); }
++            }
++            p.end_render_pass().unwrap();
++            p.prepare_inprocess(&reg, &mut CacheOwnershipTracker::default(), 1)
++        };
++        let chip = native_metal_schema::ADRENO750_CHIP_ID;
++        let counts = |b: PreparedInProcessBatch| {
++            b.commands.iter().filter(|c| c.opcode == CommandOpcode::DrawIndexedPrimitivesIndirect as u16)
++                .map(|c| c.inline_args[3] >> 32).collect::<Vec<_>>()
++        };
++        let b = make(chip, 0, 0, false, false).unwrap();
++        assert!(b.leases.iter().any(|(tok, _)| tok == t.ubo));
++        assert_eq!(counts(b), [128, 2, 1, 1, 1, 1, 1]);
++        for (id, main, bin, bar) in [(chip, 1, 0, false), (chip, 0, 1, false),
++            (native_metal_schema::ADRENO740_CHIP_ID, 0, 0, false), (chip, 0, 0, true)] {
++            assert_eq!(counts(make(id, main, bin, bar, false).unwrap()), vec![1; 135]);
++        }
++        assert!(matches!(make(chip, 0, 0, false, true), Err(PlanError::Emit(EmitStatus::BoundsOverflow))));
++    }
++
++    #[test]
+     fn planned_op_is_a_small_copy_record() {
+         fn assert_copy<T: Copy>() {}
+         assert_copy::<PlannedOp>();
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1988,6 +1988,12 @@
+         uint64_t sys_words;
+         bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind;
+     };
++    // Keep GMEM/VSC thresholds in logical draws when packed indirect records
++    // share one packet. Saturate at the profiler's 16-bit limit, above all VSC thresholds.
++    auto draw_weight = [](const NmCommandRecord &cmd) -> uint32_t {
++        if (cmd.opcode != NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) return 1u;
++        return std::clamp(static_cast<uint32_t>(cmd.inline_args[3] >> 32), 1u, 65535u);
++    };
+     auto inspect_pass = [&](uint32_t begin, uint32_t limit, bool fused) -> PassFacts {
+         PassFacts f{};
+         f.end = limit;
+@@ -2021,7 +2027,7 @@
+                 case NM_CMD_DRAW_PRIMITIVES:
+                 case NM_CMD_DRAW_INDEXED_PRIMITIVES:
+                     if (pipe_fb && !f.fb_barriers) f.fb_before_barrier = true;
+-                    ++f.draws;
++                    f.draws = std::min(65535u, f.draws + draw_weight(c));
+                     break;
+                 case NM_CMD_WRITE_TIMESTAMP: break;
+                 default: continue;
+@@ -3346,7 +3352,7 @@
+                 pstate.last_vfd_idx_valid = false;
+                 pstate.last_vfd_inst_valid = false;
+                 pstate.last_vs_dp_valid = false;
+-                if (prof_is_armed()) pstate.dstat.draws++;
++                if (prof_is_armed()) pstate.dstat.draws = std::min(65535u, pstate.dstat.draws + draw_weight(c));
+                 return emit_draw_indexed_primitives_indirect(
+                     dst_writer, prim_type, idx_va, idx_type, max_indices, indirect_va, draw_count, stride, dst_off,
+                     pr_enable, pr_has_custom, pr_custom_idx, need_wfm, emit_pr);
+@@ -5027,8 +5033,13 @@
+                                         return true;
+                                     }
+                                 } else if (c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+-                                    if (range_overlaps_any(c.inline_args[0], 16ULL, ranges) ||
+-                                        range_overlaps_any(c.inline_args[1], 20ULL, ranges)) {
++                                    const uint64_t count = c.inline_args[3] >> 32;
++                                    const uint64_t stride = static_cast<uint32_t>(c.inline_args[4]);
++                                    const uint64_t bytes = count ? (count - 1ULL) * stride + 20ULL : 20ULL;
++                                    const uint64_t elem = (c.inline_args[2] >> 32) == NM_INDEX_TYPE_UINT32 ? 4ULL : 2ULL;
++                                    const uint64_t ib_bytes = static_cast<uint32_t>(c.inline_args[3]) * elem;
++                                    if (range_overlaps_any(c.inline_args[0], std::max<uint64_t>(ib_bytes, 16ULL), ranges) ||
++                                        range_overlaps_any(c.inline_args[1], bytes, ranges)) {
+                                         return true;
+                                     }
+                                 }
+@@ -7788,7 +7799,7 @@
+                      cmd.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
+                      cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT)) {
+                     auto &d = t_prof.entries[static_cast<size_t>(t_prof.open_sysmem_idx)].draws;
+-                    if (d < 65535u) d++;
++                    d = static_cast<uint16_t>(std::min<uint32_t>(65535u, d + draw_weight(cmd)));
+                 }
+                 st = emit_render_pass_inner_cmd(writer, ci, false, cur_pass_state);
+                 if (st != NM_EMIT_OK) return st;

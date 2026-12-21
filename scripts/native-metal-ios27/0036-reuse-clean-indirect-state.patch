@@ -1,0 +1,131 @@
+Subject: [TB710FU] Avoid preparing empty Metal state bundles on repeated indirect draws
+
+Origin-Commit: 320b422696fe704dd0bde006fc1acd1988bf3eb0
+Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -33917,6 +33917,41 @@
+ }
+ @end
+
++// The ordinary and no-change paths must agree on the address table,
++// shader reflection, argument buffers and per-stage dirty bits.
++struct NMV2DrawBindingNeeds {
++    uint32_t vertexMask, fragmentMask;
++    BOOL addressTable, vertex, fragment;
++};
++static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained NMV2RenderCommandEncoder *enc) {
++    __unsafe_unretained NMV2RenderPipelineState *pso = enc->_pipeline;
++    const BOOL vertexAddressTable = pso->_vertexFunction && pso->_vertexFunction->_usesBufferVaTable;
++    const uint32_t vsReflBufMask = (vertexAddressTable || nm_v2_disable_bindless_skip())
++        ? 0xFFFFFFFFu : (pso->_fsUsesDescSet1 ? pso->_vsUsedBufSlotMask : pso->_usedBufSlotMask);
++    const uint32_t fsReflBufMask = nm_v2_disable_bindless_skip()
++        ? 0xFFFFFFFFu : (pso->_fsUsesDescSet1 ? pso->_fsUsedBufSlotMask : pso->_usedBufSlotMask);
++    const BOOL vsZeroBindless = !vertexAddressTable &&
++        !nm_v2_disable_bindless_skip() && pso->_fsUsesDescSet1 &&
++        pso->_vsHasBindingReflection && pso->_vsHasReflectedSlotMask &&
++        !pso->_vsUsesArgbufSlots &&
++        (pso->_vsReflectedSlotMask[0] | pso->_vsReflectedSlotMask[1] |
++         pso->_vsReflectedSlotMask[2] | pso->_vsReflectedSlotMask[3]) == 0ULL &&
++        pso->_vsInlineSamplerCount == 0u && pso->_vsArgbufTpPtrCount == 0u;
++    const BOOL fsZeroBindless =
++        !nm_v2_disable_bindless_skip() && pso->_fsUsesDescSet1 &&
++        pso->_fsHasBindingReflection && pso->_fsHasReflectedSlotMask &&
++        !pso->_fsUsesArgbufSlots &&
++        (pso->_fsReflectedSlotMask[0] | pso->_fsReflectedSlotMask[1] |
++         pso->_fsReflectedSlotMask[2] | pso->_fsReflectedSlotMask[3]) == 0ULL &&
++        pso->_fsInlineSamplerCount == 0u && pso->_fsArgbufTpPtrCount == 0u &&
++        pso->_fsFbFetchMask == 0u;
++    const BOOL needVsBindless = !vsZeroBindless &&
++        (nm_v2_disable_bindless_skip() || enc->_vsBindlessDirty || !enc->_hasEmittedVsBindless || ((enc->_vsDirtyBufMask & vsReflBufMask) != 0u));
++    const BOOL needFsBindless = !fsZeroBindless &&
++        (nm_v2_disable_bindless_skip() || enc->_fsBindlessDirty || !enc->_hasEmittedFsBindless || ((enc->_fsDirtyBufMask & fsReflBufMask) != 0u));
++    return {vsReflBufMask, fsReflBufMask, vertexAddressTable, needVsBindless, needFsBindless};
++}
++
+ @implementation NMV2RenderCommandEncoder
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
+ - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
+@@ -35311,11 +35346,10 @@
+         bnd.stencil_back_ref = _stencilBackRef;
+     }
+
+-    const BOOL vertexAddressTable = _pipeline->_vertexFunction && _pipeline->_vertexFunction->_usesBufferVaTable;
+-    const uint32_t vsReflBufMask = (vertexAddressTable || nm_v2_disable_bindless_skip())
+-        ? 0xFFFFFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedBufSlotMask : _pipeline->_usedBufSlotMask);
+-    const uint32_t fsReflBufMask = nm_v2_disable_bindless_skip()
+-        ? 0xFFFFFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedBufSlotMask : _pipeline->_usedBufSlotMask);
++    const auto needs = nm_v2_draw_binding_needs(self);
++    const BOOL vertexAddressTable = needs.addressTable;
++    const uint32_t vsReflBufMask = needs.vertexMask;
++    const uint32_t fsReflBufMask = needs.fragmentMask;
+     const uint64_t vsReflTexLo = nm_v2_disable_bindless_skip()
+         ? ~0ULL : (_pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedTexSlotMaskLo : _pipeline->_usedTexSlotMaskLo);
+     const uint64_t vsReflTexHi = nm_v2_disable_bindless_skip()
+@@ -35328,25 +35362,8 @@
+         ? (uint16_t)0xFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedSampSlotMask : _pipeline->_usedSampSlotMask);
+     const uint16_t fsReflSampMask = nm_v2_disable_bindless_skip()
+         ? (uint16_t)0xFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedSampSlotMask : _pipeline->_usedSampSlotMask);
+-    const BOOL vsZeroBindless = !vertexAddressTable &&
+-        !nm_v2_disable_bindless_skip() && _pipeline->_fsUsesDescSet1 &&
+-        _pipeline->_vsHasBindingReflection && _pipeline->_vsHasReflectedSlotMask &&
+-        !_pipeline->_vsUsesArgbufSlots &&
+-        (_pipeline->_vsReflectedSlotMask[0] | _pipeline->_vsReflectedSlotMask[1] |
+-         _pipeline->_vsReflectedSlotMask[2] | _pipeline->_vsReflectedSlotMask[3]) == 0ULL &&
+-        _pipeline->_vsInlineSamplerCount == 0u && _pipeline->_vsArgbufTpPtrCount == 0u;
+-    const BOOL fsZeroBindless =
+-        !nm_v2_disable_bindless_skip() && _pipeline->_fsUsesDescSet1 &&
+-        _pipeline->_fsHasBindingReflection && _pipeline->_fsHasReflectedSlotMask &&
+-        !_pipeline->_fsUsesArgbufSlots &&
+-        (_pipeline->_fsReflectedSlotMask[0] | _pipeline->_fsReflectedSlotMask[1] |
+-         _pipeline->_fsReflectedSlotMask[2] | _pipeline->_fsReflectedSlotMask[3]) == 0ULL &&
+-        _pipeline->_fsInlineSamplerCount == 0u && _pipeline->_fsArgbufTpPtrCount == 0u &&
+-        _pipeline->_fsFbFetchMask == 0u;
+-    const BOOL needVsBindless = !vsZeroBindless &&
+-        (nm_v2_disable_bindless_skip() || _vsBindlessDirty || !_hasEmittedVsBindless || ((_vsDirtyBufMask & vsReflBufMask) != 0u));
+-    const BOOL needFsBindless = !fsZeroBindless &&
+-        (nm_v2_disable_bindless_skip() || _fsBindlessDirty || !_hasEmittedFsBindless || ((_fsDirtyBufMask & fsReflBufMask) != 0u));
++    const BOOL needVsBindless = needs.vertex;
++    const BOOL needFsBindless = needs.fragment;
+     BOOL preparedVsBindless = NO;
+     BOOL preparedFsBindless = NO;
+     if (needVsBindless || needFsBindless) {
+@@ -36359,5 +36376,37 @@
+ }
+
+ - (BOOL)_flushDrawState {
++    NM_CPUPROF_SCOPE(kNmProfDraw);
++    // Only the two indirect entry points use this wrapper. Each draw still
++    // validates offsets, records memory accesses, retains its buffers and
++    // appends its own operation. Avoid constructing an empty draw bundle.
++    static const bool disableReuse = [] {
++        for (const char *name : {"NATIVE_METAL_DISABLE_INDIRECT_STATE_REUSE",
++                                 "NATIVE_METAL_LOG_ALL_SUBMITS", "NM_V2_WS_SCISSOR_FBF_ELISION"}) {
++            const char *e = getenv(name);
++            if (e && *e && *e != '0') return true;
++        }
++        return false;
++    }();
++    __unsafe_unretained NMV2RenderPipelineState *pso = _pipeline;
++    if (!disableReuse && _hasDrawnInPass && !_ended && _slots && _cmdBuf && _cmdBuf->_batch &&
++        !_pendingIndexedDrawCount && pso && pso->_vsRes.token_id && pso->_fsRes.token_id &&
++        !_pipelineStateDirty && !_viewportScissorDirty && !_blendColorDirty &&
++        !_depthBiasDirty && !_depthStencilDirty && !pso->_fsFbFetchMask &&
++        (_fbDirtyMask & pso->_fsColorWriteMask) == pso->_fsColorWriteMask &&
++        !(_vsDirectUboDirtyBufMask & pso->_vsDirectUboRefBufMask) &&
++        !(_fsDirectUboDirtyBufMask & pso->_fsDirectUboRefBufMask) &&
++        (!pso->_vertexAttrCount || !pso->_vertexBindingCount ||
++         (!_vertexBuffersDirty && !(_vsDirtyVbSlotMask & pso->_vertexBindingSlotMask)))) {
++        const auto needs = nm_v2_draw_binding_needs(self);
++        if (!needs.vertex && !needs.fragment) {
++            // The unchanged scissor and PSO already contributed the same
++            // dirty rectangle. A newly published Tier 2 heap still needs
++            // the two graphics bindings, even with no dirty user slots.
++            if (_tier2HeapsBound) return YES;
++            __unsafe_unretained NMV2DeviceState *st = nm_v2_cb_device_state(_cmdBuf);
++            if (st && !st->_tier2HeapsReady.load(std::memory_order_acquire)) return YES;
++        }
++    }
+     return [self _flushDrawStateAndCommitDraw:nullptr];
+ }

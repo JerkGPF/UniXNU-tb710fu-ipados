@@ -1,0 +1,35 @@
+Subject: [TB710FU] Balance profiling scopes without touching TLS while disabled
+
+Origin-Commit: 6f5ec574cc196eb7627a6734f18fecd17dee6610
+Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2368,5 +2368,6 @@ struct NMV2CpuProfScope {
+     uint64_t tCpu;
+     bool armed;
+-    explicit inline NMV2CpuProfScope(uint32_t b) noexcept : bucket(b), tWall(0), tCpu(0), armed(false) {
++    bool entered;
++    explicit inline NMV2CpuProfScope(uint32_t b) noexcept : bucket(b), tWall(0), tCpu(0), armed(false), entered(false) {
+         if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+             if (gNmCpuProfDepth == 0u && pthread_equal(pthread_self(), gNmCpuProf.mainTid)) {
+@@ -2376,7 +2377,9 @@ struct NMV2CpuProfScope {
+             }
+             ++gNmCpuProfDepth;
++            entered = true;
+         }
+     }
+     inline ~NMV2CpuProfScope() noexcept {
++        if (__builtin_expect(!entered, 1)) return;
+         if (__builtin_expect(armed, 0)) {
+             const uint64_t eWall = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+@@ -2385,8 +2388,6 @@ struct NMV2CpuProfScope {
+             gNmCpuProf.wallNs[bucket].fetch_add(eWall - tWall, std::memory_order_relaxed);
+             gNmCpuProf.cpuNs[bucket].fetch_add(eCpu - tCpu, std::memory_order_relaxed);
+-            --gNmCpuProfDepth;
+-        } else if (__builtin_expect(gNmCpuProfDepth > 0u, 0)) {
+-            --gNmCpuProfDepth;
+         }
++        --gNmCpuProfDepth;
+     }
+ };

@@ -1,0 +1,32 @@
+Subject: [TB710FU] Record external vertex buffer reads together per draw
+
+Origin-Commit: 6f5ec574cc196eb7627a6734f18fecd17dee6610
+Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -35319,4 +35320,5 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         (_vertexBuffersDirty || ((_vsDirtyVbSlotMask & _pipeline->_vertexBindingSlotMask) != 0u));
+     if (needVertexBuffers && _pipeline->_vertexAttrCount > 0 && _pipeline->_vertexBindingCount > 0) {
++        _scratchPhysAcc.clear();
+         for (uint32_t i = 0; i < _pipeline->_vertexBindingCount; ++i) {
+             const uint32_t slot = _pipeline->_vertexBindingSlotMap[i];
+@@ -35354,9 +35356,5 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+             }
+             if (buf && buf->_physRange.byteExtent != 0ULL) {
+-                _scratchPhysAcc.clear();
+                 nm_v2_append_buffer_subrange_access(_scratchPhysAcc, buf, _slots->vertexOffsets[slot], _slots->vertexSizes[slot], NO);
+-                if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) {
+-                    return NO;
+-                }
+             }
+             vbBindings[i].token_id = res->token_id;
+@@ -35371,4 +35369,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+             vbSizes[i] = _slots->vertexSizes[slot];
+         }
++        if (!_scratchPhysAcc.empty() &&
++            ![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) {
++            return NO;
++        }
+         bnd.flags |= NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS;
+         bnd.vertex_bindings = vbBindings;

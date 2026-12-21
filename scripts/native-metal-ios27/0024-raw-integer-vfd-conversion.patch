@@ -1,0 +1,86 @@
+Subject: [TB710FU] Restrict VFD float override to raw integers and preserve it for binning
+
+Origin-Commit: c1328a7067386932d1452ba884db6ac2b820cfae
+Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -982,6 +982,22 @@
+         case MTLBlendOperationMin:             return NM_BLEND_OP_MIN;
+         case MTLBlendOperationMax:             return NM_BLEND_OP_MAX;
+         default:                               return NM_BLEND_OP_ADD;
++    }
++}
++
++// Only raw integer fetches need a conversion override. Normalized, half
++// and float formats already deliver floating-point values to the shader.
++static inline bool nm_v2_raw_vertex_integer(uint32_t format) {
++    switch (format) {
++        case NM_VTX_FMT_UCHAR: case NM_VTX_FMT_UCHAR2: case NM_VTX_FMT_UCHAR3: case NM_VTX_FMT_UCHAR4:
++        case NM_VTX_FMT_CHAR: case NM_VTX_FMT_CHAR2: case NM_VTX_FMT_CHAR3: case NM_VTX_FMT_CHAR4:
++        case NM_VTX_FMT_USHORT: case NM_VTX_FMT_USHORT2: case NM_VTX_FMT_USHORT3: case NM_VTX_FMT_USHORT4:
++        case NM_VTX_FMT_SHORT: case NM_VTX_FMT_SHORT2: case NM_VTX_FMT_SHORT3: case NM_VTX_FMT_SHORT4:
++        case NM_VTX_FMT_INT: case NM_VTX_FMT_INT2: case NM_VTX_FMT_INT3: case NM_VTX_FMT_INT4:
++        case NM_VTX_FMT_UINT: case NM_VTX_FMT_UINT2: case NM_VTX_FMT_UINT3: case NM_VTX_FMT_UINT4:
++            return true;
++        default:
++            return false;
+     }
+ }
+
+@@ -43573,18 +43589,6 @@
+                 }
+             }
+ #endif
+-            for (MTLAttribute *si in vsStageInputs) {
+-                if (si.attributeIndex == a) {
+-                    const MTLDataType dt = si.attributeType;
+-                    if ((dt >= MTLDataTypeFloat && dt <= MTLDataTypeFloat4) ||
+-                        (dt >= MTLDataTypeHalf && dt <= MTLDataTypeHalf4)) {
+-                        // Bit 12 tells VFD to convert integer MTLVertexFormat inputs
+-                        // (e.g. UShort2 -> float bone index) via VFD_FETCH_INSTR._float = 1.
+-                        attrDstRegid |= 0x1000u;
+-                    }
+-                    break;
+-                }
+-            }
+             if (attrCount >= kNMV2MaxVertexAttrs) {
+                 if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Layer 2 supports at most 16 active vertex attributes");
+                 return nil;
+@@ -43593,6 +43597,17 @@
+             if (vfmt == NM_VTX_FMT_NONE) {
+                 if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported MTLVertexFormat");
+                 return nil;
++            }
++            if (nm_v2_raw_vertex_integer(vfmt)) {
++                for (MTLAttribute *si in vsStageInputs) {
++                    if (si.attributeIndex != a) continue;
++                    const MTLDataType dt = si.attributeType;
++                    if ((dt >= MTLDataTypeFloat && dt <= MTLDataTypeFloat4) ||
++                        (dt >= MTLDataTypeHalf && dt <= MTLDataTypeHalf4)) {
++                        attrDstRegid |= 0x1000u;
++                    }
++                    break;
++                }
+             }
+             const NSUInteger bufIdx = ad.bufferIndex;
+             if (bufIdx >= kNMV2MaxComputeBufferSlots) {
+@@ -44615,7 +44630,7 @@
+                                         const uint32_t rId = bvr.inputs[k].regid & 0xFFu;
+                                         if (rId != 0xFCu) {
+                                             const uint32_t cmask = bvr.inputs[k].compmask & 0xFu;
+-                                            bReg = (uint16_t)(rId | (cmask << 8u));
++                                            bReg = (uint16_t)(rId | (cmask << 8u) | (parsedAttrs[ai].dst_regid & 0x1000u));
+                                             binActiveAttrs += 1u;
+                                         }
+                                         break;
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -3939,6 +3939,7 @@
+             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+         }
+         if (force_float) {
++            if (is_float) return NM_EMIT_ERR_INVALID_ARGUMENT;
+             is_float = true;
+         }
+         const bool instanced = pl.bindings[a.buffer_index].step_function != 0;

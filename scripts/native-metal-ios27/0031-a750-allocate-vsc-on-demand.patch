@@ -1,0 +1,165 @@
+Subject: [TB710FU] Avoid starting VSC for small direct color batches
+
+Origin-Commit: 54fcd515fa659f079f7a9073e7bd52dbbc5b5cfb
+Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
+
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -147,6 +147,7 @@
+ /* Allocation and static init must use the same cached concurrent-binning policy.
+  * Initialize only the size/state pages. Return zero on a missing/short mapping. */
+ uint32_t nm_pm4_a750_vsc_bo_bytes(void);
++int nm_pm4_a750_concurrent_binning_enabled(void);
+ int nm_pm4_a750_init_vsc(void *base, size_t bytes);
+
+ /* Free buffers owned by NmPm4SegmentedResult. Safe to call on zeroed structs. */
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -2933,6 +2933,10 @@
+
+ } // namespace nm::pm4
+
++extern "C" int nm_pm4_a750_concurrent_binning_enabled(void) {
++    return nm::pm4::a750_concurrent_bin_enabled() ? 1 : 0;
++}
++
+ extern "C" uint32_t nm_pm4_a750_vsc_bo_bytes(void) {
+     return nm::pm4::a750_concurrent_bin_enabled()
+         ? NM_A750_VSC_CB_MIN_BO_BYTES : NM_A750_VSC_SLOT_STRIDE;
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -16029,6 +16029,7 @@
+     const char *env = std::getenv("NM_A750_CONCURRENT_BIN");
+     const bool dual = env && *env && *env != '0';
+     const size_t expected = (dual ? 2u : 1u) * NM_A750_VSC_SLOT_STRIDE;
++    assert(bool(nm_pm4_a750_concurrent_binning_enabled()) == dual);
+     assert(nm_pm4_a750_vsc_bo_bytes() == expected);
+     std::vector<uint8_t> bytes(expected + 1u, 0x5au);
+     assert(!nm_pm4_a750_init_vsc(nullptr, expected));
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -820,6 +820,32 @@
+             .pass_descs
+             .iter()
+             .any(|d| d.depth_stencil_attachment.is_some())
++    }
++
++    /// A750 VSC needs >=4 draws, even after fusion. Presence of the BO
++    /// also affects LRZ and indirect pass selection. Keep those cases
++    /// and large command buffers on the existing allocation path.
++    #[inline]
++    pub fn a750_may_need_vsc(&self) -> bool {
++        if self.ops.len() > 64 || !self.pass_separate_stencil.is_empty() || self.has_depth_pass() {
++            return true;
++        }
++        let mut draws = 0;
++        for op in &self.ops {
++            match op {
++                PlannedOp::BeginPass { desc: None, .. }
++                | PlannedOp::DrawPrimitivesIndirect { .. }
++                | PlannedOp::DrawIndexedPrimitivesIndirect { .. } => return true,
++                PlannedOp::DrawPrimitives { .. } | PlannedOp::DrawIndexedPrimitives { .. } => {
++                    draws += 1;
++                    if draws >= 4 {
++                        return true;
++                    }
++                }
++                _ => {}
++            }
++        }
++        false
+     }
+
+     /// Collect unique `SetGraphicsBindless` descriptor-pool BO tokens referenced by this plan
+@@ -12188,6 +12214,56 @@
+     }
+
+     #[test]
++    fn a750_vsc_demand_accounts_for_fusion_rollback_and_reuse() {
++        let (_, t) = setup();
++        let color = [RenderPassAttachment {
++            texture: t.rt, resolve_texture: None, load_action: LoadAction::Clear,
++            store_action: StoreAction::Store, clear_value: [0; 4],
++        }];
++        let begin = |p: &mut CommandPlan| {
++            p.begin_render_pass_from_parts(&color, None, 256, 256, 1, RenderMode::Gmem, 0, 0, false, 0).unwrap();
++        };
++        let draw = |p: &mut CommandPlan| {
++            p.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
++        };
++        let mut p = new_plan();
++        begin(&mut p);
++        assert!(!p.a750_may_need_vsc());
++        draw(&mut p);
++        p.end_render_pass().unwrap();
++        begin(&mut p);
++        draw(&mut p);
++        p.draw_indexed_primitives(PrimitiveType::TriangleList, t.vb, 0, IndexType::UInt16, 3, 1, 0, 0).unwrap();
++        assert!(!p.a750_may_need_vsc());
++        let aborted: Result<(), ()> = p.run_transactional(|plan| {
++            draw(plan);
++            assert!(plan.a750_may_need_vsc());
++            Err(())
++        });
++        assert!(aborted.is_err());
++        assert!(!p.a750_may_need_vsc());
++        draw(&mut p);
++        p.end_render_pass().unwrap();
++        assert!(p.a750_may_need_vsc());
++        p.reset_for_reuse(8, BackendKind::XnuAdreno, 0, batch_flags::ALLOW_GMEM_BINNING);
++        begin(&mut p);
++        assert!(!p.a750_may_need_vsc());
++        p.draw_primitives_indirect(PrimitiveType::TriangleList, t.vb, 0, 1, 16).unwrap();
++        assert!(p.a750_may_need_vsc());
++
++        let mut depth = new_plan();
++        depth.begin_render_pass_from_parts(&[], Some(color[0]), 256, 256, 1, RenderMode::Gmem, 0, 0, false, 0).unwrap();
++        assert!(depth.a750_may_need_vsc());
++        let mut unknown = new_plan();
++        unknown.begin_render_pass(false).unwrap();
++        assert!(unknown.a750_may_need_vsc());
++        let mut large = new_plan();
++        begin(&mut large);
++        for _ in 0..64 { large.set_blend_color([0.0; 4]).unwrap(); }
++        assert!(large.a750_may_need_vsc());
++    }
++
++    #[test]
+     fn planned_op_is_a_small_copy_record() {
+         fn assert_copy<T: Copy>() {}
+         assert_copy::<PlannedOp>();
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -233,6 +233,7 @@
+     ) -> i32;
+     fn nm_pm4_a740_release_borrowed();
+     fn nm_pm4_a750_vsc_bo_bytes() -> u32;
++    fn nm_pm4_a750_concurrent_binning_enabled() -> i32;
+     fn nm_pm4_a750_init_vsc(base: *mut u8, bytes: usize) -> i32;
+     fn nm_pm4_a740_take_last_failure(
+         site_out: *mut core::ffi::c_char,
+@@ -10351,16 +10352,22 @@
+                         || taken_plan.pass_count() > 0,
+                         |p| p.telemetry.sysmem_pass_count > 0 || p.telemetry.gmem_pass_count > 0,
+                     );
++                    // Both preparation paths still own the complete recorded plan here.
++                    // Reuse a valid allocation with its original pins, but do not extend
++                    // its idle deadline for work that cannot use the visibility streams.
++                    let wants_vsc = has_rp && (!is_a750
++                        || taken_plan.a750_may_need_vsc()
++                        || unsafe { nm_pm4_a750_concurrent_binning_enabled() != 0 });
+                     let need_vsc_alloc = match g.vsc_bo {
+                         Some((saved_gen, _, va, sz)) if saved_gen == as_gen && va != 0 && sz > 0 => {
+-                            if has_rp {
++                            if wants_vsc {
+                                 g.vsc_last_used = Some(std::time::Instant::now());
+                             }
+                             vsc_va = va;
+                             vsc_bytes = sz;
+                             false
+                         }
+-                        _ => has_rp,
++                        _ => wants_vsc,
+                     };
+                     if need_vsc_alloc {
+                         if let Some((_, old_tok, _, _)) = g.vsc_bo.take() {

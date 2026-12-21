@@ -1,0 +1,367 @@
+Subject: [TB710FU] Port depth views, optional vertex bindings and AIR half precision to NativeMetal main
+
+Origin-Commit: 86c642bdc409443bb7c28ef3485efc1d8ce15462 (TB710FU 0011, 0012, 0013 and 0020)
+Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -3036,7 +3036,7 @@
+
+     bool can_materialize_buffer_va(const PointerRef &p) const {
+         if (p.kind == PtrKind::GlobalAddr) return true;
+-        if (entry_.stage == AirStage::Compute &&
++        if ((entry_.stage == AirStage::Compute || entry_.stage == AirStage::Vertex) &&
+             (p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
+              p.kind == PtrKind::ArgumentBuffer) &&
+             p.metal_index < 31u) {
+@@ -3049,7 +3049,7 @@
+         if (p.kind == PtrKind::GlobalAddr) {
+             return effective_global_va(p);
+         }
+-        if (entry_.stage == AirStage::Compute &&
++        if ((entry_.stage == AirStage::Compute || entry_.stage == AirStage::Vertex) &&
+             (p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
+              p.kind == PtrKind::ArgumentBuffer) &&
+             p.metal_index < 31u) {
+@@ -6211,6 +6214,31 @@
+                 return true;
+             }
+             case 11: // BitCast
++                // AIR bitcasts preserve the storage width, even when half
++                // arithmetic uses float SSA. Round before packing, and only
++                // promote after unpacking the destination half lanes.
++                if (!opts_.allow_fp16) {
++                    auto half_type = [&](uint32_t id) {
++                        if (id >= cur_mod_->types.size()) return false;
++                        const auto &t = cur_mod_->types[id];
++                        if (t.kind != TypeKind::Vector) return t.kind == TypeKind::Half;
++                        return t.elem_type < cur_mod_->types.size() &&
++                               cur_mod_->types[t.elem_type].kind == TypeKind::Half;
++                    };
++                    const bool from_half = half_type(src.type_id);
++                    const bool to_half = half_type(dst_tid);
++                    if (from_half || to_half) {
++                        const unsigned from_bits = from_half ? 16u : sbs;
++                        const unsigned to_bits = to_half ? 16u : dbs;
++                        if (s->num_components * from_bits != dnc * to_bits ||
++                            (from_half && sbs != 32 && sbs != 16))
++                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "invalid half bitcast width");
++                        if (from_half && sbs == 32) s = nir_f2f16(&b_, s);
++                        if (from_bits != to_bits) s = nir_bitcast_vector(&b_, s, to_bits);
++                        out.ssa = to_half ? nir_f2f32(&b_, s) : s;
++                        return true;
++                    }
++                }
+                 if (s->num_components == dnc && sbs == dbs) {
+                     out.ssa = s;
+                     return true;
+@@ -6218,11 +6246,6 @@
+                 if (s->num_components * sbs == dnc * dbs) {
+                     out.ssa = nir_bitcast_vector(&b_, s, dbs);
+                     return true;
+-                }
+-                // Handle promoted half bitcast (e.g. half <-> i16 when allow_fp16=false)
+-                if (!opts_.allow_fp16 && s->num_components == dnc) {
+-                    if (sbs == 32 && dbs == 16) { out.ssa = nir_f2f16(&b_, s); return true; }
+-                    if (sbs == 16 && dbs == 32) { out.ssa = nir_f2f32(&b_, s); return true; }
+                 }
+                 return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "mismatched bitcast width");
+             default:
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -68,22 +68,22 @@
+ }
+
+ constexpr const char *kRevisionV34AliasRtPre =
+-    "air-to-nir-v34t2c-a750r3-up67-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v34t2c-a750r3-up67-tb710fu-v2-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionV34NoAliasRtPre =
+-    "air-to-nir-v34t2c-a750r3-up67-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v34t2c-a750r3-up67-tb710fu-v2-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionV34AliasRtNoPre =
+-    "air-to-nir-v34t2c-a750r3-up67-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v34t2c-a750r3-up67-tb710fu-v2-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionV34NoAliasRtNoPre =
+-    "air-to-nir-v34t2c-a750r3-up67-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v34t2c-a750r3-up67-tb710fu-v2-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ constexpr const char *kRevisionAliasRtPre =
+-    "air-to-nir-v39-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v39-a750r3-up67-tb710fu-v2-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionNoAliasRtPre =
+-    "air-to-nir-v39-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v39-a750r3-up67-tb710fu-v2-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionAliasRtNoPre =
+-    "air-to-nir-v39-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v39-a750r3-up67-tb710fu-v2-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionNoAliasRtNoPre =
+-    "air-to-nir-v39-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v39-a750r3-up67-tb710fu-v2-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+@@ -659,7 +659,10 @@
+         const size_t pos = base.find("-a750r3");
+         return (pos != std::string::npos) ? (tag + base.substr(pos)) : (tag + "-" + base);
+     }();
+-    return sRev.c_str();
++    // Keep per-process FP16 overrides out of the normal board cache.
++    static const std::string sForcedRev = sRev + "-force16";
++    const char *force = std::getenv("NM_AIR_FORCE_FP16");
++    return (force && *force && *force != '0') ? sForcedRev.c_str() : sRev.c_str();
+ }
+
+ uint32_t nm_air_compiler_chip_id(const NmAirCompiler *compiler) {
+@@ -2620,6 +2623,50 @@
+     void *ir3_handle = nullptr;
+     void *ir3_safe_handle = nullptr;
+ #endif
++    // Adreno A750 FP16 ALU flushes subnormals (< 2^-14 ~= 6.1e-5) to +0.0 (FTZ),
++    // whereas Apple Silicon preserves IEEE-754 FP16 subnormals. Shaders that use
++    // tiny FP16 constants (e.g. WeatherUI droplets_fragment's half(0.0001) * half(0.04))
++    // underflow (inner - outer) to +0.0, turning rcp(inner - outer) into +Inf and
++    // saturate((d - outer) / (inner - outer)) into 1.0 across entire grid cells.
++    // Promote such shaders to FP32 while keeping all normal shaders on native FP16.
++    if (lopts.allow_fp16) {
++        const char *force_fp16 = std::getenv("NM_AIR_FORCE_FP16");
++        const bool force = force_fp16 && force_fp16[0] != '\0' && force_fp16[0] != '0';
++        if (!force) {
++            auto is_near_subnormal_f16 = [](uint64_t raw) -> bool {
++                const uint16_t mag = static_cast<uint16_t>(raw & 0x7FFFu);
++                return mag != 0u && mag < 0x1000u; // 0 < |x| < 2^-10 (~0.000977)
++            };
++            auto scan_consts = [&](const std::vector<nm::air::AirConstant> &cs) -> bool {
++                for (const auto &c : cs) {
++                    if (c.type_id >= mod.types.size()) continue;
++                    const auto &ty = mod.types[c.type_id];
++                    if (c.kind == nm::air::ValueKind::ConstFloat &&
++                        ty.kind == nm::air::TypeKind::Half) {
++                        if (is_near_subnormal_f16(c.int_val)) return true;
++                    } else if (c.kind == nm::air::ValueKind::ConstDataSeq &&
++                               ty.elem_type < mod.types.size() &&
++                               mod.types[ty.elem_type].kind == nm::air::TypeKind::Half) {
++                        for (uint64_t elem : c.data) {
++                            if (is_near_subnormal_f16(elem)) return true;
++                        }
++                    }
++                }
++                return false;
++            };
++            bool has_tiny_f16 = scan_consts(mod.constants);
++            for (const auto &fn : mod.functions) {
++                if (has_tiny_f16) break;
++                if (scan_consts(fn.local_constants)) {
++                    has_tiny_f16 = true;
++                }
++            }
++            if (has_tiny_f16) {
++                lopts.allow_fp16 = false;
++            }
++        }
++    }
++
+     nm::air::LoweringResult res = nm::air::compile_air_entry_to_ir3(
+         ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -15726,9 +15726,20 @@
+         } else {
+             viewBytes = (uint64_t)sliceRange.length * (uint64_t)_mipLayout.layer_size_bytes - targetLvlOff;
+         }
++        if (isX32Stencil8View || isD32PlaneView) {
++            if (levelRange.length != 1 || sliceRange.length != 1) return nil;
++            NmA740Tiled63Layout depth{}, stencil{};
++            if (nm_a740_compute_tiled63_layout(viewW, viewH, NM_FMT_DEPTH32_FLOAT, 1, 1, &depth) != NM_EMIT_OK ||
++                nm_a740_compute_tiled63_layout(viewW, viewH, NM_FMT_STENCIL8, 1, 1, &stencil) != NM_EMIT_OK) return nil;
++            if (isX32Stencil8View) viewOffset += depth.layer_size;
++            viewBytes = isX32Stencil8View ? stencil.layer_size : depth.layer_size;
++            hwStride = isX32Stencil8View ? stencil.pixel_pitch : depth.pixel_pitch;
++        } else {
++            hwStride = _mipLayout.level_pitch[absBaseLevel];
++        }
++        if (viewOffset >= parentRes.size_bytes || viewBytes > parentRes.size_bytes - viewOffset) return nil;
+         hwW = (uint32_t)viewW;
+         hwH = (uint32_t)viewH;
+-        hwStride = _mipLayout.level_pitch[absBaseLevel];
+         hwMips = (uint32_t)levelRange.length;
+         minLod = 0.0f;
+     } else if (levelRange.location != 0 || sliceRange.location != 0) {
+@@ -16524,6 +16535,38 @@
+         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+     }();
+     return sEnabled;
++}
++
++// Keep heap sizing, allocation and level views on exactly the same TILE6_3 layout.
++static bool nm_v2_depth_chain(MTLTextureDescriptor *desc, uint16_t fmt, NSUInteger samples,
++                              NSUInteger layers, NSUInteger levels, NmA740Tiled63Layout &first,
++                              NmV2LinearMipLayout &chain) {
++    if (!levels || levels > 15 || !layers || layers > 2048 || desc.width > 16384 || desc.height > 16384 ||
++        (levels > 1 && samples != 1)) return false;
++    if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++                                       (uint32_t)samples, (uint32_t)layers, &first) != NM_EMIT_OK) return false;
++    if (levels == 1) return true;
++    chain.width0 = (uint32_t)desc.width;
++    chain.height0 = (uint32_t)desc.height;
++    chain.mip_levels = (uint32_t)levels;
++    chain.array_layers = (uint32_t)layers;
++    chain.cpp = first.cpp;
++    chain.pitchalign_shift = first.pitchalign_rel + 6u;
++    uint64_t bytes = 0;
++    for (NSUInteger i = 0; i < levels; ++i) {
++        const uint32_t w = chain.width0 >> i, h = chain.height0 >> i;
++        if (!w && !h) return false;
++        NmA740Tiled63Layout level{};
++        if (nm_a740_compute_tiled63_layout(w ? w : 1u, h ? h : 1u, fmt, 1u, 1u, &level) != NM_EMIT_OK ||
++            bytes > UINT32_MAX - level.layer_size) return false;
++        chain.level_offset[i] = (uint32_t)bytes;
++        chain.level_pitch[i] = level.pixel_pitch;
++        chain.level_size[i] = level.layer_size;
++        bytes += level.layer_size;
++    }
++    first.layer_size = chain.layer_size_bytes = (uint32_t)bytes;
++    first.total_bo_bytes = chain.total_bo_bytes = bytes * layers;
++    return true;
+ }
+
+ // Shared heap color texture layout decision used identically by both
+@@ -16858,7 +16901,7 @@
+             return nil;
+         }
+     } else if (isDepthStencil) {
+-        if (mips > 1 || is3D) return nil;
++        if (is3D) return nil;
+         const uint16_t heapDepthLayout =
+             nm_v2_heap_depth_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId);
+         if (heapDepthLayout == NM_LAYOUT_UBWC_4) {
+@@ -16888,10 +16931,8 @@
+             }
+         } else {
+             NmA740Tiled63Layout tiled{};
+-            if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                               (uint32_t)sampleCount, (uint32_t)slices, &tiled) != NM_EMIT_OK) {
+-                return nil;
+-            }
++            if (!nm_v2_depth_chain(desc, fmt, sampleCount, slices, mips, tiled, mipLayout)) return nil;
++            hasMip = mips > 1;
+             layout = NM_LAYOUT_TILED_6_3;
+             pitch = tiled.pixel_pitch;
+             layerSizeBytes = tiled.layer_size;
+@@ -34540,7 +34585,8 @@
+         bnd.stencil_back_ref = _stencilBackRef;
+     }
+
+-    const uint32_t vsReflBufMask = nm_v2_disable_bindless_skip()
++    const BOOL vertexAddressTable = _pipeline->_vertexFunction && _pipeline->_vertexFunction->_usesBufferVaTable;
++    const uint32_t vsReflBufMask = (vertexAddressTable || nm_v2_disable_bindless_skip())
+         ? 0xFFFFFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedBufSlotMask : _pipeline->_usedBufSlotMask);
+     const uint32_t fsReflBufMask = nm_v2_disable_bindless_skip()
+         ? 0xFFFFFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedBufSlotMask : _pipeline->_usedBufSlotMask);
+@@ -34556,7 +34602,7 @@
+         ? (uint16_t)0xFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedSampSlotMask : _pipeline->_usedSampSlotMask);
+     const uint16_t fsReflSampMask = nm_v2_disable_bindless_skip()
+         ? (uint16_t)0xFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedSampSlotMask : _pipeline->_usedSampSlotMask);
+-    const BOOL vsZeroBindless =
++    const BOOL vsZeroBindless = !vertexAddressTable &&
+         !nm_v2_disable_bindless_skip() && _pipeline->_fsUsesDescSet1 &&
+         _pipeline->_vsHasBindingReflection && _pipeline->_vsHasReflectedSlotMask &&
+         !_pipeline->_vsUsesArgbufSlots &&
+@@ -34621,6 +34667,9 @@
+             // whatever the arena packed next (usually the next draw's descriptors). Cover every slot the
+             // shader's reflection names, bound or not, so an unbound one reads the zeroed slice instead.
+             uint32_t maxSlot = reflectedMaxSlot;
++            const bool vertexVA = bindlessSlot == 0u && vertexAddressTable;
++            uint64_t vertexAddresses[32] = {};
++            if (vertexVA) maxSlot = std::max(maxSlot, (uint32_t)NM_A740_SLOT_BUF_VA_TABLE);
+             const BOOL gfxUseDirectBufFilter = (hasRefl && !usesArgbuf && !nm_v2_disable_bindless_skip());
+             const uint32_t packBufMaskForMax = gfxUseDirectBufFilter ? (activeBufMask & directBindlessBufMask) : activeBufMask;
+             if (packBufMaskForMax != 0u) {
+@@ -34827,6 +34876,7 @@
+                         chosenResVal = chosenTbuf->_res;
+                         va = chosenTbuf->_res.gpu_va + chosenOff;
+                     }
++                    if (vertexVA && slot < 31u) vertexAddresses[slot] = va;
+                     const BOOL packBufSlot =
+                         !gfxUseDirectBufFilter ||
+                         (((directBindlessBufMask >> slot) & 1u) != 0u);
+@@ -34855,6 +34905,19 @@
+                         pushRef(chosenResVal, slotIsWrite);
+                     }
+                 }
++            }
++            if (vertexVA) {
++                NMV2TransientBO *table = nm_v2_alloc_pooled_staging_bo(
++                    _cmdBuf->_device, vertexAddresses, sizeof(vertexAddresses), sizeof(vertexAddresses), YES);
++                if (!table || !table->_res.token_id || !table->_res.gpu_va ||
++                    nm_a740_pack_ubo_descriptor(table->_res.gpu_va, sizeof(vertexAddresses),
++                                                slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {
++                    [self _recordError:NM_V2_ERR_BACKEND message:@"vertex buffer address table allocation or packing failed"];
++                    return NO;
++                }
++                nm_v2_cb_retain_fast(_cmdBuf, table);
++                markWritten(NM_A740_SLOT_BUF_VA_TABLE);
++                pushRef(table->_res, 0u);
+             }
+             auto processTexSlot = [&](uint32_t t) -> BOOL {
+                 __unsafe_unretained NMV2Texture *tex =
+@@ -38564,16 +38627,10 @@
+     }
+
+     if (isDepthStencil) {
+-        // D1-P0.3: Tiled 6_3 depth/stencil mip pyramids are not yet implemented; reject mips > 1 honestly.
+-        if (mips > 1 || is3D) {
+-            nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_depth_mips_unsupported", desc, fmt, 0);
+-            return nil;
+-        }
+         NmA740Tiled63Layout tiled{};
+-        const NmEmitStatus tst = nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                                                (uint32_t)sampleCount, (uint32_t)layers, &tiled);
+-        if (tst != NM_EMIT_OK) {
+-            nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_layout_err", desc, fmt, (int32_t)tst);
++        NmV2LinearMipLayout depthChain{};
++        if (is3D || !nm_v2_depth_chain(desc, fmt, sampleCount, layers, mips, tiled, depthChain)) {
++            nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_layout_err", desc, fmt, 0);
+             return nil;
+         }
+         NmV2ResourceInfo info{};
+@@ -38647,6 +38704,8 @@
+         tex->_res = info;
+         tex->_desc = [desc copy];
+         tex->_bytesPerRow = tiled.pixel_pitch;
++        tex->_hasMipLayout = mips > 1;
++        tex->_mipLayout = depthChain;
+         tex->_bytesPerImage = (NSUInteger)tiled.layer_size;
+         tex->_layerSizeBytes = tiled.layer_size;
+         tex->_bufferOffset = 0;
+@@ -40302,7 +40361,7 @@
+         return MTLSizeAndAlign{ 0, 4096u };
+     }
+     if (isDepthStencil) {
+-        if (mips > 1 || is3D) return MTLSizeAndAlign{ 0, 4096u };
++        if (is3D) return MTLSizeAndAlign{ 0, 4096u };
+         const uint16_t heapDepthLayout =
+             nm_v2_heap_depth_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId);
+         if (heapDepthLayout == NM_LAYOUT_UBWC_4) {
+@@ -40313,8 +40372,8 @@
+             }
+         }
+         NmA740Tiled63Layout tiled{};
+-        if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                           (uint32_t)sampleCount, (uint32_t)slices, &tiled) == NM_EMIT_OK) {
++        NmV2LinearMipLayout chain{};
++        if (nm_v2_depth_chain(desc, fmt, sampleCount, slices, mips, tiled, chain)) {
+             return MTLSizeAndAlign{ (NSUInteger)tiled.total_bo_bytes, 4096u };
+         }
+         return MTLSizeAndAlign{ 0, 4096u };
+@@ -41747,7 +41806,9 @@
+         }
+         const BOOL serviceUnavailable =
+             (failure && [failure containsString:@"codegen service unavailable"]);
+-        if (!serviceUnavailable) {
++        // System CoreImage kernels may require the out-of-process compiler.
++        const BOOL wantsCiHeader = [source containsString:@"CIKernelMetalLib.h"];
++        if (!serviceUnavailable && !wantsCiHeader) {
+             nm_v2_oslog_err("newLibraryWithSource failed (in-process MTLCompiler): %.240s",
+                             failure.UTF8String ?: "unknown");
+             if (error) {

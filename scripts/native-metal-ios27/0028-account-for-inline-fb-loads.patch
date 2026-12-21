@@ -1,0 +1,69 @@
+Subject: [TB710FU] Size inline framebuffer loads consistently with packet emission
+
+Origin-Commit: cde8596ce58331cbe1a60ba5de247e6a325f477c
+Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
+
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -5747,6 +5747,16 @@
+                         }();
+                         // Account for the per-tile OPT-NM1 flush + SB6_FS_TEX load(s) and the 64B-aligned
+                         // descriptor block in the IB2 tail.
++                        // CP_LOAD_STATE6_FRAG (4), TEXMEMOBJ_BASE (3), TSIZE (2).
++                        constexpr uint32_t kInlineFbWords = 4u + 3u + 2u;
++                        constexpr auto inline_fb_size = [](uint64_t body, uint64_t loads) {
++                            return body + loads * kInlineFbWords;
++                        };
++                        static_assert(inline_fb_size(0xFFFFFu - 18u, 2u) == 0xFFFFFu);
++                        static_assert(inline_fb_size(0xFFFFFu - 17u, 2u) > 0xFFFFFu);
++                        auto merged_fb_words = [&]() {
++                            return inline_fb_size(body_batch.words.size(), body_fb_load_offsets.size());
++                        };
+                         auto add_gmem_fb_fetch_budget = [&](GmemBudget &b, uint64_t fb_desc_dw) {
+                             const uint64_t tiles = static_cast<uint64_t>(gmem_active_tiles);
+                             if (body_fb_load_offsets.empty()) {
+@@ -5755,13 +5765,9 @@
+                                 b.ib1_words += tiles * 24ULL;
+                                 b.ib2_words = ((b.ib2_words + 15ULL) & ~15ULL) + fb_desc_dw;
+                             } else if (!sDisableInlineIb2FbLoad && b.use_ib2 &&
+-                                       static_cast<uint64_t>(body_batch.words.size()) +
+-                                           static_cast<uint64_t>(body_fb_load_offsets.size()) * 4ULL <= 0xFFFFFu) {
+-                                // Zero-split inline IB2 FB-load: splice 4-dw CP_LOAD_STATE6_FRAG(SB6_FS_TEX)
+-                                // directly into the single body IB2 block (1 IB2 call/tile instead of N+1).
+-                                const uint64_t merged_dw =
+-                                    static_cast<uint64_t>(body_batch.words.size()) +
+-                                    static_cast<uint64_t>(body_fb_load_offsets.size()) * 4ULL;
++                                       merged_fb_words() <= 0xFFFFFu) {
++                                // Inline the complete load sequence for one IB2 call per tile.
++                                const uint64_t merged_dw = merged_fb_words();
+                                 b.ib1_words += tiles * 8ULL;
+                                 b.ib2_words = ((merged_dw + 15ULL) & ~15ULL) + fb_desc_dw + 16ULL;
+                             } else {
+@@ -6500,8 +6506,7 @@
+                                 !sDisableInlineIb2FbLoad &&
+                                 has_body_fb_loads &&
+                                 gmem_budget.use_ib2 &&
+-                                (static_cast<uint64_t>(body_batch.words.size()) +
+-                                     static_cast<uint64_t>(body_fb_load_offsets.size()) * 9ULL <= 0xFFFFFu);
++                                merged_fb_words() <= 0xFFFFFu;
+                             const bool split_body_for_fb_load =
+                                 has_body_fb_loads && !inline_ib2_fb_load;
+                             // v273: When subpass 0 has ZERO framebuffer-fetch draws and an explicit
+@@ -6626,7 +6631,7 @@
+                                 //   [4..6] PKT4(REG_A6XX_SP_PS_TEXMEMOBJ_BASE, va_lo, va_hi)
+                                 //   [7..8] PKT4(REG_A6XX_SP_PS_TSIZE, num_tex)
+                                 std::vector<uint32_t> merged_body;
+-                                merged_body.reserve(body_word_count + body_fb_load_offsets.size() * 9u);
++                                merged_body.reserve(merged_fb_words());
+                                 inline_fb_va_word_indices.reserve(body_fb_load_offsets.size() * 2u);
+                                 const uint32_t load_pkt7_hdr =
+                                     pm4_pkt7_hdr(static_cast<uint8_t>(CP_LOAD_STATE6_FRAG), 3u);
+@@ -6668,7 +6673,7 @@
+                                     merged_body.push_back(0u);
+                                     merged_body.push_back(tsize_pkt4_hdr);
+                                     merged_body.push_back(tsize_val);
+-                                    shift += 9u;
++                                    shift += kInlineFbWords;
+                                     cursor = off;
+                                 }
+                                 if (cursor < body_word_count) {

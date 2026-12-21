@@ -21,6 +21,9 @@ extern "C" void tb710fu_otg_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuOtg.
 extern "C" void tb710fu_otg_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_audio_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuAudioService.cpp") __attribute__((weak_import));
 extern "C" void tb710fu_audio_start(void) __attribute__((weak_import));
+extern "C" int tb710fu_iris_validate_boot_firmware(void) __attribute__((weak_import));
+extern "C" void tb710fu_iris_preload_addon_firmware(void) __attribute__((weak_import));
+extern "C" void tb710fu_iris33_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_wifi_probe(void) __attribute__((weak_import));
 extern "C" void tb710fu_bluetooth_probe(void) __attribute__((weak_import));
 extern "C" void native_legacy_shell_report(void) __attribute__((weak_import));
@@ -237,6 +240,15 @@ extern "C" void native_tb710fu_ipados_services_start(void)
     if (tb710fu_audio_start) {
         tb710fu_audio_start();
     }
+    if (tb710fu_iris_validate_boot_firmware) {
+        (void)tb710fu_iris_validate_boot_firmware();
+    }
+    if (tb710fu_iris_preload_addon_firmware) {
+        tb710fu_iris_preload_addon_firmware();
+    }
+    if (tb710fu_iris33_start) {
+        tb710fu_iris33_start();
+    }
     if (tb710fu_battery_start) {
         tb710fu_battery_start();
     }
@@ -249,12 +261,13 @@ extern "C" void native_tb710fu_ipados_services_start(void)
     if (tb710fu_otg_start) {
         tb710fu_otg_start();
     }
-    printf("TB710FU iPadOS Services: started (cpufreq=%d adsp=%d battery=%d input=%d sensors=%d otg=%d audio=%d wifi=%d bt=%d a750=%d)\n",
+    printf("TB710FU iPadOS Services: started (cpufreq=%d adsp=%d battery=%d input=%d sensors=%d otg=%d audio=%d wifi=%d bt=%d a750=%d iris=%d)\n",
            tb710fu_cpufreq_start ? 1 : 0, tb710fu_adsp_probe ? 1 : 0,
            tb710fu_battery_start ? 1 : 0, tb710fu_input_start ? 1 : 0,
            tb710fu_sensors_start ? 1 : 0, tb710fu_otg_start ? 1 : 0,
            tb710fu_audio_start ? 1 : 0, tb710fu_wifi_probe ? 1 : 0,
-           tb710fu_bluetooth_probe ? 1 : 0, tb710fu_a750_prepare_firmware ? 1 : 0);
+           tb710fu_bluetooth_probe ? 1 : 0, tb710fu_a750_prepare_firmware ? 1 : 0,
+           tb710fu_iris33_start ? 1 : 0);
 }
 
 /* ---------------------------------------------------------------------------

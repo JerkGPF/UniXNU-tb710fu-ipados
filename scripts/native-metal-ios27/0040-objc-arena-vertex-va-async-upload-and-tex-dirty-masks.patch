@@ -1,0 +1,227 @@
+Subject: [TB710FU] Use arena vertex VA table and per-slot tex/sampler dirty masks
+
+Origin-Commit: 3407bd22257867df96fc458134bbed5467fa0ba9
+Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -12245,6 +12245,12 @@
+     uint64_t _fsTexMaskHi;
+     uint16_t _vsSampMask;
+     uint16_t _fsSampMask;
++    uint64_t _vsDirtyTexMaskLo;
++    uint64_t _vsDirtyTexMaskHi;
++    uint64_t _fsDirtyTexMaskLo;
++    uint64_t _fsDirtyTexMaskHi;
++    uint16_t _vsDirtySampMask;
++    uint16_t _fsDirtySampMask;
+     BOOL _primitiveRestartEnabled;
+     BOOL _hasCustomPrimitiveRestartIndex;
+     uint32_t _primitiveRestartIndex;
+@@ -28941,6 +28947,12 @@
+     enc->_vsDirtyVbSlotMask = 0u;
+     enc->_fsDirtyBufMask = 0u;
+     enc->_fsDirectUboDirtyBufMask = 0u;
++    enc->_vsDirtyTexMaskLo = 0ULL;
++    enc->_vsDirtyTexMaskHi = 0ULL;
++    enc->_fsDirtyTexMaskLo = 0ULL;
++    enc->_fsDirtyTexMaskHi = 0ULL;
++    enc->_vsDirtySampMask = 0u;
++    enc->_fsDirtySampMask = 0u;
+     // Metal Spec Section 5.6.3: Primitive restart is enabled by default for all indexed draws
+     // (0xFFFF for UInt16, 0xFFFFFFFF for UInt32), overridable via private SPI below.
+     enc->_primitiveRestartEnabled = YES;
+@@ -33945,10 +33966,30 @@
+          pso->_fsReflectedSlotMask[2] | pso->_fsReflectedSlotMask[3]) == 0ULL &&
+         pso->_fsInlineSamplerCount == 0u && pso->_fsArgbufTpPtrCount == 0u &&
+         pso->_fsFbFetchMask == 0u;
++    const uint64_t vsReflTexLo = nm_v2_disable_bindless_skip()
++        ? ~0ULL : (pso->_fsUsesDescSet1 ? pso->_vsUsedTexSlotMaskLo : pso->_usedTexSlotMaskLo);
++    const uint64_t vsReflTexHi = nm_v2_disable_bindless_skip()
++        ? ~0ULL : (pso->_fsUsesDescSet1 ? pso->_vsUsedTexSlotMaskHi : pso->_usedTexSlotMaskHi);
++    const uint64_t fsReflTexLo = nm_v2_disable_bindless_skip()
++        ? ~0ULL : (pso->_fsUsesDescSet1 ? pso->_fsUsedTexSlotMaskLo : pso->_usedTexSlotMaskLo);
++    const uint64_t fsReflTexHi = nm_v2_disable_bindless_skip()
++        ? ~0ULL : (pso->_fsUsesDescSet1 ? pso->_fsUsedTexSlotMaskHi : pso->_usedTexSlotMaskHi);
++    const uint16_t vsReflSampMask = nm_v2_disable_bindless_skip()
++        ? (uint16_t)0xFFFFu : (pso->_fsUsesDescSet1 ? pso->_vsUsedSampSlotMask : pso->_usedSampSlotMask);
++    const uint16_t fsReflSampMask = nm_v2_disable_bindless_skip()
++        ? (uint16_t)0xFFFFu : (pso->_fsUsesDescSet1 ? pso->_fsUsedSampSlotMask : pso->_usedSampSlotMask);
+     const BOOL needVsBindless = !vsZeroBindless &&
+-        (nm_v2_disable_bindless_skip() || enc->_vsBindlessDirty || !enc->_hasEmittedVsBindless || ((enc->_vsDirtyBufMask & vsReflBufMask) != 0u));
++        (nm_v2_disable_bindless_skip() || enc->_vsBindlessDirty || !enc->_hasEmittedVsBindless ||
++         ((enc->_vsDirtyBufMask & vsReflBufMask) != 0u) ||
++         ((enc->_vsDirtyTexMaskLo & vsReflTexLo) != 0ULL) ||
++         ((enc->_vsDirtyTexMaskHi & vsReflTexHi) != 0ULL) ||
++         ((enc->_vsDirtySampMask & vsReflSampMask) != 0u));
+     const BOOL needFsBindless = !fsZeroBindless &&
+-        (nm_v2_disable_bindless_skip() || enc->_fsBindlessDirty || !enc->_hasEmittedFsBindless || ((enc->_fsDirtyBufMask & fsReflBufMask) != 0u));
++        (nm_v2_disable_bindless_skip() || enc->_fsBindlessDirty || !enc->_hasEmittedFsBindless ||
++         ((enc->_fsDirtyBufMask & fsReflBufMask) != 0u) ||
++         ((enc->_fsDirtyTexMaskLo & fsReflTexLo) != 0ULL) ||
++         ((enc->_fsDirtyTexMaskHi & fsReflTexHi) != 0ULL) ||
++         ((enc->_fsDirtySampMask & fsReflSampMask) != 0u));
+     return {vsReflBufMask, fsReflBufMask, vertexAddressTable, needVsBindless, needFsBindless};
+ }
+ 
+@@ -34829,19 +34870,17 @@
+     if (!texture) {
+         if (!_slots->vertexTextures[index]) return;
+         _slots->vertexTextures[index] = nil;
+-        if (index < 64u) _vsTexMaskLo &= ~(1ULL << index);
+-        else _vsTexMaskHi &= ~(1ULL << (index - 64u));
+-        _vsBindlessDirty = YES;
++        if (index < 64u) { _vsTexMaskLo &= ~(1ULL << index); _vsDirtyTexMaskLo |= (1ULL << index); }
++        else { _vsTexMaskHi &= ~(1ULL << (index - 64u)); _vsDirtyTexMaskHi |= (1ULL << (index - 64u)); }
+         return;
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
+     if (_slots->vertexTextures[index] == t) return;
+     _slots->vertexTextures[index] = t;
+-    if (index < 64u) _vsTexMaskLo |= (1ULL << index);
+-    else _vsTexMaskHi |= (1ULL << (index - 64u));
++    if (index < 64u) { _vsTexMaskLo |= (1ULL << index); _vsDirtyTexMaskLo |= (1ULL << index); }
++    else { _vsTexMaskHi |= (1ULL << (index - 64u)); _vsDirtyTexMaskHi |= (1ULL << (index - 64u)); }
+     nm_v2_cb_retain_fast(_cmdBuf, t);
+-    _vsBindlessDirty = YES;
+ }
+ 
+ - (void)setVertexTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range {
+@@ -34857,7 +34896,7 @@
+         if (!_slots->vertexSamplers[index]) return;
+         _slots->vertexSamplers[index] = nil;
+         _vsSampMask &= (uint16_t)~bit;
+-        _vsBindlessDirty = YES;
++        _vsDirtySampMask |= bit;
+         return;
+     }
+     __unsafe_unretained NMV2SamplerState *s = nm_v2_as_sampler(sampler);
+@@ -34865,8 +34904,8 @@
+     if (_slots->vertexSamplers[index] == s) return;
+     _slots->vertexSamplers[index] = s;
+     _vsSampMask |= bit;
++    _vsDirtySampMask |= bit;
+     nm_v2_cb_retain_fast(_cmdBuf, s);
+-    _vsBindlessDirty = YES;
+ }
+ 
+ - (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
+@@ -35013,19 +35052,17 @@
+     if (!texture) {
+         if (!_slots->fragmentTextures[index]) return;
+         _slots->fragmentTextures[index] = nil;
+-        if (index < 64u) _fsTexMaskLo &= ~(1ULL << index);
+-        else _fsTexMaskHi &= ~(1ULL << (index - 64u));
+-        _fsBindlessDirty = YES;
++        if (index < 64u) { _fsTexMaskLo &= ~(1ULL << index); _fsDirtyTexMaskLo |= (1ULL << index); }
++        else { _fsTexMaskHi &= ~(1ULL << (index - 64u)); _fsDirtyTexMaskHi |= (1ULL << (index - 64u)); }
+         return;
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
+     if (_slots->fragmentTextures[index] == t) return;
+     _slots->fragmentTextures[index] = t;
+-    if (index < 64u) _fsTexMaskLo |= (1ULL << index);
+-    else _fsTexMaskHi |= (1ULL << (index - 64u));
++    if (index < 64u) { _fsTexMaskLo |= (1ULL << index); _fsDirtyTexMaskLo |= (1ULL << index); }
++    else { _fsTexMaskHi |= (1ULL << (index - 64u)); _fsDirtyTexMaskHi |= (1ULL << (index - 64u)); }
+     nm_v2_cb_retain_fast(_cmdBuf, t);
+-    _fsBindlessDirty = YES;
+ }
+ 
+ - (void)setFragmentTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range {
+@@ -35042,7 +35079,7 @@
+         if (!_slots->fragmentSamplers[index]) return;
+         _slots->fragmentSamplers[index] = nil;
+         _fsSampMask &= (uint16_t)~bit;
+-        _fsBindlessDirty = YES;
++        _fsDirtySampMask |= bit;
+         return;
+     }
+     __unsafe_unretained NMV2SamplerState *s = nm_v2_as_sampler(sampler);
+@@ -35050,8 +35087,8 @@
+     if (_slots->fragmentSamplers[index] == s) return;
+     _slots->fragmentSamplers[index] = s;
+     _fsSampMask |= bit;
++    _fsDirtySampMask |= bit;
+     nm_v2_cb_retain_fast(_cmdBuf, s);
+-    _fsBindlessDirty = YES;
+ }
+ 
+ - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
+@@ -35650,15 +35687,16 @@
+                 }
+             }
+             if (vertexVA) {
+-                NMV2TransientBO *table = nm_v2_alloc_pooled_staging_bo(
+-                    _cmdBuf->_device, vertexAddresses, sizeof(vertexAddresses), sizeof(vertexAddresses), YES);
+-                if (!table || !table->_res.token_id || !table->_res.gpu_va ||
+-                    nm_a740_pack_ubo_descriptor(table->_res.gpu_va, sizeof(vertexAddresses),
++                __unsafe_unretained NMV2TransientBO *table = nil;
++                uint64_t tableOff = 0ULL;
++                if (!nm_v2_cb_data_arena_slice_fast(_cmdBuf, vertexAddresses, sizeof(vertexAddresses),
++                                                    sizeof(vertexAddresses), &table, &tableOff) ||
++                    !table || !table->_res.token_id || !table->_res.gpu_va ||
++                    nm_a740_pack_ubo_descriptor(table->_res.gpu_va + tableOff, sizeof(vertexAddresses),
+                                                 slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {
+                     [self _recordError:NM_V2_ERR_BACKEND message:@"vertex buffer address table allocation or packing failed"];
+                     return NO;
+                 }
+-                nm_v2_cb_retain_fast(_cmdBuf, table);
+                 markWritten(NM_A740_SLOT_BUF_VA_TABLE);
+                 pushRef(table->_res, 0u);
+             }
+@@ -36338,12 +36376,18 @@
+     if (preparedVsBindless) {
+         _vsBindlessDirty = NO;
+         _vsDirtyBufMask &= ~vsReflBufMask;
++        _vsDirtyTexMaskLo &= ~vsReflTexLo;
++        _vsDirtyTexMaskHi &= ~vsReflTexHi;
++        _vsDirtySampMask &= (uint16_t)~vsReflSampMask;
+         _hasEmittedVsBindless = YES;
+         _lastVsBindlessPso = _pipeline;
+     }
+     if (preparedFsBindless) {
+         _fsBindlessDirty = NO;
+         _fsDirtyBufMask &= ~fsReflBufMask;
++        _fsDirtyTexMaskLo &= ~fsReflTexLo;
++        _fsDirtyTexMaskHi &= ~fsReflTexHi;
++        _fsDirtySampMask &= (uint16_t)~fsReflSampMask;
+         _hasEmittedFsBindless = YES;
+         _lastFsBindlessPso = _pipeline;
+     }
+@@ -36552,11 +36596,20 @@
+         !sLogDrawsFast) {
+         const uint32_t vsReflMask = _pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedBufSlotMask : _pipeline->_usedBufSlotMask;
+         const uint32_t fsReflMask = _pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedBufSlotMask : _pipeline->_usedBufSlotMask;
++        const uint64_t vsReflTexLoF = _pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedTexSlotMaskLo : _pipeline->_usedTexSlotMaskLo;
++        const uint64_t vsReflTexHiF = _pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedTexSlotMaskHi : _pipeline->_usedTexSlotMaskHi;
++        const uint64_t fsReflTexLoF = _pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedTexSlotMaskLo : _pipeline->_usedTexSlotMaskLo;
++        const uint64_t fsReflTexHiF = _pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedTexSlotMaskHi : _pipeline->_usedTexSlotMaskHi;
++        const uint16_t vsReflSampF = _pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedSampSlotMask : _pipeline->_usedSampSlotMask;
++        const uint16_t fsReflSampF = _pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedSampSlotMask : _pipeline->_usedSampSlotMask;
+         const uint32_t vsDirectChanges = _vsDirectUboDirtyBufMask & _pipeline->_vsDirectUboRefBufMask;
+         const bool directOffset = vsDirectChanges && _pipeline->_vsDirectUboCount == 1 &&
+                                   !_pipeline->_vsDirectUbos[0].isArgbufPtr &&
+                                   _pipeline->_vsDirectUbos[0].bufIndex < kNMV2MaxComputeBufferSlots;
+         if (((_vsDirtyBufMask & vsReflMask) == 0u) && ((_fsDirtyBufMask & fsReflMask) == 0u) &&
++            ((_vsDirtyTexMaskLo & vsReflTexLoF) == 0ULL) && ((_vsDirtyTexMaskHi & vsReflTexHiF) == 0ULL) &&
++            ((_fsDirtyTexMaskLo & fsReflTexLoF) == 0ULL) && ((_fsDirtyTexMaskHi & fsReflTexHiF) == 0ULL) &&
++            ((_vsDirtySampMask & vsReflSampF) == 0u) && ((_fsDirtySampMask & fsReflSampF) == 0u) &&
+             (!vsDirectChanges || directOffset) &&
+             ((_fsDirectUboDirtyBufMask & _pipeline->_fsDirectUboRefBufMask) == 0u)) {
+             // A run can carry one direct vertex constant binding with
+@@ -37294,6 +37347,12 @@
+     _vsDirtyVbSlotMask = 0u;
+     _fsDirtyBufMask = 0u;
+     _fsDirectUboDirtyBufMask = 0u;
++    _vsDirtyTexMaskLo = 0ULL;
++    _vsDirtyTexMaskHi = 0ULL;
++    _fsDirtyTexMaskLo = 0ULL;
++    _fsDirtyTexMaskHi = 0ULL;
++    _vsDirtySampMask = 0u;
++    _fsDirtySampMask = 0u;
+     _lastVsBindlessPso = nil;
+     _lastFsBindlessPso = nil;
+     _vsBufMask = 0u;

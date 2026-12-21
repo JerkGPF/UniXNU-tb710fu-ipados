@@ -1,0 +1,780 @@
+Subject: [TB710FU] Enable A750 D32S8 UBWC GMEM fusion, dead-store elision and in-tile DS-clear seam
+
+Origin-Commit: 3407bd22257867df96fc458134bbed5467fa0ba9
+Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
+
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -556,6 +556,11 @@
+         src_stages: u32,
+         dst_stages: u32,
+         res_hints: u32,
++    },
++    GmemDsClearSeam {
++        flags: u8,
++        depth_bits: u32,
++        stencil: u8,
+     },
+     WriteTimestamp {
+         dst: NmResourceToken,
+@@ -1171,6 +1176,7 @@
+                 | PlannedOp::WaitEvent { .. }
+                 | PlannedOp::FenceSync { .. }
+                 | PlannedOp::ExplicitBarrier { .. }
++                | PlannedOp::GmemDsClearSeam { .. }
+                 | PlannedOp::WriteTimestamp { .. }
+                 | PlannedOp::FenceDep(_)
+                 | PlannedOp::PresentScanout { .. }
+@@ -4344,7 +4350,53 @@
+         }
+         let allow_gmem_batch = (self.batch_flags & batch_flags::ALLOW_GMEM_BINNING) != 0;
+         let allow_ubwc_batch = (self.batch_flags & batch_flags::ALLOW_UBWC) != 0;
++
++        // Prune unused render-pass visibilityResultBuffer bindings (zero active SetVisibilityResult ops).
++        if !self.pass_visibility.is_empty() {
++            let mut active_vis_pids: Vec<u32> = Vec::new();
++            let mut cur_pid = 0u32;
++            let mut cur_used = false;
++            for op in self.ops.iter() {
++                match *op {
++                    PlannedOp::BeginPass { pass_id, .. } => {
++                        cur_pid = pass_id;
++                        cur_used = false;
++                    }
++                    PlannedOp::SetVisibilityResult { mode, .. }
++                        if cur_pid != 0 && mode != VisibilityResultMode::Disabled =>
++                    {
++                        if !cur_used {
++                            cur_used = true;
++                            active_vis_pids.push(cur_pid);
++                        }
++                    }
++                    PlannedOp::EndPass { .. } => {
++                        cur_pid = 0;
++                        cur_used = false;
++                    }
++                    _ => {}
++                }
++            }
++            if active_vis_pids.is_empty() {
++                self.pass_visibility.clear();
++            } else {
++                self.pass_visibility
++                    .retain(|&(pid, _, _)| active_vis_pids.contains(&pid));
++            }
++        }
+ 
++        // Phase 5B (Pre-Fusion): Cross-Pass Dead-Store Elision!
++        // Run BEFORE Phase 5A so a dead P1 depth/stencil Store followed by P2 Clear becomes
++        // DontCare -> Clear, unlocking A750 in-tile GMEM depth/stencil clear seam fusion!
++        if allow_gmem_batch {
++            elide_dead_intra_cb_stores(
++                &self.ops,
++                &mut self.arenas,
++                registry,
++                &self.pass_use_resources,
++                &self.pass_separate_stencil,
++            );
++        }
+         // Phase 5A: Legal Intra-CB GMEM Pass Fusion!
+         // Fuse immediately consecutive GMEM render passes targeting the identical attachment set,
+         // dimensions, and sampleCount when P1 STOREs and P2 LOADs with zero intervening hazards,
+@@ -4369,6 +4421,7 @@
+                 self.max_ib_relocs,
+             );
+         }
++
+         let validate_ubwc_usage = |desc: &NmResourceDescriptor, samples: u32| -> Result<(), PlanError> {
+             if desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+                 if let Some(meta) = registry.explicit_ubwc(desc.token.id) {
+@@ -8942,7 +8995,29 @@
+                         inline_args: [0, packed_stages, u64::from(res_hints), 0, 0],
+                     });
+                 }
+-                PlannedOp::ExplicitBarrier {
++                PlannedOp::GmemDsClearSeam {
++                    flags,
++                    depth_bits,
++                    stencil,
++                } => {
++                    commands.push(NmCommandRecord {
++                        opcode: CommandOpcode::Barrier as u16,
++                        flags: base_flags,
++                        payload_offset: 0,
++                        payload_bytes: 0,
++                        pass_id: cur_pass_id,
++                        resource_start: 0,
++                        resource_count: 0,
++                        inline_args: [
++                            0x4E4D_4453_0000_0010u64,
++                            u64::from(flags) | (u64::from(depth_bits) << 32),
++                            u64::from(stencil),
++                            0,
++                            0,
++                        ],
++                    });
++                }
++                                PlannedOp::ExplicitBarrier {
+                     flush_cache,
+                     invalidate_cache,
+                     fb_fetch_only,
+@@ -10061,12 +10136,21 @@
+             false
+         };
+         let needs_io = depth_needs_io || stencil_needs_io;
+-        if has_stencil
+-            && needs_io
+-            && (rdesc.layout != ImageLayout::Tiled6_3 as u16
+-                || crate::layout::validate_tiled63_surface(&rdesc, samples).is_none())
+-        {
+-            return None;
++        if has_stencil && needs_io {
++            let d32s8_ubwc_ok = rdesc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
++                && rdesc.layout == ImageLayout::Ubwc4 as u16
++                && if let Some(meta) = ds_explicit_ubwc {
++                    allow_ubwc_batch
++                        && crate::layout::validate_explicit_ubwc4_surface(&rdesc, samples, meta)
++                            .is_some()
++                } else {
++                    crate::layout::validate_ubwc4_surface(&rdesc, samples).is_some()
++                };
++            let tiled63_ok = rdesc.layout == ImageLayout::Tiled6_3 as u16
++                && crate::layout::validate_tiled63_surface(&rdesc, samples).is_some();
++            if !d32s8_ubwc_ok && !tiled63_ok {
++                return None;
++            }
+         }
+         gmem_checks.push(PassGmemAttachment {
+             desc: rdesc,
+@@ -10118,6 +10202,7 @@
+     bool,
+     Vec<(u64, u64, u64)>,
+     Vec<(u64, u64, u64)>,
++    Option<(u8, u32, u8)>,
+ )> {
+     if d1.render_width != d2.render_width
+         || d1.render_height != d2.render_height
+@@ -10242,6 +10327,7 @@
+ 
+     let mut merged_stencil_flags = 0u32;
+     let mut merged_stencil_clear = d1.stencil_clear_value;
++    let mut seam_ds_clear: Option<(u8, u32, u8)> = None;
+     let merged_ds = match (d1.depth_stencil_attachment, d2.depth_stencil_attachment) {
+         (None, None) => {
+             merged_stencil_clear = 0;
+@@ -10254,27 +10340,44 @@
+             {
+                 return None;
+             }
+-            if ds1.store_action == StoreAction::Store && ds2.load_action == LoadAction::Load {
+-                saw_store_to_load = true;
+-            } else if allow_subset_mrt
+-                && cur_ds_read_only
+-                && ds1.store_action == StoreAction::DontCare
+-                && ds2.load_action == LoadAction::Load
+-            {
+-                if ds1.load_action == LoadAction::Load {
+-                    saw_store_to_load = true;
+-                }
+-            } else if !(ds1.store_action == StoreAction::DontCare
+-                && ds2.load_action == LoadAction::DontCare)
+-            {
+-                return None;
+-            }
+             let Ok(ds_desc) = registry.get_descriptor(ds1.texture) else {
+                 return None;
+             };
+-            if ds_desc.pixel_format == PixelFormat::Stencil8 as u16
++            let is_s8_only = ds_desc.pixel_format == PixelFormat::Stencil8 as u16;
++            let has_stencil = is_s8_only
++                || ds_desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16;
++            let ds_clear_fmt_ok = ds_desc.pixel_format == PixelFormat::Depth16Unorm as u16
++                || ds_desc.pixel_format == PixelFormat::Depth32Float as u16
+                 || ds_desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
+-            {
++                || ds_desc.pixel_format == PixelFormat::Stencil8 as u16;
++            let allow_inpass_ds_clear =
++                chip_id == native_metal_schema::ADRENO750_CHIP_ID
++                    && saw_store_to_load
++                    && ds_clear_fmt_ok;
++            let mut seam_clear_flags = 0u8;
++            if !is_s8_only {
++                if ds1.store_action == StoreAction::Store && ds2.load_action == LoadAction::Load {
++                    saw_store_to_load = true;
++                } else if allow_subset_mrt
++                    && cur_ds_read_only
++                    && ds1.store_action == StoreAction::DontCare
++                    && ds2.load_action == LoadAction::Load
++                {
++                    if ds1.load_action == LoadAction::Load {
++                        saw_store_to_load = true;
++                    }
++                } else if allow_inpass_ds_clear
++                    && ds1.store_action == StoreAction::DontCare
++                    && ds2.load_action == LoadAction::Clear
++                {
++                    seam_clear_flags |= 1u8;
++                } else if !(ds1.store_action == StoreAction::DontCare
++                    && ds2.load_action == LoadAction::DontCare)
++                {
++                    return None;
++                }
++            }
++            if has_stencil {
+                 use native_metal_schema::attachment_flags;
+                 let (s_load1, s_store1) =
+                     if (d1.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
+@@ -10308,6 +10411,11 @@
+                     if s_load1 == LoadAction::Load as u32 {
+                         saw_store_to_load = true;
+                     }
++                } else if allow_inpass_ds_clear
++                    && s_store1 == StoreAction::DontCare as u32
++                    && s_load2 == LoadAction::Clear as u32
++                {
++                    seam_clear_flags |= 2u8;
+                 } else if !(s_store1 == StoreAction::DontCare as u32
+                     && s_load2 == LoadAction::DontCare as u32)
+                 {
+@@ -10319,6 +10427,9 @@
+                     | ((s_store2 & attachment_flags::STENCIL_STORE_MASK)
+                         << attachment_flags::STENCIL_STORE_SHIFT);
+             }
++            if seam_clear_flags != 0u8 {
++                seam_ds_clear = Some((seam_clear_flags, ds2.clear_value[0], (d2.stencil_clear_value & 0xFF) as u8));
++            }
+             Some(RenderPassAttachment {
+                 texture: ds1.texture,
+                 resolve_texture: None,
+@@ -10359,6 +10470,7 @@
+         used_subset_mrt,
+         d1_only_targets,
+         d2_only_targets,
++        seam_ds_clear,
+     ))
+ }
+ 
+@@ -10490,6 +10602,7 @@
+     pass_use_resources: &BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
+     bin_w: u32,
+     bin_h: u32,
++    chip_id: u32,
+     bos: &mut crate::FxHashSet<u64>,
+ ) -> (u64, u64, usize, u32) {
+     // Fixed emit_gmem_tile_begin (35) + emit_gmem_tile_end_mrt (12) = 47 dwords (+17 headroom).
+@@ -10642,6 +10755,9 @@
+                 body_words = body_words.saturating_add(16);
+                 reset_prefetch = true;
+             }
++            PlannedOp::GmemDsClearSeam { .. } => {
++                body_words = body_words.saturating_add(48);
++            }
+             PlannedOp::DrawPrimitives { .. } => {
+                 body_words = body_words.saturating_add(24);
+                 seen_first_draw = true;
+@@ -10698,12 +10814,26 @@
+         + (if reset_bias { 10u64 } else { 0 })
+         + (if any_vp && !vp0_before_first_draw { 30u64 } else { 0 })
+         + (if reset_prefetch { 2u64 } else { 0 });
+-    let per_tile = tile_ctrl_words.saturating_add(body_words);
+-    // 640 (preamble incl. full dynamic reset) + tiles * per_tile + (tiles-1) * tile_reset + 134 (epilogue/restore)
+-    let total_dwords = 640u64
+-        .saturating_add(total_tiles.saturating_mul(per_tile))
+-        .saturating_add(total_tiles.saturating_sub(1).saturating_mul(tile_reset_words))
+-        .saturating_add(134u64);
++    // On Adreno 750, pm4-a740 outlines multi-tile GMEM draw bodies once into an intra-BO IB2
++    // (4 dwords per tile in IB1 + body_words once, plus headroom for SDS/binning).
++    let use_ib2 = chip_id == native_metal_schema::ADRENO750_CHIP_ID
++        && total_tiles > 1
++        && body_words > 8
++        && body_words <= 0xF_FFFF;
++    let total_dwords = if use_ib2 {
++        let per_tile = tile_ctrl_words.saturating_add(16);
++        640u64
++            .saturating_add(total_tiles.saturating_mul(per_tile))
++            .saturating_add(total_tiles.saturating_sub(1).saturating_mul(tile_reset_words))
++            .saturating_add(body_words.saturating_mul(2))
++            .saturating_add(256u64)
++    } else {
++        let per_tile = tile_ctrl_words.saturating_add(body_words);
++        640u64
++            .saturating_add(total_tiles.saturating_mul(per_tile))
++            .saturating_add(total_tiles.saturating_sub(1).saturating_mul(tile_reset_words))
++            .saturating_add(134u64)
++    };
+     (body_words, total_dwords, bos.len(), relocs)
+ }
+ 
+@@ -10734,6 +10864,207 @@
+         .iter()
+         .find(|&&(pid, _)| pid == pass_id)
+         .map(|&(_, att)| att)
++}
++
++fn elide_dead_intra_cb_stores(
++    ops: &[PlannedOp],
++    arenas: &mut PlanArenas,
++    registry: RegistryView<'_>,
++    pass_use_resources: &BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
++    pass_separate_stencil: &[(u32, RenderPassAttachment)],
++) {
++    // Collect (begin_idx, end_idx, pass_id, desc_idx, array_len) for all described render passes.
++    let mut passes: Vec<(usize, usize, u32, u32, u32)> = Vec::new();
++    let mut i = 0usize;
++    while i < ops.len() {
++        if let PlannedOp::BeginPass {
++            pass_id,
++            desc: Some(d_idx),
++            array_len,
++            ..
++        } = ops[i]
++        {
++            let mut end = i + 1;
++            while end < ops.len() && !matches!(ops[end], PlannedOp::EndPass { .. }) {
++                end += 1;
++            }
++            if end < ops.len() {
++                passes.push((i, end, pass_id, d_idx, array_len));
++                i = end + 1;
++                continue;
++            }
++        }
++        i += 1;
++    }
++    if passes.len() < 2 {
++        return;
++    }
++    let tok_range = |tok: NmResourceToken| -> (u64, u64, u64) {
++        let (va, end) = registry
++            .get_descriptor(tok)
++            .map(|d| {
++                let v = d.gpu_addr.va;
++                (v, v.saturating_add(d.gpu_addr.size_bytes))
++            })
++            .unwrap_or((0, 0));
++        (tok.id, va, end)
++    };
++    let ranges_overlap = |a: (u64, u64, u64), b: (u64, u64, u64)| -> bool {
++        a.0 == b.0 || (a.1 != 0 && a.2 > a.1 && b.1 != 0 && b.2 > b.1 && a.1 < b.2 && b.1 < a.2)
++    };
++    let op_touches_target = |op: &PlannedOp, target: (u64, u64, u64), arenas: &PlanArenas| -> bool {
++        match *op {
++            PlannedOp::SignalEvent { .. }
++            | PlannedOp::WaitEvent { .. }
++            | PlannedOp::FenceSync { .. }
++            | PlannedOp::FenceDep(_) => true,
++            PlannedOp::BlitCopyBuffer { src, dst, .. } => {
++                ranges_overlap(tok_range(src), target) || ranges_overlap(tok_range(dst), target)
++            }
++            PlannedOp::BlitFillBuffer { dst, .. } => ranges_overlap(tok_range(dst), target),
++            PlannedOp::BlitClearTexture { dst, .. } => ranges_overlap(tok_range(dst), target),
++            PlannedOp::BlitCopyTexture { src, dst, .. } => {
++                ranges_overlap(tok_range(src), target) || ranges_overlap(tok_range(dst), target)
++            }
++            PlannedOp::BlitCopyBufferToTexture { src_buf, dst_tex, .. } => {
++                ranges_overlap(tok_range(src_buf), target) || ranges_overlap(tok_range(dst_tex), target)
++            }
++            PlannedOp::BlitCopyTextureToBuffer { src_tex, dst_buf, .. } => {
++                ranges_overlap(tok_range(src_tex), target) || ranges_overlap(tok_range(dst_buf), target)
++            }
++            PlannedOp::BlitGenerateMipmaps { texture, .. } => {
++                ranges_overlap(tok_range(texture), target)
++            }
++            PlannedOp::DispatchCompute {
++                bindless_pool,
++                bound_resources,
++                ..
++            } => {
++                bindless_pool.is_some_and(|p| ranges_overlap(tok_range(p), target))
++                    || bound_resources
++                        .of(&arenas.resource_refs)
++                        .iter()
++                        .any(|&(t, _)| ranges_overlap(tok_range(t), target))
++            }
++            PlannedOp::DispatchComputeIndirect {
++                indirect_buffer,
++                bindless_pool,
++                bound_resources,
++                ..
++            } => {
++                ranges_overlap(tok_range(indirect_buffer), target)
++                    || bindless_pool.is_some_and(|p| ranges_overlap(tok_range(p), target))
++                    || bound_resources
++                        .of(&arenas.resource_refs)
++                        .iter()
++                        .any(|&(t, _)| ranges_overlap(tok_range(t), target))
++            }
++            _ => false,
++        }
++    };
++
++    for pi in 0..(passes.len() - 1) {
++        let (_b1, e1, pid1, d1_idx, arr1) = passes[pi];
++        let (b2, _e2, pid2, d2_idx, arr2) = passes[pi + 1];
++        if arr1 != arr2
++            || pass_separate_stencil_for(pass_separate_stencil, pid1).is_some()
++            || pass_separate_stencil_for(pass_separate_stencil, pid2).is_some()
++        {
++            continue;
++        }
++        // Only check immediately adjacent render passes (or separated only by non-conflicting blits/ops).
++        let (ds1_opt, w1, h1, s1, sf1) = {
++            let d1 = &arenas.pass_descs[d1_idx as usize];
++            (
++                d1.depth_stencil_attachment,
++                d1.render_width,
++                d1.render_height,
++                d1.sample_count.max(1),
++                d1.stencil_flags,
++            )
++        };
++        let (ds2_opt, w2, h2, s2, sf2) = {
++            let d2 = &arenas.pass_descs[d2_idx as usize];
++            (
++                d2.depth_stencil_attachment,
++                d2.render_width,
++                d2.render_height,
++                d2.sample_count.max(1),
++                d2.stencil_flags,
++            )
++        };
++        if w1 != w2 || h1 != h2 || s1 != s2 {
++            continue;
++        }
++        if let (Some(ds1), Some(ds2)) = (ds1_opt, ds2_opt) {
++            if ds1.texture.id != 0
++                && ds1.texture == ds2.texture
++                && ds1.resolve_texture.is_none()
++                && ds2.resolve_texture.is_none()
++            {
++                let Ok(ds_desc) = registry.get_descriptor(ds1.texture) else {
++                    continue;
++                };
++                if ds_desc.width != w1 || ds_desc.height != h1 {
++                    continue;
++                }
++                let target = tok_range(ds1.texture);
++                let between = &ops[(e1 + 1)..b2];
++                if between.iter().any(|op| op_touches_target(op, target, arenas)) {
++                    continue;
++                }
++                // Check if P2's own body samples the depth attachment? Even if it did, P2 clears it
++                // at pass entry before any draw, so P1's store is still overwritten before any read.
++                let _ = pass_use_resources;
++                let depth_dead = ds1.store_action == StoreAction::Store
++                    && ds2.load_action != LoadAction::Load;
++                let has_stencil = ds_desc.pixel_format == PixelFormat::Stencil8 as u16
++                    || ds_desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16;
++                let mut new_sf1 = sf1;
++                let mut stencil_dead = false;
++                if has_stencil {
++                    use native_metal_schema::attachment_flags;
++                    let (s_load1, s_store1) = if (sf1 & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
++                        (
++                            (sf1 >> attachment_flags::STENCIL_LOAD_SHIFT) & attachment_flags::STENCIL_LOAD_MASK,
++                            (sf1 >> attachment_flags::STENCIL_STORE_SHIFT) & attachment_flags::STENCIL_STORE_MASK,
++                        )
++                    } else {
++                        (ds1.load_action as u32, ds1.store_action as u32)
++                    };
++                    let s_load2 = if (sf2 & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
++                        (sf2 >> attachment_flags::STENCIL_LOAD_SHIFT) & attachment_flags::STENCIL_LOAD_MASK
++                    } else {
++                        ds2.load_action as u32
++                    };
++                    if s_store1 == StoreAction::Store as u32 && s_load2 != LoadAction::Load as u32 {
++                        stencil_dead = true;
++                        new_sf1 = (sf1 & !0x7Fu32)
++                            | attachment_flags::HAS_STENCIL_ACTIONS
++                            | ((s_load1 & attachment_flags::STENCIL_LOAD_MASK) << attachment_flags::STENCIL_LOAD_SHIFT)
++                            | ((StoreAction::DontCare as u32) << attachment_flags::STENCIL_STORE_SHIFT);
++                    } else if depth_dead && (sf1 & attachment_flags::HAS_STENCIL_ACTIONS) == 0 {
++                        // Preserve live stencil store when eliding depth store!
++                        new_sf1 = (sf1 & !0x7Fu32)
++                            | attachment_flags::HAS_STENCIL_ACTIONS
++                            | ((s_load1 & attachment_flags::STENCIL_LOAD_MASK) << attachment_flags::STENCIL_LOAD_SHIFT)
++                            | ((s_store1 & attachment_flags::STENCIL_STORE_MASK) << attachment_flags::STENCIL_STORE_SHIFT);
++                    }
++                }
++                if depth_dead || stencil_dead {
++                    let d1_mut = &mut arenas.pass_descs[d1_idx as usize];
++                    if depth_dead {
++                        if let Some(ref mut ds_m) = d1_mut.depth_stencil_attachment {
++                            ds_m.store_action = StoreAction::DontCare;
++                        }
++                    }
++                    if has_stencil {
++                        d1_mut.stencil_flags = new_sf1;
++                    }
++                }
++            }
++        }
++    }
+ }
+ 
+ #[allow(clippy::too_many_arguments)]
+@@ -10780,8 +11111,9 @@
+     // v132b: With subset-MRT fusion enabled, raise soft caps to 1024 ops / 128 draws while
+     // `estimate_fused_gmem_ib_budget` enforces exact IB dword/BO/reloc capacity.
+     // Single-tile passes (tiles == 1) have 1x IB replay, so allow up to 4096 ops / 512 draws.
+-    let max_fused_pass_ops: usize = if allow_subset_mrt { 1024 } else { 192 };
+-    let max_fused_pass_draws: usize = if allow_subset_mrt { 128 } else { 48 };
++    let is_a750 = chip_id == native_metal_schema::ADRENO750_CHIP_ID;
++    let max_fused_pass_ops: usize = if allow_subset_mrt { if is_a750 { 32768 } else { 1024 } } else { 192 };
++    let max_fused_pass_draws: usize = if allow_subset_mrt { if is_a750 { 4096 } else { 128 } } else { 48 };
+     let precheck_max_ops: usize = if allow_single_tile_boost { max_fused_pass_ops * 4 } else { max_fused_pass_ops };
+     let precheck_max_draws: usize = if allow_single_tile_boost { max_fused_pass_draws * 4 } else { max_fused_pass_draws };
+ 
+@@ -11030,6 +11362,7 @@
+                 used_subset_mrt,
+                 d1_only_targets,
+                 d2_only_targets,
++                seam_ds_clear,
+             )) = try_merge_gmem_pass_descs(
+                 cur_desc,
+                 d2,
+@@ -11104,6 +11437,7 @@
+                     pass_use_resources,
+                     bin_w,
+                     bin_h,
++                    chip_id,
+                     &mut budget_bos,
+                 );
+             if cand_body_dw > u64::from(max_ib_dwords.saturating_sub(16))
+@@ -11115,6 +11449,13 @@
+                 break;
+             }
+ 
++            if let Some((flags, depth_bits, stencil)) = seam_ds_clear {
++                out.push(PlannedOp::GmemDsClearSeam {
++                    flags,
++                    depth_bits,
++                    stencil,
++                });
++            }
+             // Seam state reset: restore exact Metal default render-encoder state before P2's body
+             // so zero DepthStencil / BlendColor / DepthBias / CullMode / ClipMode / Viewport0 /
+             // FsPrefetch state ever leaks from P1 into P2!
+@@ -12753,6 +13094,11 @@
+                         vis_opt,
+                     )
+                     .unwrap();
++                if vis_opt.is_some() {
++                    fplan
++                        .set_visibility_result(VisibilityResultMode::Boolean, 0)
++                        .unwrap();
++                }
+                 fplan
+                     .draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+                     .unwrap();
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -886,6 +886,15 @@
+     uint32_t cond_start_wc = 0u;
+ };
+ 
++NmEmitStatus emit_gmem_inpass_ds_clear(IbWriter &writer,
++                                       const NmRenderPassBeginPayload &rp,
++                                       const NmA740GmemTilePlan &plan,
++                                       const NmA740GmemClipRect *clip,
++                                       bool clear_depth,
++                                       bool clear_stencil,
++                                       uint32_t clear_depth_bits,
++                                       uint8_t clear_stencil_val);
++
+ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                                   const NmRenderPassBeginPayload &rp,
+                                   const NmA740GmemTilePlan &plan,
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -2627,6 +2627,52 @@
+             .write_dst = EV_DST_RAM).value) |
+         CP_EVENT_WRITE7_0_INC_BR_COUNT;
+     return writer.emit_pkt7(CP_EVENT_WRITE7, &inc_br, 1);
++}
++
++NmEmitStatus emit_gmem_inpass_ds_clear(IbWriter &writer,
++                                       const NmRenderPassBeginPayload &rp,
++                                       const NmA740GmemTilePlan &plan,
++                                       const NmA740GmemClipRect *clip,
++                                       bool clear_depth,
++                                       bool clear_stencil,
++                                       uint32_t clear_depth_bits,
++                                       uint8_t clear_stencil_val) {
++    if (!rp.has_depth_stencil || (!clear_depth && !clear_stencil)) {
++        return NM_EMIT_OK;
++    }
++    GmemResolveRects rects{};
++    if (!gmem_resolve_rects(rp, plan, clip, rects)) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++    const auto &clr = rects.clr;
++    const auto &ds = rp.depth_stencil;
++    const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
++    const bool has_stencil = is_s8_only || (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
++    bool emitted = false;
++    NmEmitStatus st = NM_EMIT_OK;
++    if (clear_depth && !is_s8_only) {
++        uint32_t raw_d[4] = {clear_depth_bits, 0u, 0u, 0u};
++        uint32_t dvals[4]{};
++        pack_resolve_clear_color(ds.pixel_format, raw_d, dvals);
++        st = emit_resolve_clear(writer, ds, plan.depth_gmem_offset, rp.sample_count,
++                                0x8u, ResolveClearAspect::Depth, dvals,
++                                clr.x0, clr.y0, clr.x2, clr.y2);
++        if (st != NM_EMIT_OK) return st;
++        emitted = true;
++    }
++    if (clear_stencil && has_stencil) {
++        const uint32_t svals[4] = {static_cast<uint32_t>(clear_stencil_val), 0u, 0u, 0u};
++        st = emit_resolve_clear(writer, ds, plan.stencil_gmem_offset, rp.sample_count,
++                                0x9u, ResolveClearAspect::Stencil, svals,
++                                clr.x0, clr.y0, clr.x2, clr.y2);
++        if (st != NM_EMIT_OK) return st;
++        emitted = true;
++    }
++    if (emitted) {
++        st = emit_event_write7(writer, CCU_END_RESOLVE_GROUP);
++        if (st != NM_EMIT_OK) return st;
++    }
++    return NM_EMIT_OK;
+ }
+ 
+ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1447,6 +1447,9 @@
+         std::vector<uint32_t> *fb_load_offsets = nullptr;
+         bool indirect_wfm_done = false;
+         bool binning_only = false;
++        const NmRenderPassBeginPayload *gmem_rp = nullptr;
++        const NmA740GmemTilePlan *gmem_plan = nullptr;
++        const NmA740GmemClipRect *gmem_clip = nullptr;
+         NmSysmemLrzState lrz{};
+         bool depth_written_in_pass = false;
+         bool pipe_has_a2c_or_sample_shading = false;
+@@ -1976,7 +1979,7 @@
+             case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: return 38u;
+             case NM_CMD_WAIT_FENCE:
+             case NM_CMD_SIGNAL_FENCE:
+-            case NM_CMD_BARRIER: return 32u;
++            case NM_CMD_BARRIER: return (c.inline_args[0] == 0x4E4D445300000010ULL) ? 64u : 32u;
+             default: return 16u;
+         }
+     };
+@@ -1987,7 +1990,7 @@
+     struct PassFacts {
+         uint32_t end, first_work, last_work, draws, fb_mask, fb_barriers;
+         uint64_t sys_words;
+-        bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind;
++        bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind, has_ds_clear_seam;
+     };
+     // Keep GMEM/VSC thresholds in logical draws when packed indirect records
+     // share one packet. Saturate at the profiler's 16-bit limit, above all VSC thresholds.
+@@ -2019,6 +2022,7 @@
+                 case NM_CMD_SET_VIEWPORT_SCISSOR: f.scissor = true; continue;
+                 case NM_CMD_BARRIER:
+                     if (c.inline_args[0] == 1 && !c.inline_args[1]) ++f.fb_barriers;
++                    else if (c.inline_args[0] == 0x4E4D445300000010ULL) f.has_ds_clear_seam = true;
+                     else f.general_barrier = true;
+                     break;
+                 case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
+@@ -3410,6 +3414,34 @@
+                 pstate.indirect_wfm_done = false;
+                 const bool flush = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
+                 const bool inv = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
++                if (c.inline_args[0] == 0x4E4D445300000010ULL) {
++                    const uint32_t ds_flags = static_cast<uint32_t>(c.inline_args[1] & 0x3u);
++                    const bool clr_d = (ds_flags & 1u) != 0u;
++                    const bool clr_s = (ds_flags & 2u) != 0u;
++                    const uint32_t d_bits = static_cast<uint32_t>(c.inline_args[1] >> 32u);
++                    const uint8_t s_val = static_cast<uint8_t>(c.inline_args[2] & 0xFFu);
++                    if (pstate.lrz.active || pstate.lrz.valid) {
++                        pstate.lrz.active = false;
++                        pstate.lrz.valid = false;
++                        pstate.lrz.dirty = false;
++                        pstate.lrz.last_regs_valid = false;
++                        rs = dst_writer.emit_reg32(GRAS_LRZ_CNTL(A7XX, .enable = false));
++                        if (rs != NM_EMIT_OK) return rs;
++                        rs = dst_writer.emit_reg32(A6XX_RB_LRZ_CNTL(.enable = false));
++                        if (rs != NM_EMIT_OK) return rs;
++                    }
++                    if (record_only) {
++                        if (pstate.binning_only) {
++                            return NM_EMIT_OK;
++                        }
++                        if (!pstate.gmem_rp || !pstate.gmem_plan) {
++                            return NM_EMIT_ERR_INVALID_ARGUMENT;
++                        }
++                        return emit_gmem_inpass_ds_clear(dst_writer, *pstate.gmem_rp, *pstate.gmem_plan,
++                                                         pstate.gmem_clip, clr_d, clr_s, d_bits, s_val);
++                    }
++                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                }
+                 const bool fb_fetch_only = (c.inline_args[0] == 1ULL && c.inline_args[1] == 0ULL);
+                 if (!record_only) {
+                     if (fb_fetch_only) {
+@@ -4574,6 +4606,8 @@
+                             body_scratch.set_pass_dirty_profile(
+                                 rp.color_count > 0u, rp.has_depth_stencil != 0u, pass_has_uav_writes);
+                             gmem_pstate = PassInnerState{};
++                            gmem_pstate.gmem_rp = &rp;
++                            gmem_pstate.gmem_plan = &plan;
+                             gmem_pstate.rt_w = rp.render_width;
+                             gmem_pstate.rt_h = rp.render_height;
+                             gmem_pstate.ds_is_s8_only =
+@@ -5524,6 +5558,7 @@
+                                         case NM_CMD_WAIT_FENCE:
+                                         case NM_CMD_SIGNAL_FENCE:
+                                         case NM_CMD_BARRIER:
++                                            if (commands[j].inline_args[0] == 0x4E4D445300000010ULL) return out;
+                                             break;
+                                         default:
+                                             return out;
+@@ -6996,12 +7031,39 @@
+                                     }
+                                 }
+                             }
++                            bool ds_seam_blocks_empty_skip = false;
++                            if (merged.has_ds_clear_seam && rp.has_depth_stencil) {
++                                const auto &ds_c = rp.depth_stencil;
++                                const bool is_s8_c = (ds_c.pixel_format == NM_FMT_STENCIL8);
++                                const bool has_s_c = is_s8_c || (ds_c.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
++                                const uint32_t sl_c = (ds_c.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS)
++                                    ? ((ds_c.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & 0x3u) : ds_c.load_action;
++                                const uint32_t ss_c = (ds_c.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS)
++                                    ? ((ds_c.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & 0x3u) : ds_c.store_action;
++                                for (uint32_t sj = ci + 1u; sj < end_ci; ++sj) {
++                                    const auto &sc = commands[sj];
++                                    if (sc.opcode == NM_CMD_BARRIER && sc.inline_args[0] == 0x4E4D445300000010ULL) {
++                                        const uint32_t fl = static_cast<uint32_t>(sc.inline_args[1] & 0x3u);
++                                        const uint32_t db = static_cast<uint32_t>(sc.inline_args[1] >> 32u);
++                                        const uint32_t sv = static_cast<uint32_t>(sc.inline_args[2] & 0xFFu);
++                                        if ((fl & 1u) != 0u && !is_s8_c && ds_c.store_action == NM_STORE_ACTION_STORE &&
++                                            (ds_c.load_action != NM_LOAD_ACTION_CLEAR || db != ds_c.clear_value[0])) {
++                                            ds_seam_blocks_empty_skip = true;
++                                        }
++                                        if ((fl & 2u) != 0u && has_s_c && ss_c == NM_STORE_ACTION_STORE &&
++                                            (sl_c != NM_LOAD_ACTION_CLEAR || sv != (rp.stencil_clear_value & 0xFFu))) {
++                                            ds_seam_blocks_empty_skip = true;
++                                        }
++                                    }
++                                }
++                            }
+                             const bool can_skip_empty_vsc_tiles =
+                                 !sDisableVscEmptyTileSkip &&
+                                 run_hw_vsc &&
+                                 writer.is_a750() &&
+                                 vsc_plan.used_pipes > 0u &&
+                                 !pass_has_any_clear &&
++                                !ds_seam_blocks_empty_skip &&
+                                 !gmem_has_oq &&
+                                 (resolve_mask == 0u);
+                             bool gmem_pass_uses_cp_blit = (rp.sample_count > 1u && resolve_mask != 0u);
+@@ -7027,6 +7089,7 @@
+                                 (resolve_mask == 0u) &&
+                                 !gmem_pass_uses_cp_blit &&
+                                 !pass_has_any_unaligned_preload &&
++                                !ds_seam_blocks_empty_skip &&
+                                 (pass_has_any_load || !has_body_fb_loads);
+                             bool is_first_tile = true;
+                             uint32_t active_tile_idx = 0u;
