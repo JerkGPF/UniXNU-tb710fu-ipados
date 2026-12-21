@@ -603,7 +603,9 @@ if not MACOS:
     patch_display_scanout_pacing()
     patch_display_direct_panel_wake()
     patch_display_direct_pipes()
-    patch_display_direct_coherency()
+    # user89: disabled — the INTF frame-counter latch wait could stall WindowServer/SpringBoard
+    # startup on this panel and did not remove the Maps/Find glitch (same glitch as user87).
+    # patch_display_direct_coherency()
     if 'protectionBits' in abi['methods']:
         patch_display_protection_bits()
     patch_display_retire_wedge()

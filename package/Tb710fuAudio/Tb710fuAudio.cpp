@@ -1205,11 +1205,10 @@ void tb710fu_audio_parse_options(Tb710fuAudioBootOptions *o)
     o->gprDst = TB710FU_GPR_DOMAIN_ADSP;
     o->gprSrc = TB710FU_GPR_DOMAIN_APPS;
     strlcpy(o->acfPath, kAcfDefault, sizeof o->acfPath);
-    /* user87: let CoreAudio's volume/mute controls reach the AW88461 gain/mute registers.
-     * Both defaulted to 0, so SetVolume/SetMute only stored values and the speakers stayed at
-     * the ACF profile gain; the audio-amp-* boot arguments still override these defaults. */
+    /* user89: hardware mute stays on HMUTE, but volume uses the software fader with the
+     * corrected 20*log10 curve; the AW88461 attenuation scale added extra quietness. */
     o->ampMute = 1;
-    o->ampVolume = 1;
+    o->ampVolume = 0;
     if (!PE_parse_boot_argn("audio", &value, sizeof value)) return;   // default off
     o->stage = value > Tb710fuAudioStreaming ? Tb710fuAudioStreaming : value;
     if (PE_parse_boot_argn("audio-rate", &value, sizeof value) && value >= 8000 && value <= 192000) o->rate = value;
@@ -1293,9 +1292,9 @@ extern "C" void tb710fu_audio_report(void)
     /* The plugin's view of CoreAudio, sampled from the reserved words of the shared header by
      * tickOnce. An all-zero row means the bundle never reached a property query; a refused count
      * with a selector names the query that made CoreAudio drop the device. */
-    printf("TB710FU audio-hal: has=%d size=%d data=%d startio=%d stopio=%d refused=%d last=0x%x\n",
-           native_tb710fu_audio_hal[0], native_tb710fu_audio_hal[1],
-           native_tb710fu_audio_hal[2], native_tb710fu_audio_hal[3],
+    printf("TB710FU audio-hal: setsel=0x%x setinfo=0x%x setval=0x%x devvol=%d ctrlvol=%d refused=%d last=0x%x\n",
+           (unsigned)native_tb710fu_audio_hal[0], (unsigned)native_tb710fu_audio_hal[1],
+           (unsigned)native_tb710fu_audio_hal[2], native_tb710fu_audio_hal[3],
            native_tb710fu_audio_hal[4], native_tb710fu_audio_hal[5],
            (unsigned)native_tb710fu_audio_hal[6]);
     printf("TB710FU audio-mic: clocks=0x%x hw=%u submitted=%u done=%u captured=%u fetched=%u drops=%u\n",

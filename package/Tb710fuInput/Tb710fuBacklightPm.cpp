@@ -980,8 +980,12 @@ extern "C" void tb710fu_backlight_auto_lux(uint32_t milli_lux)
         gAutoBaseLevel = base;
         gAutoGoalLevel = goal;
     }
+    /* Apply large ambient swings (flashlight, cover) immediately instead of waiting for the
+     * ramp tick; the tick alone left the flashlight test looking unresponsive. */
+    const uint32_t goalDiff = (gAutoGoalLevel > cur) ? (gAutoGoalLevel - cur) : (cur - gAutoGoalLevel);
+    const bool bigSwing = goalDiff >= 240u;
     uint32_t applied = 0u;
-    if (gAutoEnabled && gAutoJumpNext && panel_level_supported() && !tb710fu_backlight_is_off()) {
+    if (gAutoEnabled && (gAutoJumpNext || bigSwing) && panel_level_supported() && !tb710fu_backlight_is_off()) {
         if (set_panel_level_locked(gAutoGoalLevel) == 0) {
             ++gAutoSets;
             gAutoJumpNext = false;
@@ -1016,7 +1020,7 @@ extern "C" bool tb710fu_backlight_auto_tick(void)
         const uint32_t dist = (goal > cur) ? (goal - cur) : (cur - goal);
         uint32_t step = dist / 4u;
         if (step < 24u) step = 24u;
-        if (step > 140u) step = 140u;
+        if (step > 240u) step = 240u;
         if (dist <= step) {
             next = goal;
         } else {

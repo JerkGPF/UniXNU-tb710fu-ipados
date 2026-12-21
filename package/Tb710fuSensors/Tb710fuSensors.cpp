@@ -662,7 +662,7 @@ static void sscWorker(void *, wait_result_t)
             continue;
         }
         const bool panelOff = tb710fu_backlight_is_off();
-        (void)waitVar(&gSens.qrtrEvents, panelOff ? 1000u : (ramping ? 100u : 250u));
+        (void)waitVar(&gSens.qrtrEvents, panelOff ? 1000u : (ramping ? 50u : 250u));
 
         const bool linkUp = __atomic_load_n(&gSens.qrtrLinkUp, __ATOMIC_ACQUIRE) != 0;
         if (linkUp && !qrtrStarted) {

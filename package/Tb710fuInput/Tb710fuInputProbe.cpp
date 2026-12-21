@@ -2374,7 +2374,10 @@ void keys_loop(void)
                 if (auto *root = ::IOService::getPMRootDomain()) {
                     root->requestUserActive(gKeysDevice, "PowerButton");
                 }
-                TB710FU_LOG("keys: wake retry HID tap (display still off)\n");
+                /* If the OS cannot present a fresh frame (locked/busy compositor), restore
+                 * the backlight here instead of leaving the panel dark forever. */
+                (void)tb710fu_backlight_power(true);
+                TB710FU_LOG("keys: wake retry HID tap (display still off) -> backlight ON\n");
             }
         }
 
@@ -2522,10 +2525,10 @@ void keys_loop(void)
                             (unsigned long long)heldMs, pwrWoke ? 1u : 0u,
                             display_is_off() ? 1u : 0u);
                 if (!pwrWoke && heldMs > 0ull && heldMs < 1500ull) {
-                    /* Give the display PM 600 ms to act on CONSUMER_POWER; if the
+                    /* Give the display PM 1500 ms to act on CONSUMER_POWER; if the
                      * backlight is still on then, extinguish it directly and arm
                      * platform standby once the panel is dark. */
-                    pwrSleepDeadlineNs = now + 600000000ull;
+                    pwrSleepDeadlineNs = now + 1500000000ull;
                 }
                 pwrWoke = false;
                 pwrDownNs = 0u;

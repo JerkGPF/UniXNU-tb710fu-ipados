@@ -156,24 +156,32 @@ static inline void micDspProcessFrame(Float32 *lOut, Float32 *rOut, Float32 inL,
 
 /* What CoreAudio asked this bundle, written where the kernel can read it back. Tb710fuAudioSharedHeader
  * has seven reserved words the service never touches, so a property query the plugin cannot answer
- * reaches tb710fu_audio_report() instead of ending as a silent "no sound". Nothing here changes the
- * header size or the ABI version. */
+ * reaches tb710fu_audio_report() instead of ending as a silent "no sound". user89: the words now
+ * record the last SetPropertyData request (selector/object+pid/value and per-object volume set
+ * counts) so CDC audio shows whether Control Center reaches the HAL at all. */
 enum {
-    kTraceHasProperty = 0,
-    kTraceGetSize = 1,
-    kTraceGetData = 2,
-    kTraceStartIO = 3,
-    kTraceStopIO = 4,
+    kTraceLastSetSelector = 0,
+    kTraceLastSetInfo = 1,       /* (obj << 24) | (pid & 0xffffff) */
+    kTraceLastSetValue = 2,      /* raw 32-bit input value (float bits for volume) */
+    kTraceDeviceVolumeSets = 3,
+    kTraceControlVolumeSets = 4,
     kTraceRefused = 5,
     kTraceLastRefusedSelector = 6,
 };
 #define kTraceWords 7u
 _Static_assert(kTraceLastRefusedSelector < 7u, "the shared header has seven reserved words");
 
-static void traceCall(uint32_t slot)
+static void traceSet(AudioObjectID obj, UInt32 selector, UInt32 size, const void *data, pid_t pid)
 {
     if (!gShared) return;
-    __atomic_fetch_add(&gShared->reserved[slot], 1, __ATOMIC_RELAXED);
+    gShared->reserved[kTraceLastSetSelector] = selector;
+    gShared->reserved[kTraceLastSetInfo] = ((UInt32)obj & 0xffu) << 24 | ((UInt32)pid & 0xffffffu);
+    gShared->reserved[kTraceLastSetValue] = (size >= sizeof(UInt32) && data) ? *(const UInt32 *)data : size;
+    if (obj == kObjDevice && (selector == kSelDeviceVolumeScalar || selector == kSelDeviceVolumeDecibels))
+        __atomic_fetch_add(&gShared->reserved[kTraceDeviceVolumeSets], 1, __ATOMIC_RELAXED);
+    else if (obj == kObjVolume && (selector == kAudioLevelControlPropertyScalarValue ||
+                                   selector == kAudioLevelControlPropertyDecibelValue))
+        __atomic_fetch_add(&gShared->reserved[kTraceControlVolumeSets], 1, __ATOMIC_RELAXED);
 }
 
 /* A refused property is the one fact user space cannot see; record which selector it was. */
@@ -236,7 +244,9 @@ static Float32 scalarToDb(Float32 s)
 {
     if (s <= 0.0001f) return -96.0f;
     if (s >= 1.0f) return 0.0f;
-    Float32 db = 40.0f * log10f(s);
+    /* user89: amplitude law (20 log10) instead of 40 log10: the 40 dB/decade curve
+     * made the lower half of the slider far quieter than iPadOS expects. */
+    Float32 db = 20.0f * log10f(s);
     return db < -96.0f ? -96.0f : db;
 }
 
@@ -244,7 +254,7 @@ static Float32 dbToScalar(Float32 db)
 {
     if (db <= -96.0f) return 0.0f;
     if (db >= 0.0f) return 1.0f;
-    return powf(10.0f, db / 40.0f);
+    return powf(10.0f, db / 20.0f);
 }
 
 /* CoreAudio owns persistent storage. Reject incomplete pairs rather than combining a
@@ -348,7 +358,6 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_
 {
     (void)d; (void)pid;
     if (!addr) return false;
-    traceCall(kTraceHasProperty);
     /* i525: the audio server's device manager reads these introspection lists for every new
      * device and drops a device whose answer is an unknown-property error (sheng HAL answers
      * them empty). Our device was refusing 'taps' 92 times in one session. */
@@ -669,7 +678,6 @@ static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID 
                                     const AudioObjectPropertyAddress *addr, UInt32 qSize, const void *qData, UInt32 *outSize)
 {
     (void)d; (void)pid; (void)qSize; (void)qData;
-    traceCall(kTraceGetSize);
     return propertySizeFor(obj, addr, outSize);
 }
 
@@ -679,7 +687,6 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
 {
     (void)d; (void)pid;
     if (!addr || !outSize || !outData) return kAudioHardwareIllegalOperationError;
-    traceCall(kTraceGetData);
     {
         UInt32 need = 0;
         OSStatus sized = propertySizeFor(obj, addr, &need); /* also records a refused selector */
@@ -949,8 +956,9 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
                                 const AudioObjectPropertyAddress *addr, UInt32 qSize, const void *qData,
                                 UInt32 inSize, const void *inData)
 {
-    (void)d; (void)pid; (void)qSize; (void)qData;
+    (void)d; (void)qSize; (void)qData;
     if (!addr || !inData) return kAudioHardwareIllegalOperationError;
+    traceSet(obj, addr->mSelector, inSize, inData, pid);
     /* IsPropertySettable advertises the nominal rate and the stream formats as writable, so the
      * setter has to honour them. Only the one format this graph is built for is accepted; anything
      * else is refused rather than silently ignored. */
@@ -1041,7 +1049,6 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 
 {
     (void)d; (void)clientId;
     if (obj != kObjDevice) return kAudioHardwareBadObjectError;
-    traceCall(kTraceStartIO);
     pthread_mutex_lock(&gLock);
     initTimebase();
     if (gIoUsers == 0) {
@@ -1072,7 +1079,6 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 c
 {
     (void)d; (void)clientId;
     if (obj != kObjDevice) return kAudioHardwareBadObjectError;
-    traceCall(kTraceStopIO);
     pthread_mutex_lock(&gLock);
     if (gIoUsers > 0) {
         gIoUsers--;

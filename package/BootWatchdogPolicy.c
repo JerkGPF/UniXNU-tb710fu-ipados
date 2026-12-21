@@ -37,7 +37,7 @@ static const char lite_jobs[] =
     "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
     "com.apple.findmy.findmybeaconingd,com.apple.financed,com.apple.softwareupdateservicesd,"
     "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.amsengagementd,com.apple.adid,com.apple.eyereliefd,"
-    "com.apple.fairplayd.A2,com.apple.fskitd,com.apple.seputil,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
+    "com.apple.fairplayd.A2,com.apple.filesystems.fskitd,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
     "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
     "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
     "com.apple.ReportMemoryException";
