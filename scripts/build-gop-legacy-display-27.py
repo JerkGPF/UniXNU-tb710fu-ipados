@@ -608,7 +608,8 @@ def patch_display_plane_layout():
     scanned out unrelated allocation bytes as garbage/white blocks. Resolve the plane base
     once per swap, validate the visible span against the descriptor, add the offset to the
     DPU IOVA and read the CPU copy from the same plane base. GopDisplayLayout.h holds the
-    checked span/iova helpers already sent by GopDisplaySupport.cpp.
+    checked span/iova helpers; native_legacy_surface_base_offset() is defined in the generated
+    LegacyDisplaySupport27.cpp because iPadOS's original family exposes no base-offset getter.
     """
     source = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
     text = source.read_text()
@@ -911,6 +912,7 @@ support.write_text('''// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <vm/memory_types.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
+#include <string.h>
 extern "C" void clean_dcache64(addr64_t,unsigned,int);
 extern "C" vm_offset_t phystokv(uint64_t);
 extern "C" boolean_t pmap_valid_address(uint64_t);
@@ -987,6 +989,27 @@ extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_
 }
 extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);return memory?memory->getLength():0;
+}
+/* The original iPadOS family exposes width/height/stride/format/planes/descriptor (fields 0x58/0x60/0x68/
+ * 0x80/0x98/0x30, verified from the reviewed 24A446 stubs), but no plane base offset. Read the IOSurface
+ * plane table (count 0x98; table 0x180, allocation count 0x188, 56-byte entries, plane0 getPlaneBase at
+ * +0x10, the same Darwin 27 layout GopDisplaySupport.cpp decodes from 26C5035r) and sanity-check the
+ * offset against the surface's memory descriptor; an unexpected table yields 0 (no offset) instead of a
+ * rejected swap. */
+extern "C" uint64_t native_legacy_surface_base_offset(OSObject *surface) {
+    if(!surface)return 0;
+    uint32_t planeCount=0;
+    memcpy(&planeCount,(const unsigned char *)surface+0x98u,sizeof(planeCount));
+    if(!planeCount)return 0;
+    uintptr_t planes=0;uint32_t allocCount=0;
+    memcpy(&planes,(const unsigned char *)surface+0x180u,sizeof(planes));
+    memcpy(&allocCount,(const unsigned char *)surface+0x188u,sizeof(allocCount));
+    if(!planes || (planes>>48)!=0xffffull || !allocCount)return 0;
+    uint64_t baseOffset=0;
+    memcpy(&baseOffset,(const unsigned char *)planes+0x10u,sizeof(baseOffset));
+    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+    if(!memory || baseOffset>=memory->getLength())return 0;
+    return baseOffset;
 }
 // The board diagnostic page is not drawn on iPadOS 27: the keystore service's extension rows go nowhere.
 extern "C" {char boot_progress_ext[8][48];}
