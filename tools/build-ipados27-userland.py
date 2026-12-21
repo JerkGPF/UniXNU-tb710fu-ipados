@@ -36,7 +36,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 WPA_ARCHIVE_SHA256 = '08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6'
 BACKBOARDD_SHA256 = 'fbba7fd2925990dd859b24629ecab5cdbf6f2fac8c1c357ec0f9e412ded75559'
-BACKLIGHT_MODE_SHA256 = '29a93eabc6ad37d60eefb004bb4ea0dd9b7dcb73c2ee174f8bd1b7a98a4e4618'
+BACKLIGHT_MODE_SHA256 = 'f0cceadf1455fbb68d170b8531a3cd9ae9bfe2d042fc4627bcf0d5e0b0e0fd21'
 BACKLIGHT_DYLIB = '/usr/lib/UniXNUBacklightMode.dylib'
 
 

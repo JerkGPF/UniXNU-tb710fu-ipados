@@ -50,15 +50,31 @@ static void set_marker(int value) {
     }
 }
 
-static long long read_nits(io_service_t service) {
+static long long read_number(io_service_t service, CFStringRef key) {
     long long value = -1;
-    CFTypeRef property = IORegistryEntryCreateCFProperty(service, CFSTR("brightness-nits"), kCFAllocatorDefault, 0);
+    CFTypeRef property = IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0);
     if (!property) return value;
     if (CFGetTypeID(property) == CFNumberGetTypeID()) {
         CFNumberGetValue((CFNumberRef)property, kCFNumberLongLongType, &value);
     }
     CFRelease(property);
     return value;
+}
+
+static long long read_nits(io_service_t service) {
+    return read_number(service, CFSTR("brightness-nits"));
+}
+
+static void restore_display_power(int marker) {
+    set_marker(marker);
+    const int rc = notify_post("notificationPowerOn");
+    set_marker(0x5100 | (rc & 0xff));
+    if (gProxy) {
+        id proxy = (__bridge id)gProxy;
+        set_marker(0x5200);
+        [proxy brightnessNotificationPowerOn];
+        set_marker(0x5201);
+    }
 }
 
 static void hook_power_on(id self, SEL command) {
@@ -122,24 +138,25 @@ static void *brightness_watch(void *unused) {
         if (!service) return NULL;
         gMarkerService = service;
         long long last = read_nits(service);
+        long long lastWake = read_number(service, CFSTR("tb710fu-wake-seq"));
         if (last >= 0) set_marker(0x1000 | (int)(last == 0 ? 0 : 1));
         for (;;) {
             usleep(200000);
             const long long nits = read_nits(service);
-            if (last == 0 && nits > 0) {
-                set_marker(0x2001);
-                const int rc = notify_post("notificationPowerOn");
-                set_marker(0x2100 | (rc & 0xff));
-                if (gProxy) {
-                    id proxy = (__bridge id)gProxy;
-                    set_marker(0x2200);
-                    [proxy brightnessNotificationPowerOn];
-                    set_marker(0x2201);
-                }
+            const long long wake = read_number(service, CFSTR("tb710fu-wake-seq"));
+            if (wake >= 0 && lastWake >= 0 && wake != lastWake) {
+                /* Kernel bumped the wake sequence after republishing the saved level. */
+                restore_display_power(0x5001);
+                usleep(1000000);
+                const long long after = read_nits(service);
+                set_marker(after == 0 ? 0x3000 : 0x3001);
+            } else if (last == 0 && nits > 0) {
+                restore_display_power(0x2001);
                 usleep(1000000);
                 const long long after = read_nits(service);
                 set_marker(after == 0 ? 0x3000 : 0x3001);
             }
+            if (wake >= 0) lastWake = wake;
             last = nits;
         }
     }

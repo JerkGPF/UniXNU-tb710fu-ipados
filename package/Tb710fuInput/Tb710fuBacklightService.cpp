@@ -51,6 +51,7 @@ int32_t gLastRaw;
 uint32_t gLastGoal;
 uint32_t gLastPublished;
 uint32_t gStarted;
+uint32_t gWakeSeq;
 }
 
 class Tb710fuBacklightService;
@@ -171,6 +172,14 @@ class Tb710fuBacklightService : public IOService {
 public:
     void republish(uint32_t level) {
         publish(level, quantizedNitsForLevel(level));
+    }
+
+    void bumpWakeSeq() {
+        const uint32_t seq = __atomic_add_fetch(&gWakeSeq, 1u, __ATOMIC_RELAXED);
+        if (OSNumber *number = OSNumber::withNumber(seq, 32)) {
+            setProperty("tb710fu-wake-seq", number);
+            number->release();
+        }
     }
 
     IOReturn setProperties(OSObject *properties) override {
@@ -340,6 +349,7 @@ extern "C" void tb710fu_backlight_service_sync(void)
     tb710fu_backlight_auto_get_info(nullptr, nullptr, nullptr, &current);
     if (!current) return;
     service->republish(current);
+    service->bumpWakeSeq();
 }
 
 extern "C" void tb710fu_backlight_service_report(void)
