@@ -317,6 +317,8 @@ def main() -> None:
         '           !status && !connection->kernel_ && !isRenderServer(connection->name_,sizeof(connection->name_)) &&\n'
         '           &sheng_sched_note_gpu_client_thread)\n'
         '            sheng_sched_note_gpu_client_thread();\n': '',
+        '        g.fence_call=g.wake_lock?thread_call_allocate(fenceCall,nullptr):nullptr;\n':
+            '        g.fence_call=g.wake_lock?thread_call_allocate_with_options(fenceCall,nullptr,THREAD_CALL_PRIORITY_HIGH,THREAD_CALL_OPTIONS_ONCE):nullptr;\n',
     })
 
     # Caihong's retirement path synchronizes imported writes while the job
