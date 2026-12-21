@@ -240,21 +240,40 @@ static int callScalar1(uint32_t selector, uint64_t arg)
     return IOConnectCallScalarMethod(gConnect, selector, in, 1, NULL, NULL) == kIOReturnSuccess;
 }
 
+/* iPadOS's 16-step speaker volume law, ported from the validated sheng HAL
+ * (hal/ShengAudioVolume.h): concave-down perceptual taper from -40 dB at step 1
+ * to 0 dB at step 16, finer below step 1 down to -72 dB. The old linear-in-dB
+ * 20log10 mapping made the lower half of the UI slider far quieter than iPadOS
+ * expects; the coarse steps here match the system volume index 1..16. */
+#define TB710FU_VOLUME_MIN_DB (-72.0f)
+static const Float32 kVolumeDbSteps[17] = {
+    -72.0f, -40.0f, -35.0f, -30.5f, -26.5f, -22.5f, -19.0f, -16.0f, -13.0f,
+    -10.5f, -8.5f, -6.5f, -5.0f, -3.5f, -2.0f, -1.0f, 0.0f
+};
+
 static Float32 scalarToDb(Float32 s)
 {
-    if (s <= 0.0001f) return -96.0f;
+    if (!isfinite(s) || s <= 0.0f) return TB710FU_VOLUME_MIN_DB;
     if (s >= 1.0f) return 0.0f;
-    /* user89: amplitude law (20 log10) instead of 40 log10: the 40 dB/decade curve
-     * made the lower half of the slider far quieter than iPadOS expects. */
-    Float32 db = 20.0f * log10f(s);
-    return db < -96.0f ? -96.0f : db;
+    const Float32 step = s * 16.0f;
+    const unsigned lower = (unsigned)step;
+    if (lower >= 16u) return 0.0f;
+    return kVolumeDbSteps[lower] +
+           (kVolumeDbSteps[lower + 1u] - kVolumeDbSteps[lower]) * (step - (Float32)lower);
 }
 
 static Float32 dbToScalar(Float32 db)
 {
-    if (db <= -96.0f) return 0.0f;
+    if (!isfinite(db) || db <= TB710FU_VOLUME_MIN_DB) return 0.0f;
     if (db >= 0.0f) return 1.0f;
-    return powf(10.0f, db / 20.0f);
+    for (unsigned upper = 1u; upper < 17u; ++upper) {
+        if (db <= kVolumeDbSteps[upper]) {
+            return ((Float32)(upper - 1u) +
+                    (db - kVolumeDbSteps[upper - 1u]) /
+                        (kVolumeDbSteps[upper] - kVolumeDbSteps[upper - 1u])) / 16.0f;
+        }
+    }
+    return 1.0f;
 }
 
 /* CoreAudio owns persistent storage. Reject incomplete pairs rather than combining a
@@ -845,7 +864,7 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
             pthread_mutex_lock(&gLock); *(Float32 *)outData = scalarToDb(gVolumeScalar); pthread_mutex_unlock(&gLock);
             *outSize = sizeof(Float32); return kAudioHardwareNoError;
         case kSelDeviceVolumeRangeDecibels: {
-            AudioValueRange r = {-96.0, 0.0};
+            AudioValueRange r = {TB710FU_VOLUME_MIN_DB, 0.0};
             *(AudioValueRange *)outData = r; *outSize = sizeof(AudioValueRange); return kAudioHardwareNoError;
         }
         case kSelDeviceVolumeScalarToDb:
@@ -904,7 +923,7 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
             pthread_mutex_lock(&gLock); *(Float32 *)outData = scalarToDb((obj == kObjInVolume) ? gInVolumeScalar : gVolumeScalar); pthread_mutex_unlock(&gLock);
             *outSize = sizeof(Float32); return kAudioHardwareNoError;
         case kAudioLevelControlPropertyDecibelRange: {
-            AudioValueRange r = {-96.0, 0.0};
+            AudioValueRange r = {TB710FU_VOLUME_MIN_DB, 0.0};
             *(AudioValueRange *)outData = r; *outSize = sizeof(AudioValueRange); return kAudioHardwareNoError;
         }
         case kAudioLevelControlPropertyConvertScalarToDecibels:

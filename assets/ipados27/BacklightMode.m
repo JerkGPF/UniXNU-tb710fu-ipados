@@ -25,6 +25,7 @@ typedef kern_return_t (*SetCFPropertyFn)(io_registry_entry_t, CFStringRef, CFTyp
 static BOOL (*originalInit)(id, SEL, long long);
 static id (*originalInitProxy)(id, SEL, id);
 static void *originalPowerOn;
+static void *originalPowerOff;
 static SetCFPropertyFn gSetCFProperty;
 static void *gProxy;
 static volatile io_service_t gMarkerService;
@@ -171,15 +172,17 @@ static long long hook_power_on(id self, SEL command) {
 }
 
 static long long hook_power_off(id self, SEL command) {
-    (void)self;
-    (void)command;
     set_marker(0x4101);
-    /* Keep CoreBrightness's brightness model lit across compositor blanks on this
-     * port: the panel is blanked by our kernel backlight power path, and no matching
-     * power-on notification reaches CoreBrightness after boot/lock. Calling the
-     * original power-off drops its model to 0 and leaves the slider stuck there. */
+    /* Let CoreBrightness's own display power state machine run: dropping this and
+     * the zero-brightness requests left the panel lit on auto-lock, because the
+     * system blanks the display by fading brightness to 0 and notifying the proxy.
+     * The kernel service turns the SY7758 off on the 0-nits write; the watcher
+     * restores the model with a power-on notification after the kernel wakes the
+     * panel with the saved level. */
+    long long result = 0;
+    if (originalPowerOff) result = ((long long (*)(id, SEL))originalPowerOff)(self, command);
     set_marker(0x4102);
-    return 0;
+    return result;
 }
 
 static id hook_init_proxy(id self, SEL command, id display) {
@@ -205,21 +208,18 @@ static void *brightness_original(SEL cmd) {
 
 static long long hook_brightness_float(id self, SEL cmd, float value) {
     if (gBrightnessHookLogs < 64) { ++gBrightnessHookLogs; diag_format("Brt %s %.4f", sel_getName(cmd), value); }
-    if (value <= 0.0f) return 0;
     void *original = brightness_original(cmd);
     return original ? ((long long (*)(id, SEL, float))original)(self, cmd, value) : 0;
 }
 
 static long long hook_brightness_double(id self, SEL cmd, double value) {
     if (gBrightnessHookLogs < 64) { ++gBrightnessHookLogs; diag_format("Brt %s %.4f", sel_getName(cmd), value); }
-    if (value <= 0.0) return 0;
     void *original = brightness_original(cmd);
     return original ? ((long long (*)(id, SEL, double))original)(self, cmd, value) : 0;
 }
 
 static long long hook_brightness_int(id self, SEL cmd, long long value) {
     if (gBrightnessHookLogs < 64) { ++gBrightnessHookLogs; diag_format("Brt %s %lld", sel_getName(cmd), value); }
-    if (value <= 0) return 0;
     void *original = brightness_original(cmd);
     return original ? ((long long (*)(id, SEL, long long))original)(self, cmd, value) : 0;
 }
@@ -258,7 +258,7 @@ static void swizzle_proxy(Class cls) {
     if (!cls) return;
     Method off = class_getInstanceMethod(cls, sel_registerName("brightnessNotificationPowerOff"));
     if (off && method_getNumberOfArguments(off) == 2) {
-        (void)method_setImplementation(off, (IMP)hook_power_off);
+        originalPowerOff = (void *)method_setImplementation(off, (IMP)hook_power_off);
         gProxySwizzle[0] = 2;
     } else {
         gProxySwizzle[0] = off ? 1 : 0;

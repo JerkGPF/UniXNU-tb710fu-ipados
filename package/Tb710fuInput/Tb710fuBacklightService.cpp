@@ -268,10 +268,17 @@ public:
          * display power-on notification that this port never emits. The panel is
          * blanked by the separate power path, which restores the saved hardware level. */
         if (isNits && raw <= 0) {
-            if (gRequests < 128u) {
-                ++gRequests;
-                printf("TB710FU BacklightSvc: brightness-nits raw=0x%x zero: panel path, keep published %u\n",
-                       (unsigned)raw, gLastPublished);
+            /* iPadOS blanks the display on screen lock/idle by fading brightness to 0.
+             * Dropping the request left the SY7758 lit on auto-lock; extinguish the panel
+             * here (the saved level is kept, and the first woke frame or wake sequence
+             * restores it through tb710fu_backlight_power(true)/service_sync). */
+            if (!tb710fu_backlight_is_off()) {
+                const bool off = tb710fu_backlight_power(false);
+                if (gRequests < 128u) {
+                    ++gRequests;
+                    printf("TB710FU BacklightSvc: brightness-nits raw=0x%x zero -> panel %s (pub=%u)\n",
+                           (unsigned)raw, off ? "OFF" : "off-failed", gLastPublished);
+                }
             }
             return kIOReturnSuccess;
         }

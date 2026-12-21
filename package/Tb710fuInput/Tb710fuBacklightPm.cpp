@@ -417,7 +417,16 @@ uint32_t gAutoMaxMlux = 0u;
  * be mistaken for a manual adjustment; auto levels are published back to the backlight service
  * so the UI slider and CoreBrightness model track the kernel loop. */
 uint32_t gAutoBootEchoLevel = 0u;
-uint32_t gAutoPublishedLevel = 0u;
+uint64_t gAutoLastPublishNs = 0u;
+uint32_t gAutoLastPublishLevel = 0u;
+uint64_t gAutoHoldUntilNs = 0u;
+
+static uint64_t auto_now_ns(void)
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
 
 static uint32_t clamp_auto_level(int32_t v)
 {
@@ -431,6 +440,20 @@ static bool auto_touch_seen(void)
     return &tb710fu_touch_last_mach && tb710fu_touch_last_mach() != 0u;
 }
 
+/* True while the digitizer reported a touch within the trailing window. A CoreBrightness
+ * brightness write with no finger on the panel is an echo of its own model (boot fade,
+ * wake restore, our republished level), not a manual slider drag. */
+static bool auto_recent_touch(uint64_t window_ns)
+{
+    if (!&tb710fu_touch_last_mach) return false;
+    const uint64_t last = tb710fu_touch_last_mach();
+    if (!last) return false;
+    uint64_t now_ns = 0, last_ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+    absolutetime_to_nanoseconds(last, &last_ns);
+    return now_ns >= last_ns && (now_ns - last_ns) <= window_ns;
+}
+
 static void record_manual_trim_locked(uint32_t level)
 {
     if (!gAutoEnabled || !gAutoHasLux || !gAutoBaseLevel || !auto_touch_seen()) {
@@ -440,12 +463,16 @@ static void record_manual_trim_locked(uint32_t level)
         if (level) gAutoBootEchoLevel = level;
         return;
     }
-    /* user87: CoreBrightness echoes its own nits value on wake/republish; when it writes back
-     * the level the auto loop already chose, that must not be treated as a manual change or
-     * the auto target freezes at CoreBrightness's model value. */
+    const uint64_t nowNs = auto_now_ns();
+    if (!auto_recent_touch(3000000000ull)) {
+        /* no finger on screen: CoreBrightness echo, never a manual trim */
+        if (level) gAutoBootEchoLevel = level;
+        return;
+    }
+    /* Echoes of the level the auto loop already chose or published must not be mistaken
+     * for a manual slider drag. */
     if (gAutoGoalLevel && level + 60u >= gAutoGoalLevel && level <= gAutoGoalLevel + 60u) return;
-    /* user88: ignore the boot-time restored brightness echo until the user actually moves the
-     * slider away from it. */
+    if (gAutoLastPublishLevel && level + 60u >= gAutoLastPublishLevel && level <= gAutoLastPublishLevel + 60u) return;
     if (gAutoBootEchoLevel && level + 60u >= gAutoBootEchoLevel && level <= gAutoBootEchoLevel + 60u) return;
     int32_t delta = (int32_t)level - (int32_t)gAutoBaseLevel;
     if (delta < -2800) delta = -2800;
@@ -453,6 +480,9 @@ static void record_manual_trim_locked(uint32_t level)
     gAutoTrim = delta;
     gAutoGoalLevel = clamp_auto_level((int32_t)gAutoBaseLevel + gAutoTrim);
     gAutoBootEchoLevel = 0u;
+    /* Hold the manual choice for five minutes (sheng ALS controller's override pause)
+     * before ambient tracking resumes relative to the new trim. */
+    gAutoHoldUntilNs = nowNs + 300000000000ull;
     ++gAutoTrimUpdates;
 }
 
@@ -964,39 +994,67 @@ extern "C" void tb710fu_backlight_auto_lux(uint32_t milli_lux)
     if (milli_lux > gAutoMaxMlux) gAutoMaxMlux = milli_lux;
     if (!gAutoHasLux || gAutoJumpNext) {
         gAutoEmaMlux = milli_lux;
-    } else {
-        // Asymmetric EMA: 40% new weight on brightening, 25% on darkening for calm indoor feel
-        const uint32_t w = (milli_lux > gAutoEmaMlux) ? 4u : 2u;
-        gAutoEmaMlux = (uint32_t)(((uint64_t)gAutoEmaMlux * (10u - w) + (uint64_t)milli_lux * w) / 10u);
+    } else if (milli_lux > gAutoEmaMlux) {
+        /* sheng ALS model: brighten at alpha 1/4, dim gently at alpha 1/16 */
+        gAutoEmaMlux += (milli_lux - gAutoEmaMlux + 3u) / 4u;
+    } else if (milli_lux < gAutoEmaMlux) {
+        gAutoEmaMlux -= (gAutoEmaMlux - milli_lux + 15u) / 16u;
     }
     gAutoHasLux = true;
+    const uint64_t nowNs = auto_now_ns();
+    const bool hold = gAutoHoldUntilNs != 0u && nowNs < gAutoHoldUntilNs;
     const uint32_t base = tb710fu_backlight_level_for_mlux(gAutoEmaMlux);
-    const uint32_t goal = clamp_auto_level((int32_t)base + gAutoTrim);
-    const uint32_t cur = gEngines[0].savedLevel ? gEngines[0].savedLevel : base;
-    const uint32_t diff = (goal > cur) ? (goal - cur) : (cur - goal);
-    // Deadband of 40 levels (~1%) unless jumping immediately on wake or large swing
-    if (gAutoJumpNext || !gAutoBaseLevel || diff >= 40u) {
-        if (gAutoGoalLevel != goal) ++gAutoGoalChanges;
-        gAutoBaseLevel = base;
-        gAutoGoalLevel = goal;
+    if (!hold) {
+        const int32_t want = (int32_t)clamp_auto_level((int32_t)base + gAutoTrim);
+        /* Emission hysteresis from the sheng ALS controller: +15% / -20% (with a 64-level
+         * floor) before the goal moves, so sensor noise does not flap the panel. */
+        bool emit = gAutoJumpNext || !gAutoBaseLevel || !gAutoGoalLevel;
+        if (!emit && want > (int32_t)gAutoGoalLevel) {
+            const uint32_t diff = (uint32_t)want - gAutoGoalLevel;
+            uint32_t thresh = (gAutoGoalLevel * 15u) / 100u;
+            if (thresh < 64u) thresh = 64u;
+            emit = diff >= thresh;
+        } else if (!emit && want < (int32_t)gAutoGoalLevel) {
+            const uint32_t diff = gAutoGoalLevel - (uint32_t)want;
+            uint32_t thresh = (gAutoGoalLevel * 20u) / 100u;
+            if (thresh < 64u) thresh = 64u;
+            emit = diff >= thresh;
+        }
+        if (emit) {
+            gAutoBaseLevel = base;
+            const uint32_t goal = (uint32_t)want;
+            if (gAutoGoalLevel != goal) ++gAutoGoalChanges;
+            gAutoGoalLevel = goal;
+        }
     }
+    const uint32_t cur = gEngines[0].savedLevel ? gEngines[0].savedLevel : base;
     /* Apply large ambient swings (flashlight, cover) immediately instead of waiting for the
      * ramp tick; the tick alone left the flashlight test looking unresponsive. */
     const uint32_t goalDiff = (gAutoGoalLevel > cur) ? (gAutoGoalLevel - cur) : (cur - gAutoGoalLevel);
     const bool bigSwing = goalDiff >= 240u;
     uint32_t applied = 0u;
-    if (gAutoEnabled && (gAutoJumpNext || bigSwing) && panel_level_supported() && !tb710fu_backlight_is_off()) {
+    bool publish = false;
+    if (gAutoEnabled && gAutoGoalLevel && (gAutoJumpNext || bigSwing) &&
+        panel_level_supported() && !tb710fu_backlight_is_off()) {
         if (set_panel_level_locked(gAutoGoalLevel) == 0) {
             ++gAutoSets;
             gAutoJumpNext = false;
             applied = gEngines[0].savedLevel;
-            gAutoPublishedLevel = applied;
+            const uint32_t diff = (applied > gAutoLastPublishLevel) ? (applied - gAutoLastPublishLevel)
+                                                                   : (gAutoLastPublishLevel - applied);
+            if (applied != gAutoLastPublishLevel &&
+                (applied == gAutoGoalLevel || diff >= 16u || nowNs - gAutoLastPublishNs >= 400000000ull)) {
+                gAutoLastPublishLevel = applied;
+                gAutoLastPublishNs = nowNs;
+                publish = true;
+            }
         }
     }
     IOLockUnlock(lock);
-    /* user88: mirror the auto level into IODisplayParameters/CoreBrightness so the slider and
-     * CoreBrightness's model follow the kernel loop instead of fighting it. */
-    if (applied && &tb710fu_backlight_service_publish_level)
+    /* Mirror the settled/stepped auto level into IODisplayParameters/CoreBrightness at a
+     * bounded rate (never one property rebuild per ALS sample), so the slider follows the
+     * kernel loop without waking CoreBrightness/backboardd continuously. */
+    if (publish && applied && &tb710fu_backlight_service_publish_level)
         tb710fu_backlight_service_publish_level(applied);
 }
 
@@ -1006,6 +1064,11 @@ extern "C" bool tb710fu_backlight_auto_tick(void)
     if (!lock) return false;
     IOLockLock(lock);
     if (!gAutoEnabled || !gAutoHasLux || !gAutoGoalLevel || !panel_level_supported() || tb710fu_backlight_is_off()) {
+        IOLockUnlock(lock);
+        return false;
+    }
+    const uint64_t nowNs = auto_now_ns();
+    if (gAutoHoldUntilNs != 0u && nowNs < gAutoHoldUntilNs) {
         IOLockUnlock(lock);
         return false;
     }
@@ -1028,15 +1091,23 @@ extern "C" bool tb710fu_backlight_auto_tick(void)
         }
     }
     uint32_t applied = 0u;
+    bool publish = false;
     if (set_panel_level_locked(next) == 0) {
         ++gAutoSets;
         gAutoJumpNext = false;
         applied = gEngines[0].savedLevel;
-        gAutoPublishedLevel = applied;
+        const uint32_t diff = (applied > gAutoLastPublishLevel) ? (applied - gAutoLastPublishLevel)
+                                                               : (gAutoLastPublishLevel - applied);
+        if (applied != gAutoLastPublishLevel &&
+            (applied == goal || diff >= 16u || nowNs - gAutoLastPublishNs >= 400000000ull)) {
+            gAutoLastPublishLevel = applied;
+            gAutoLastPublishNs = nowNs;
+            publish = true;
+        }
     }
     const bool more = (gEngines[0].savedLevel != goal);
     IOLockUnlock(lock);
-    if (applied && &tb710fu_backlight_service_publish_level)
+    if (publish && applied && &tb710fu_backlight_service_publish_level)
         tb710fu_backlight_service_publish_level(applied);
     return more;
 }
@@ -1062,8 +1133,12 @@ extern "C" bool tb710fu_backlight_auto_override(uint32_t requested, uint32_t *ou
     IOLockLock(lock);
     bool override = false;
     uint32_t level = 0u;
-    if (!auto_touch_seen() && gAutoEnabled && gAutoHasLux && gAutoGoalLevel &&
-        panel_level_supported() && !tb710fu_backlight_is_off()) {
+    /* CoreBrightness writes without a finger on the screen are its own echoes (boot fade,
+     * wake restore, republished auto level), even after the first touch. Only a write
+     * within 3 s of a touch is the user dragging the slider, which sets the manual trim. */
+    if (gAutoEnabled && gAutoHasLux && gAutoGoalLevel &&
+        panel_level_supported() && !tb710fu_backlight_is_off() &&
+        !auto_recent_touch(3000000000ull)) {
         override = true;
         level = gAutoGoalLevel;
     }
