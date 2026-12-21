@@ -70,6 +70,20 @@ struct PowerSample {
 
 IOSimpleLock *gPowerSampleLock;
 PowerSample gPowerSample;
+// Compact history of the published power state, one entry per publish: read over CDC after a charging session
+// on a wall charger, when no USB console was attached. 64 entries cover about an hour at the 60 s refresh.
+struct PowerHistory {
+    uint32_t uptime_s;
+    int16_t battery_mv, battery_ma;
+    int16_t usb_mv, usb_ma;
+    uint16_t usb_limit_ma, charge_limit_ma;
+    uint8_t flags;          // 1 external, 2 charging, 4 status known, 8 external known
+    uint8_t adapter_type;
+    int8_t ucsi_state, pd_verified;
+};
+constexpr uint32_t kHistory = 64;
+PowerHistory gHistory[kHistory];
+uint32_t gHistoryHead, gHistoryCount;
 volatile int32_t native_power_ucsi_state = -1;
 volatile uint32_t native_power_ucsi_status_valid, native_power_ucsi_rdo, native_power_ucsi_changes;
 volatile uint32_t native_power_ucsi_errors, native_power_ucsi_polling, native_power_ucsi_pending;
@@ -259,6 +273,24 @@ class Tb710fuBattery : public IOPMPowerSource {
             const PowerSample sample = {s, bm.valid, bm.cycles_done, mach_absolute_time()};
             IOSimpleLockLock(lock);
             gPowerSample = sample;
+            uint64_t uptimeNs = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &uptimeNs);
+            PowerHistory entry = {};
+            entry.uptime_s = (uint32_t)(uptimeNs / 1000000000ull);
+            entry.battery_mv = (int16_t)s.voltage_mv;
+            entry.battery_ma = (int16_t)s.current_ma;
+            entry.usb_mv = (int16_t)s.adapter_mv;
+            entry.usb_ma = (int16_t)s.adapter_ma;
+            entry.usb_limit_ma = (uint16_t)(s.usb_limit_ua > 0 ? s.usb_limit_ua / 1000 : 0);
+            entry.charge_limit_ma = (uint16_t)(s.ctrl_limit_ua > 0 ? s.ctrl_limit_ua / 1000 : 0);
+            entry.flags = (uint8_t)((s.external ? 1 : 0) | (s.charging ? 2 : 0) |
+                                    (s.status_known ? 4 : 0) | (s.external_known ? 8 : 0));
+            entry.adapter_type = (uint8_t)(s.adapter_type < 0 ? 0 : s.adapter_type > 255 ? 255 : s.adapter_type);
+            entry.ucsi_state = (int8_t)__atomic_load_n(&native_power_ucsi_state, __ATOMIC_RELAXED);
+            entry.pd_verified = (int8_t)s.pd_verified;
+            gHistory[gHistoryHead] = entry;
+            gHistoryHead = (gHistoryHead + 1) % kHistory;
+            if (gHistoryCount < kHistory) ++gHistoryCount;
             IOSimpleLockUnlock(lock);
         }
         setBatteryInstalled(s.present);
@@ -497,6 +529,12 @@ extern "C" void tb710fu_battery_report(void)
         return;
     }
     const PowerSample sample = gPowerSample;
+    const uint32_t historyCount = gHistoryCount > kHistory ? kHistory : gHistoryCount;
+    const uint32_t shown = historyCount < 32u ? historyCount : 32u;
+    PowerHistory history[32];
+    for (uint32_t i = 0; i < shown; ++i) {
+        history[i] = gHistory[(gHistoryHead + kHistory - shown + i) % kHistory];
+    }
     IOSimpleLockUnlock(lock);
     if (!sample.time) {
         printf("TB710FU power: waiting for first PMIC GLINK refresh\n");
@@ -540,6 +578,15 @@ extern "C" void tb710fu_battery_report(void)
            (unsigned)__atomic_load_n(&native_power_limit_sets, __ATOMIC_RELAXED),
            (unsigned)__atomic_load_n(&native_power_limit_in_flight, __ATOMIC_RELAXED),
            s.adapter_mv, s.adapter_ma, s.adapter_watts, s.ctrl_limit_ua);
+    if (shown) {
+        printf("TB710FU powerlog: last %u of %u samples\n", shown, historyCount);
+        for (uint32_t i = 0; i < shown; ++i) {
+            const PowerHistory &h = history[i];
+            printf("TB710FU powerlog: t=%u bat=%d/%d usb=%d/%d fl=%x ad=%d pd=%d ucsi=%d lim=%u/%u\n",
+                   h.uptime_s, h.battery_mv, h.battery_ma, h.usb_mv, h.usb_ma, h.flags,
+                   h.adapter_type, h.pd_verified, h.ucsi_state, h.usb_limit_ma, h.charge_limit_ma);
+        }
+    }
 }
 
 extern "C" void tb710fu_battery_start(void)
