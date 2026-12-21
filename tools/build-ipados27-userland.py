@@ -278,7 +278,8 @@ def main():
     runtime = load_runtime_builder(args.unixnu)
 
     for required in ('bluetoothd', 'backboardd', 'BacklightMode.m', 'launchd.plist',
-                     'foreground_user_endpoints.plist', 'wpa_supplicant-2.12.tar.gz'):
+                     'foreground_user_endpoints.plist', 'wpa_supplicant-2.12.tar.gz',
+                     'aw88461_tb710fu.bin'):
         if not (inputs / required).is_file():
             raise SystemExit(f'missing vendored input: {inputs / required}')
 
@@ -315,6 +316,16 @@ def main():
         sign_supplicant(supplicant, work)
         build_backlight_mode(inputs, work, out, int(args.pagesize))
 
+        # CoreAudio speaker/microphone HAL plug-in (iOS driver bundle, flat layout)
+        # and the Awinic AW88461 ACF profile the kernel audio service replays.
+        audio_hal = work / 'audio-hal'
+        run([sys.executable, ROOT / 'scripts/build-tb710fu-audio-hal.py',
+             audio_hal, 'arm64e-apple-ios27.0'])
+        audio_bundle = audio_hal / 'Tb710fuAudio.driver'
+        shutil.copytree(audio_bundle, out / 'audio/Tb710fuAudio.driver')
+        (out / 'firmware').mkdir()
+        shutil.copyfile(inputs / 'aw88461_tb710fu.bin', out / 'firmware/aw88461_tb710fu.bin')
+
         daemons = work / 'daemons'
         daemons.mkdir()
         job = {
@@ -346,6 +357,7 @@ def main():
             'bluetooth-lib/UniXNUBacklightMode.dylib': cdhash(out / 'bluetooth-lib/UniXNUBacklightMode.dylib'),
             'wifi-bin/backboardd': cdhash(out / 'wifi-bin/backboardd'),
             'wifi-bin/unixnu-wpa_supplicant': cdhash(out / 'wifi-bin/unixnu-wpa_supplicant'),
+            'audio/Tb710fuAudio.driver/Tb710fuAudio': cdhash(out / 'audio/Tb710fuAudio.driver/Tb710fuAudio'),
             'xpc/launchd.plist': signature['cdhash'],
         }
         files = {}
@@ -357,6 +369,7 @@ def main():
             'bluetoothd_input_sha256': sha(inputs / 'bluetoothd'),
             'backboardd_input_sha256': BACKBOARDD_SHA256,
             'backlight_mode_input_sha256': BACKLIGHT_MODE_SHA256,
+            'aw88461_acf_input_sha256': sha(inputs / 'aw88461_tb710fu.bin'),
             'launchd_merge': {key: merge[key] for key in ('original_jobs', 'added_jobs', 'job_overrides')},
             'cdhashes': hashes,
             'files': files,

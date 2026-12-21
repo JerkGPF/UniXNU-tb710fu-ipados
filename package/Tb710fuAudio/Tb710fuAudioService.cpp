@@ -76,24 +76,31 @@ bool Tb710fuAudioUserClient::start(IOService *provider)
 {
     if (!IOUserClient::start(provider)) return false;
     device = OSDynamicCast(Tb710fuAudioDevice, provider);
-    if (device) __atomic_fetch_add(&native_tb710fu_audio_client[17], 1, __ATOMIC_RELAXED);
-    return device != nullptr;
+    if (!device) return false;
+    setProperty("IOUserClientDefaultLocking", kOSBooleanTrue);
+    __atomic_fetch_add(&native_tb710fu_audio_client[17], 1, __ATOMIC_RELAXED);
+    return true;
 }
 
 void Tb710fuAudioUserClient::stop(IOService *provider)
 {
-    if (device && startedStreams) device->startStop(startedStreams, 0);
+    Tb710fuAudioDevice *dev = device;
+    const uint32_t streams = startedStreams;
     startedStreams = 0;
     device = nullptr;
+    if (dev && streams) dev->startStop(streams, 0);
     IOUserClient::stop(provider);
 }
 
 IOReturn Tb710fuAudioUserClient::clientClose()
 {
-    if (device && startedStreams) device->startStop(startedStreams, 0);
+    Tb710fuAudioDevice *dev = device;
+    const uint32_t streams = startedStreams;
     startedStreams = 0;
     device = nullptr;
+    if (dev && streams) dev->startStop(streams, 0);
     __atomic_fetch_add(&native_tb710fu_audio_client[1], 1, __ATOMIC_RELAXED);
+    terminate();
     return kIOReturnSuccess;
 }
 
@@ -101,10 +108,13 @@ IOReturn Tb710fuAudioUserClient::clientClose()
  * together made "open=2 close=4" look like two extra closes. */
 IOReturn Tb710fuAudioUserClient::clientDied()
 {
-    if (device && startedStreams) device->startStop(startedStreams, 0);
+    Tb710fuAudioDevice *dev = device;
+    const uint32_t streams = startedStreams;
     startedStreams = 0;
     device = nullptr;
+    if (dev && streams) dev->startStop(streams, 0);
     __atomic_fetch_add(&native_tb710fu_audio_client[16], 1, __ATOMIC_RELAXED);
+    terminate();
     return kIOReturnSuccess;
 }
 

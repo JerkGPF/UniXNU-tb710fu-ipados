@@ -57,6 +57,7 @@ struct Tb710fuBtVscShim {
     uint32_t classicConnectLogs;
     uint32_t connRequests;      // Connection Request (0x04) events: the device paged us
     uint32_t leConnects;        // LE Connection Complete (0x3e/0x01) events, any status
+    uint32_t pairLogs;          // bounded classic pairing/authentication command and event lines
     uint8_t  peerAddr[6];       // peer of the last connection event, for the summary line
     uint8_t  peerAddrKind;      // 0 = BR/EDR, 1 = LE
 
@@ -85,6 +86,7 @@ struct Tb710fuBtVscShim {
         classicConnectLogs = 0;
         connRequests = 0;
         leConnects = 0;
+        pairLogs = 0;
         peerAddr[0] = peerAddr[1] = peerAddr[2] = 0;
         peerAddr[3] = peerAddr[4] = peerAddr[5] = 0;
         peerAddrKind = 0;
@@ -92,6 +94,13 @@ struct Tb710fuBtVscShim {
     }
 
     void sanitizeStandardCmd(uint16_t opcode, uint8_t *params, uint8_t plen) {
+        if ((opcode >> 10) == 1u && pairLogs < 64u) {
+            ++pairLogs;
+            printf("TB710FU BT shim: link ctrl cmd op=0x%04x plen=%u p0=%02x p1=%02x p2=%02x p3=%02x p4=%02x p5=%02x\n",
+                   opcode, plen, plen > 0 ? params[0] : 0u, plen > 1 ? params[1] : 0u,
+                   plen > 2 ? params[2] : 0u, plen > 3 ? params[3] : 0u,
+                   plen > 4 ? params[4] : 0u, plen > 5 ? params[5] : 0u);
+        }
         if (opcode == 0x0c03u) {
             hasRandomAddress = false;
         } else if (opcode == 0x2005u && plen == 6u) {
@@ -186,6 +195,18 @@ struct Tb710fuBtVscShim {
     void noteEvent(const uint8_t *ev, size_t len) {
         if (len < 4u) return;
         const uint8_t event = ev[1];
+        if ((event == 0x05u || event == 0x07u || event == 0x09u || event == 0x0au ||
+             event == 0x0bu || event == 0x0cu || event == 0x0du || event == 0x16u ||
+             event == 0x22u || event == 0x2bu || event == 0x2cu || event == 0x2fu ||
+             event == 0x30u || event == 0x31u || event == 0x36u || event == 0x3bu ||
+             event == 0x3cu) && pairLogs < 128u) {
+            uint8_t d[9] = {};
+            const size_t n = len > 3u ? (len - 3u < sizeof(d) ? len - 3u : sizeof(d)) : 0u;
+            for (size_t i = 0; i < n; ++i) d[i] = ev[3u + i];
+            ++pairLogs;
+            printf("TB710FU BT: pair event=0x%02x len=%u p0=%02x p1=%02x p2=%02x p3=%02x p4=%02x p5=%02x p6=%02x p7=%02x p8=%02x\n",
+                   event, (unsigned)len, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8]);
+        }
         if (event == 0x03u && len >= 14u) {
             /* Connection Complete: status, handle(2), bdaddr(6), link_type, encryption_enabled */
             ++classicConnects;

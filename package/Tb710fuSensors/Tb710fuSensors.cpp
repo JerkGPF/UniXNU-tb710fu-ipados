@@ -139,7 +139,8 @@ struct SensorsState {
     uint32_t gravEvents = 0;
     volatile int32_t gravMms2[3] = {0, 0, 0};
     volatile uint32_t gravValid = 0;
-    // Gyroscope ("gyro", 20 Hz streaming, milli-rad/s)
+    // Gyroscope ("gyro", 20 Hz streaming, milli-rad/s; opt-in via tb710fu-gyro=1)
+    bool     gyroEnabled = false;
     bool     gyroSuidSent = false;
     bool     gyroSuidFound = false;
     SscSuid  gyroSuid{};
@@ -148,6 +149,7 @@ struct SensorsState {
     uint32_t gyroEvents = 0;
     volatile int32_t gyroMrads[3] = {0, 0, 0};
     volatile uint32_t gyroValid = 0;
+    bool     screenPaused = false;
     // Orientation (0, 90, 180, 270; -1 unavailable)
     volatile int32_t orientationDeg = -1;
     // HID bridge sync
@@ -659,7 +661,8 @@ static void sscWorker(void *, wait_result_t)
             IOSleep(1000);
             continue;
         }
-        (void)waitVar(&gSens.qrtrEvents, ramping ? 100u : 250u);
+        const bool panelOff = tb710fu_backlight_is_off();
+        (void)waitVar(&gSens.qrtrEvents, panelOff ? 1000u : (ramping ? 100u : 250u));
 
         const bool linkUp = __atomic_load_n(&gSens.qrtrLinkUp, __ATOMIC_ACQUIRE) != 0;
         if (linkUp && !qrtrStarted) {
@@ -721,7 +724,29 @@ static void sscWorker(void *, wait_result_t)
         }
 
         const uint64_t now = nowMs();
+        const bool screenOffNow = tb710fu_backlight_is_off();
         if (gSens.snsUp) {
+            if (screenOffNow && !gSens.screenPaused) {
+                // Pause streaming IMU/ALS subscriptions while the panel is dark so ADSP + QRTR
+                // stop waking APPS at 30-50 Hz throughout standby.
+                if (gSens.suidFound && gSens.subSent) sendSscRequest(&gSens.alsSuid, SSC_MSG_DISABLE_REQ, nullptr, 0);
+                if (gSens.accelSuidFound && gSens.accelSubSent) sendSscRequest(&gSens.accelSuid, SSC_MSG_DISABLE_REQ, nullptr, 0);
+                if (gSens.gravSuidFound && gSens.gravSubSent) sendSscRequest(&gSens.gravSuid, SSC_MSG_DISABLE_REQ, nullptr, 0);
+                if (gSens.gyroSuidFound && gSens.gyroSubSent) sendSscRequest(&gSens.gyroSuid, SSC_MSG_DISABLE_REQ, nullptr, 0);
+                gSens.subSent = false;
+                gSens.accelSubSent = false;
+                gSens.gravSubSent = false;
+                gSens.gyroSubSent = false;
+                gSens.screenPaused = true;
+            } else if (!screenOffNow && gSens.screenPaused) {
+                gSens.screenPaused = false;
+                gSens.lastReqMs = 0;
+                gSens.accelLastReqMs = 0;
+                gSens.gravLastReqMs = 0;
+                gSens.gyroLastReqMs = 0;
+            }
+        }
+        if (gSens.snsUp && !screenOffNow) {
             // 1. Ambient light (STK6B9X, on-change)
             if (!gSens.suidFound && (!gSens.suidSent || now - gSens.lastReqMs >= 3000u)) {
                 uint8_t suidReq[64];
@@ -730,8 +755,8 @@ static void sscWorker(void *, wait_result_t)
                     sendSscRequest(&ssc_suid_lookup, SSC_MSG_SUID_REQ, suidReq, n);
                     gSens.suidSent = true;
                 }
-            } else if (gSens.suidFound && gSens.alsEvents == 0u &&
-                       (!gSens.subSent || now - gSens.lastReqMs >= 3000u)) {
+            } else if (gSens.suidFound &&
+                       (!gSens.subSent || (gSens.alsEvents == 0u && now - gSens.lastReqMs >= 3000u))) {
                 sendSscRequest(&gSens.alsSuid, SSC_MSG_ON_CHANGE_CONFIG, nullptr, 0);
                 gSens.subSent = true;
             }
@@ -745,8 +770,8 @@ static void sscWorker(void *, wait_result_t)
                     gSens.accelSuidSent = true;
                     gSens.accelLastReqMs = now;
                 }
-            } else if (gSens.accelSuidFound && gSens.accelEvents == 0u &&
-                       (!gSens.accelSubSent || now - gSens.accelLastReqMs >= 3000u)) {
+            } else if (gSens.accelSuidFound &&
+                       (!gSens.accelSubSent || (gSens.accelEvents == 0u && now - gSens.accelLastReqMs >= 3000u))) {
                 uint8_t cfg[16];
                 const uint32_t n = ssc_build_sensor_config(cfg, sizeof(cfg), kAccelRate20HzBits);
                 if (n) {
@@ -765,8 +790,8 @@ static void sscWorker(void *, wait_result_t)
                     gSens.gravSuidSent = true;
                     gSens.gravLastReqMs = now;
                 }
-            } else if (gSens.gravSuidFound && gSens.gravEvents == 0u &&
-                       (!gSens.gravSubSent || now - gSens.gravLastReqMs >= 3000u)) {
+            } else if (gSens.gravSuidFound &&
+                       (!gSens.gravSubSent || (gSens.gravEvents == 0u && now - gSens.gravLastReqMs >= 3000u))) {
                 uint8_t cfg[16];
                 const uint32_t n = ssc_build_sensor_config(cfg, sizeof(cfg), kGravRate10HzBits);
                 if (n) {
@@ -776,23 +801,25 @@ static void sscWorker(void *, wait_result_t)
                 }
             }
 
-            // 4. Physical 3-axis Gyroscope ("gyro", 20 Hz, rad/s -> milli-rad/s)
-            if (!gSens.gyroSuidFound && (!gSens.gyroSuidSent || now - gSens.gyroLastReqMs >= 3000u)) {
-                uint8_t suidReq[64];
-                const uint32_t n = ssc_build_suid_req(suidReq, sizeof(suidReq), "gyro", 1, 1);
-                if (n) {
-                    sendSscRequest(&ssc_suid_lookup, SSC_MSG_SUID_REQ, suidReq, n);
-                    gSens.gyroSuidSent = true;
-                    gSens.gyroLastReqMs = now;
-                }
-            } else if (gSens.gyroSuidFound && gSens.gyroEvents == 0u &&
-                       (!gSens.gyroSubSent || now - gSens.gyroLastReqMs >= 3000u)) {
-                uint8_t cfg[16];
-                const uint32_t n = ssc_build_sensor_config(cfg, sizeof(cfg), kAccelRate20HzBits);
-                if (n) {
-                    sendSscRequest(&gSens.gyroSuid, SSC_MSG_SENSOR_CONFIG, cfg, n);
-                    gSens.gyroSubSent = true;
-                    gSens.gyroLastReqMs = now;
+            // 4. Physical 3-axis Gyroscope ("gyro", 20 Hz; opt-in via tb710fu-gyro=1)
+            if (gSens.gyroEnabled) {
+                if (!gSens.gyroSuidFound && (!gSens.gyroSuidSent || now - gSens.gyroLastReqMs >= 3000u)) {
+                    uint8_t suidReq[64];
+                    const uint32_t n = ssc_build_suid_req(suidReq, sizeof(suidReq), "gyro", 1, 1);
+                    if (n) {
+                        sendSscRequest(&ssc_suid_lookup, SSC_MSG_SUID_REQ, suidReq, n);
+                        gSens.gyroSuidSent = true;
+                        gSens.gyroLastReqMs = now;
+                    }
+                } else if (gSens.gyroSuidFound &&
+                           (!gSens.gyroSubSent || (gSens.gyroEvents == 0u && now - gSens.gyroLastReqMs >= 3000u))) {
+                    uint8_t cfg[16];
+                    const uint32_t n = ssc_build_sensor_config(cfg, sizeof(cfg), kAccelRate20HzBits);
+                    if (n) {
+                        sendSscRequest(&gSens.gyroSuid, SSC_MSG_SENSOR_CONFIG, cfg, n);
+                        gSens.gyroSubSent = true;
+                        gSens.gyroLastReqMs = now;
+                    }
                 }
             }
         }
@@ -842,10 +869,18 @@ extern "C" void tb710fu_sensors_start(void)
         }
     }
 
+    unsigned gyroEn = 0;
+    PE_parse_boot_argn("tb710fu-gyro", &gyroEn, sizeof(gyroEn));
+    gSens.gyroEnabled = gyroEn != 0u;
+
     // 2. Allocate core structures and register GLINK channels immediately so ADSP OPENs are answered
     gSens.rpcCore  = static_cast<SsrCore *>(IOMallocZeroData(sizeof(SsrCore)));
     gSens.qrtrRing = static_cast<QrtrPkt *>(IOMallocZeroData(sizeof(QrtrPkt) * kQrtrRingSlots));
-    if (!gSens.rpcCore || !gSens.qrtrRing) return;
+    if (!gSens.rpcCore || !gSens.qrtrRing) {
+        if (gSens.rpcCore) { IOFreeData(gSens.rpcCore, sizeof(SsrCore)); gSens.rpcCore = nullptr; }
+        if (gSens.qrtrRing) { IOFreeData(gSens.qrtrRing, sizeof(QrtrPkt) * kQrtrRingSlots); gSens.qrtrRing = nullptr; }
+        return;
+    }
 
     static const Tb710fuPowerLinkClient kRpcClient  = {rpcLinkState, rpcLinkReceive};
     static const Tb710fuPowerLinkClient kQrtrClient = {qrtrLinkState, qrtrLinkReceive};

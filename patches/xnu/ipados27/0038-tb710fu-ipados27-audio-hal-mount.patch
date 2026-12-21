@@ -1,0 +1,20 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index fa195f0..4d579a0 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8868,6 +8868,15 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 	printf("TB710FU runtime: xpc=%d/%d wifi-bin=%d/%d bt-lib=%d/%d bt-bin=%d/%d\n",
+ 	    native_xpc_stage, native_xpc_status, native_wifi_bin_stage, native_wifi_bin_status,
+ 	    native_bt_lib_stage, native_bt_lib_status, native_bt_bin_stage, native_bt_bin_status);
++	/* The board's CoreAudio speaker/microphone plug-in next to the system's (the audio server
++	 * loads every driver bundle in this directory). */
++	static const char audio_source[] = "/private/var/ngpu/audio", audio_point[] = "/System/Library/Audio/Plug-Ins/HAL";
++	static volatile int native_audio_stage = 0, native_audio_status = -1;
++	native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),
++	    "/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver",
++	    "/System/Library/Audio/Plug-Ins/HAL/Tb710fuAudio.driver/Info.plist",
++	    &native_audio_stage, &native_audio_status);
++	printf("TB710FU runtime: audio=%d/%d\n", native_audio_stage, native_audio_status);
+ 	/* iPadOS 27 (24A446): the default wallpaper 7570's 1032w-1376h variant, with PNG images in place of its HEIC ones. */
+ 	static const char wallpaper_source[] = "/private/var/ngpu/wallpaper",
+ 	    wallpaper_point[] = "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"

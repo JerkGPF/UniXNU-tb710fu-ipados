@@ -35,3 +35,4 @@
 ../core/0025-tb710fu-platform-sleep.patch
 0036-tb710fu-ipados27-sleep-without-pcs.patch
 0037-tb710fu-ipados27-wifi-bt-runtime.patch
+0038-tb710fu-ipados27-audio-hal-mount.patch

@@ -1,5 +1,5 @@
 diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
-index d3cd6e8..a8ba8cf 100644
+index d3cd6e8..46e0a21 100644
 --- a/osfmk/vm/vm_dyld_pager.c
 +++ b/osfmk/vm/vm_dyld_pager.c
 @@ -145,12 +145,12 @@ const struct memory_object_pager_ops dyld_pager_ops = {
@@ -19,7 +19,20 @@ index d3cd6e8..a8ba8cf 100644
  #if __arm64__
  	bool      nospec_delta_valid = false;
  	SPECULATION_GUARD_ZEROING_XXX(
-@@ -372,7 +372,8 @@ fixupPage64(
+@@ -243,6 +243,12 @@ struct dyld_pager {
+ 	memory_object_offset_t  dyld_file_offset[MWL_MAX_REGION_COUNT];
+ 	mach_vm_address_t       dyld_address[MWL_MAX_REGION_COUNT];
+ 	mach_vm_size_t          dyld_size[MWL_MAX_REGION_COUNT];
++	/* One-entry cache of the last fixed-up 16 KiB page (4 KiB kernel on a 16 KiB cache). */
++	uint8_t                *dyld_fixup_cache;
++	uint32_t                dyld_fixup_cache_size;
++	uint64_t                dyld_fixup_cache_base;
++	bool                    dyld_fixup_cache_valid;
++	lck_mtx_t               dyld_fixup_lock;
+ #if defined(HAS_APPLE_PAC)
+ 	uint64_t                dyld_a_key;
+ #endif /* defined(HAS_APPLE_PAC) */
+@@ -372,7 +378,8 @@ fixupPage64(
  	struct mwl_info_hdr                   *hdr = (struct mwl_info_hdr *)link_info;
  	uint64_t                              *bindsArray  = (uint64_t *)((uintptr_t)hdr + hdr->mwli_binds_offset);
  	uint16_t                              firstStartOffset = segInfo->page_start[pageIndex];
@@ -29,7 +42,7 @@ index d3cd6e8..a8ba8cf 100644
  	//  For DYLD_CHAINED_PTR_64 (arm64 and x86_64) and DYLD_CHAINED_PTR_32 (arm64_32) the stride is always 4
  	uint64_t                              step_multiplier = 4; // 4-byte stride
  	/*
-@@ -428,7 +429,7 @@ fixupPage64(
+@@ -428,7 +435,7 @@ fixupPage64(
  		}
  		/* shifts chain to a delta, chain cannot be used to access outside of page speculatively after this point */
  		bool crossing_page = false;
@@ -38,27 +51,7 @@ index d3cd6e8..a8ba8cf 100644
  		if (crossing_page) {
  			return KERN_FAILURE;
  		}
-@@ -585,11 +586,19 @@ signPointer(
- 	switch (key) {
- 	case ptrauth_key_asia:
- 	case ptrauth_key_asda:
- 		if (pager->dyld_a_key == 0 || arm_user_jop_disabled()) {
- 			*signedAddr = unsignedAddr;
- 		} else {
- 			*signedAddr = (uintptr_t)pmap_sign_user_ptr((void *)unsignedAddr, key, extendedDiscriminator, pager->dyld_a_key);
- 		}
-+		static int sheng_sign_logged = 0;
-+		if (!sheng_sign_logged) {
-+			sheng_sign_logged = 1;
-+			printf("sheng-sign: unsignedAddr=0x%llx key=%d addrDiv=%d diversity=0x%x disc=0x%llx a_key=0x%llx result=0x%llx\n",
-+			    (unsigned long long)unsignedAddr, key, addrDiv, diversity,
-+			    (unsigned long long)extendedDiscriminator, (unsigned long long)pager->dyld_a_key,
-+			    (unsigned long long)*signedAddr);
-+		}
- 		break;
- 
- 	default:
-@@ -619,7 +628,8 @@ fixupPageAuth64(
+@@ -619,7 +626,8 @@ fixupPageAuth64(
  	uint32_t             link_info_size = pager->dyld_link_info_size;
  	struct mwl_info_hdr  *hdr = (struct mwl_info_hdr *)link_info;
  	uint64_t             *bindsArray = (uint64_t*)((uintptr_t)link_info + hdr->mwli_binds_offset);
@@ -68,20 +61,7 @@ index d3cd6e8..a8ba8cf 100644
  	bool                 valid_chain = false;
  	uint64_t             step_multiplier = 8; // always 8-bytes stride for arm64e pages
  
-@@ -664,6 +674,12 @@ fixupPageAuth64(
- 		/* delta that can be used speculatively */
- 		delta = (value >> 51) & 0x7FF;
- 		delta *= step_multiplier;
-+		static int sheng_fixup64_logged = 0;
-+		if (sheng_fixup64_logged < 12) {
-+			printf("sheng-chain[%d]: off=0x%llx value=0x%llx\n",
-+			    sheng_fixup64_logged, (unsigned long long)((uintptr_t)chain - contents), (unsigned long long)value);
-+			sheng_fixup64_logged++;
-+		}
- 		bool isAuth = (value & 0x8000000000000000ULL);
- 		bool isBind = (value & 0x4000000000000000ULL);
- 		if (isAuth) {
-@@ -719,7 +735,7 @@ fixupPageAuth64(
+@@ -719,7 +727,7 @@ fixupPageAuth64(
  			}
  		}
  		bool crossing_page = false;;
@@ -90,7 +70,7 @@ index d3cd6e8..a8ba8cf 100644
  
  		if (crossing_page) {
  			return KERN_FAILURE;
-@@ -742,7 +758,8 @@ fixupCachePageAuth64(
+@@ -742,7 +750,8 @@ fixupCachePageAuth64(
  	void                 *link_info = pager->dyld_link_info;
  	uint32_t             link_info_size = pager->dyld_link_info_size;
  	struct mwl_info_hdr  *hdr = (struct mwl_info_hdr *)link_info;
@@ -100,21 +80,7 @@ index d3cd6e8..a8ba8cf 100644
  	bool                 valid_chain = false;
  	uint64_t             step_multiplier = 8; // always 8-bytes stride for arm64e
  
-@@ -786,6 +803,13 @@ fixupCachePageAuth64(
- 		/* delta that can be used speculatively */
- 		delta = (value >> 52) & 0x7FF;
- 		delta *= step_multiplier;
-+		static int sheng_fixup_logged = 0;
-+		if (!sheng_fixup_logged) {
-+			sheng_fixup_logged = 1;
-+			printf("sheng-fixup: value=0x%llx image_address=0x%llx slide=0x%llx startOff=0x%x pageIndex=%u userVA=0x%llx\n",
-+			    (unsigned long long)value, (unsigned long long)hdr->mwli_image_address,
-+			    (unsigned long long)hdr->mwli_slide, firstStartOffset, pageIndex, (unsigned long long)userVA);
-+		}
- 		bool isAuth = (value & 0x8000000000000000ULL);
- 		if (isAuth) {
- 			bool        addrDiv = ((value & (1ULL << 50)) != 0);
-@@ -806,7 +830,7 @@ fixupCachePageAuth64(
+@@ -806,7 +815,7 @@ fixupCachePageAuth64(
  			*chain = target + high8;
  		}
  		bool crossing_page = false;
@@ -123,23 +89,16 @@ index d3cd6e8..a8ba8cf 100644
  		if (crossing_page) {
  			return KERN_FAILURE;
  		}
-@@ -865,7 +889,14 @@ fixup_page(
+@@ -865,7 +874,7 @@ fixup_page(
  		segEndAddress = segStartAddress + seg->page_count * seg->page_size;
  		if (segStartAddress <= userVA && userVA < segEndAddress) {
  			segInfo = seg;
 -			pageIndex = (uint32_t)(userVA - segStartAddress) / PAGE_SIZE;
 +			pageIndex = (uint32_t)(userVA - segStartAddress) / seg->page_size;
-+			static int sheng_mwl_logged = 0;
-+			if (!sheng_mwl_logged) {
-+				sheng_mwl_logged = 1;
-+				printf("sheng-mwl: fmt=0x%x hdr_page_size=0x%x seg_page_size=0x%x seg_count=%u pageIndex=%u userVA=0x%llx segStart=0x%llx\n",
-+				    hdr->mwli_pointer_format, hdr->mwli_page_size, seg->page_size, seg->page_count, pageIndex,
-+				    (unsigned long long)userVA, (unsigned long long)segStartAddress);
-+			}
  
  			/* ensure seg->size fits in link_info_size */
  			if ((uintptr_t)seg + seg->size > (uintptr_t)link_info + link_info_size) {
-@@ -954,6 +985,82 @@ fixup_page(
+@@ -954,6 +963,73 @@ fixup_page(
  	return KERN_SUCCESS;
  }
  
@@ -198,15 +157,6 @@ index d3cd6e8..a8ba8cf 100644
 +	if (!tainted) {
 +		bcopy(source, buffer, PAGE_SIZE);
 +	}
-+	static int sheng_peek_logged = 0;
-+	if (sheng_peek_logged < 8) {
-+		uint64_t first8 = 0;
-+		memcpy(&first8, buffer, sizeof(first8));
-+		printf("sheng-peek[%d]: off=0x%llx tainted=%d first8=0x%llx pnum=0x%x page_obj=%p top_obj=%p\n",
-+		    sheng_peek_logged, (unsigned long long)backing_offset, tainted, (unsigned long long)first8,
-+		    (unsigned int)VM_PAGE_GET_PHYS_PAGE(page), (void *)page_object, (void *)VM_PAGE_OBJECT(top_page));
-+		sheng_peek_logged++;
-+	}
 +	vm_page_wakeup_done(page_object, page);
 +	vm_object_paging_end(page_object);
 +	vm_object_unlock(page_object);
@@ -222,7 +172,7 @@ index d3cd6e8..a8ba8cf 100644
  /*
   * dyld_pager_data_request()
   *
-@@ -991,6 +1098,10 @@ dyld_pager_data_request(
+@@ -991,6 +1067,10 @@ dyld_pager_data_request(
  	struct mwl_info_hdr     *hdr;
  	uint32_t                r;
  	uint64_t                userVA;
@@ -233,7 +183,7 @@ index d3cd6e8..a8ba8cf 100644
  
  	fault_info.stealth = TRUE;
  	fault_info.io_sync = FALSE;
-@@ -1003,6 +1114,7 @@ dyld_pager_data_request(
+@@ -1003,6 +1083,7 @@ dyld_pager_data_request(
  	assert(os_ref_get_count_raw(&pager->dyld_ref_count) > 1); /* pager is alive */
  	assert(pager->dyld_is_mapped); /* pager is mapped */
  	hdr = (struct mwl_info_hdr *)pager->dyld_link_info;
@@ -241,86 +191,136 @@ index d3cd6e8..a8ba8cf 100644
  
  	/*
  	 * Gather in a UPL all the VM pages requested by VM.
-@@ -1041,6 +1153,20 @@ dyld_pager_data_request(
+@@ -1041,6 +1122,13 @@ dyld_pager_data_request(
  	assert(src_top_object != VM_OBJECT_NULL);
  	vm_object_reference(src_top_object); /* keep the source object alive */
  
 +	/*
-+	 * 16 KiB fixup pages on a 4 KiB kernel: assemble the whole fixup page in a scratch
-+	 * buffer, apply the chain once, then copy out the requested 4 KiB part.
++	 * 16 KiB fixup pages on a 4 KiB kernel: the scratch buffer is allocated on the first
++	 * cache miss and the fixed page is kept in the pager's one-entry cache for the other
++	 * 4 KiB faults of the same 16 KiB page. The chain walk finds page boundaries from the
++	 * buffer address, so align the scratch buffer to the fixup page size.
 +	 */
-+	if (mwli_page_size > PAGE_SIZE) {
-+		/* The chain walk finds page boundaries from the buffer address, so align it to the fixup page size. */
-+		fixup_alloc = kalloc_data(2 * (vm_size_t)mwli_page_size, Z_WAITOK);
-+		if (fixup_alloc == NULL) {
-+			retval = KERN_RESOURCE_SHORTAGE;
-+			goto done;
-+		}
-+		fixup_buffer = (void *)(((uintptr_t)fixup_alloc + mwli_page_size - 1) & ~((uintptr_t)mwli_page_size - 1));
-+	}
 +
  	/*
  	 * Fill in the contents of the pages requested by VM.
  	 */
-@@ -1164,6 +1290,16 @@ retry_src_fault:
+@@ -1164,6 +1252,7 @@ retry_src_fault:
  		 */
  		bcopy((const char *)src_vaddr, (char *)dst_vaddr, PAGE_SIZE);
  
-+		static int sheng_src_logged = 0;
-+		if (sheng_src_logged < 4) {
-+			uint64_t src8 = 0;
-+			memcpy(&src8, (const void *)src_vaddr, sizeof(src8));
-+			printf("sheng-src[%d]: off=0x%llx src8=0x%llx src_pnum=0x%x\n",
-+			    sheng_src_logged, (unsigned long long)(offset + cur_offset), (unsigned long long)src8,
-+			    (unsigned int)VM_PAGE_GET_PHYS_PAGE(src_page));
-+			sheng_src_logged++;
-+		}
 +
  		/*
  		 * Figure out what the original user virtual address was, based on the offset.
  		 */
-@@ -1187,6 +1323,34 @@ retry_src_fault:
+@@ -1187,6 +1276,66 @@ retry_src_fault:
  				panic("%s(): Range not found for offset 0x%llx", __func__, (long long)cur_offset);
  			}
  			retval = KERN_FAILURE;
 +		} else if (mwli_page_size > PAGE_SIZE) {
-+			/* Assemble the whole fixup page, apply the chain once, copy out the requested part. */
++			/* Assemble the whole fixup page, apply the chain once, copy out the requested part.
++			 * The one-entry per-pager cache serves the remaining 4 KiB faults of the same
++			 * 16 KiB page without faulting the other three pages or fixing the chain again. */
 +			vm_object_offset_t page_off = offset + cur_offset;
 +			vm_object_offset_t base_off = page_off & ~(vm_object_offset_t)(mwli_page_size - 1);
 +			uint32_t part = (uint32_t)((page_off - base_off) / PAGE_SIZE);
 +			uint64_t base_userVA = userVA - (uint64_t)(page_off - base_off);
++			bool hit = false;
 +
-+			/* The current page's source is already faulted and still mapped; fill the rest by peeking. */
-+			bcopy((const char *)src_vaddr, (char *)fixup_buffer + (vm_offset_t)part * PAGE_SIZE, PAGE_SIZE);
-+			retval = KERN_SUCCESS;
-+			for (i = 0; i < mwli_page_size / PAGE_SIZE; ++i) {
-+				if (i == part) {
-+					continue;
-+				}
-+				kr = dyld_pager_peek(src_top_object, base_off + (vm_object_offset_t)i * PAGE_SIZE,
-+				    (char *)fixup_buffer + (vm_offset_t)i * PAGE_SIZE, &fault_info);
-+				if (kr != KERN_SUCCESS) {
-+					retval = kr;
-+					break;
-+				}
++			lck_mtx_lock(&pager->dyld_fixup_lock);
++			if (pager->dyld_fixup_cache && pager->dyld_fixup_cache_valid &&
++			    pager->dyld_fixup_cache_base == (uint64_t)base_off) {
++				bcopy(pager->dyld_fixup_cache + (vm_offset_t)part * PAGE_SIZE, (char *)dst_vaddr, PAGE_SIZE);
++				hit = true;
 +			}
-+			if (retval == KERN_SUCCESS) {
-+				if (fixup_page((vm_offset_t)fixup_buffer, base_userVA, pager) != KERN_SUCCESS) {
-+					retval = KERN_FAILURE;
++			lck_mtx_unlock(&pager->dyld_fixup_lock);
++			if (hit) {
++				retval = KERN_SUCCESS;
++			} else {
++				if (fixup_alloc == NULL) {
++					fixup_alloc = kalloc_data(2 * (vm_size_t)mwli_page_size, Z_WAITOK);
++					if (fixup_alloc != NULL) {
++						fixup_buffer = (void *)(((uintptr_t)fixup_alloc + mwli_page_size - 1) &
++						    ~((uintptr_t)mwli_page_size - 1));
++					}
++				}
++				if (fixup_alloc == NULL) {
++					retval = KERN_RESOURCE_SHORTAGE;
 +				} else {
-+					bcopy((const char *)fixup_buffer + (vm_offset_t)part * PAGE_SIZE, (char *)dst_vaddr, PAGE_SIZE);
++					/* The current page's source is already faulted and still mapped; fill the rest by peeking. */
++					bcopy((const char *)src_vaddr, (char *)fixup_buffer + (vm_offset_t)part * PAGE_SIZE, PAGE_SIZE);
++					retval = KERN_SUCCESS;
++					for (i = 0; i < mwli_page_size / PAGE_SIZE; ++i) {
++						if (i == part) {
++							continue;
++						}
++						kr = dyld_pager_peek(src_top_object, base_off + (vm_object_offset_t)i * PAGE_SIZE,
++						    (char *)fixup_buffer + (vm_offset_t)i * PAGE_SIZE, &fault_info);
++						if (kr != KERN_SUCCESS) {
++							retval = kr;
++							break;
++						}
++					}
++					if (retval == KERN_SUCCESS) {
++						if (fixup_page((vm_offset_t)fixup_buffer, base_userVA, pager) != KERN_SUCCESS) {
++							retval = KERN_FAILURE;
++						} else {
++							bcopy((const char *)fixup_buffer + (vm_offset_t)part * PAGE_SIZE, (char *)dst_vaddr, PAGE_SIZE);
++							if (pager->dyld_fixup_cache) {
++								lck_mtx_lock(&pager->dyld_fixup_lock);
++								bcopy((const char *)fixup_buffer, (char *)pager->dyld_fixup_cache, mwli_page_size);
++								pager->dyld_fixup_cache_base = (uint64_t)base_off;
++								pager->dyld_fixup_cache_valid = TRUE;
++								lck_mtx_unlock(&pager->dyld_fixup_lock);
++							}
++						}
++					}
 +				}
 +			}
  		} else if (fixup_page(dst_vaddr, userVA, pager) != KERN_SUCCESS) {
  			/* KDBG / printf was done under fixup_page() */
  			retval = KERN_FAILURE;
-@@ -1253,6 +1417,9 @@ done:
+@@ -1253,6 +1402,9 @@ done:
  	if (src_top_object != VM_OBJECT_NULL) {
  		vm_object_deallocate(src_top_object);
  	}
-+	if (fixup_alloc != NULL) {
++	if (fixup_alloc != NULL && mwli_page_size > PAGE_SIZE) {
 +		kfree_data(fixup_alloc, 2 * (vm_size_t)mwli_page_size);
 +	}
  	return retval;
  }
  
+@@ -1346,6 +1498,12 @@ dyld_pager_deallocate_internal(
+ 
+ 		kfree_data(pager->dyld_link_info, pager->dyld_link_info_size);
+ 		pager->dyld_link_info = NULL;
++		lck_mtx_destroy(&pager->dyld_fixup_lock, &dyld_pager_lck_grp);
++		if (pager->dyld_fixup_cache) {
++			kfree_data(pager->dyld_fixup_cache, pager->dyld_fixup_cache_size);
++			pager->dyld_fixup_cache = NULL;
++			pager->dyld_fixup_cache_size = 0;
++		}
+ 
+ 		if (pager->dyld_header.mo_control != MEMORY_OBJECT_CONTROL_NULL) {
+ 			memory_object_control_deallocate(pager->dyld_header.mo_control);
+@@ -1549,6 +1707,20 @@ dyld_pager_create(
+ 	pager->dyld_backing_object = backing_object;
+ 	pager->dyld_link_info = link_info; /* pager takes ownership of this pointer here */
+ 	pager->dyld_link_info_size = link_info_size;
++	pager->dyld_fixup_cache = NULL;
++	pager->dyld_fixup_cache_size = 0;
++	pager->dyld_fixup_cache_base = 0;
++	pager->dyld_fixup_cache_valid = FALSE;
++	lck_mtx_init(&pager->dyld_fixup_lock, &dyld_pager_lck_grp, LCK_ATTR_NULL);
++	if (link_info && link_info_size >= sizeof(struct mwl_info_hdr)) {
++		struct mwl_info_hdr *info = (struct mwl_info_hdr *)link_info;
++		if (info->mwli_page_size > PAGE_SIZE && info->mwli_page_size <= 65536) {
++			pager->dyld_fixup_cache = kalloc_data((vm_size_t)info->mwli_page_size, Z_WAITOK);
++			if (pager->dyld_fixup_cache) {
++				pager->dyld_fixup_cache_size = info->mwli_page_size;
++			}
++		}
++	}
+ #if defined(HAS_APPLE_PAC)
+ 	pager->dyld_a_key = (task->map && task->map->pmap && !task->map->pmap->disable_jop) ? task->jop_pid : 0;
+ #endif /* defined(HAS_APPLE_PAC) */
