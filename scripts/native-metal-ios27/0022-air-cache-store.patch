@@ -1,0 +1,44 @@
+Subject: [TB710FU] Reduce blocking I/O for regenerable shader cache entries
+
+Origin-Commit: breezeczz/UniXNU-caihong@cc0a82ec2bb4796e007ac712348a45fdab13546a
+Upstream-Ref: UniXNU/NativeMetal@119cfa7bb3f8806385feafb6721ab4a53b6be890
+
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -277,15 +277,15 @@
+             if (errno == EINTR) continue;
+             return false;
+         }
++        if (n == 0) return false;
+         off += static_cast<size_t>(n);
+     }
+     return true;
+ }
+
+ bool fsync_fd(int fd) {
+-#ifdef F_FULLFSYNC
+-    if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
+-#endif
++    // Entries can be regenerated. Keep the checked file sync and atomic
++    // rename, without forcing a device-wide cache flush on each cold shader.
+     return ::fsync(fd) == 0;
+ }
+
+@@ -891,7 +891,6 @@
+
+     const bool metal_sandbox = is_metal_sandbox_cache_dir(cache_dir);
+     const std::string sub = cache_subdir_path(cache_dir, *key);
+-    if (!metal_sandbox && !mkdir_p(sub)) return NM_AIR_CACHE_ERR_IO;
+
+     const std::string final_path = cache_entry_path(cache_dir, *key);
+     std::string tmp_path;
+@@ -908,6 +907,9 @@
+     }
+
+     int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
++    if (fd < 0 && !metal_sandbox && errno == ENOENT && mkdir_p(sub)) {
++        fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
++    }
+     if (fd < 0 && metal_sandbox && errno == EEXIST) {
+         struct stat st_tmp{};
+         if (::stat(tmp_path.c_str(), &st_tmp) == 0 && (::time(nullptr) - st_tmp.st_mtime) > 30) {

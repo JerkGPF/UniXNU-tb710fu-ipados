@@ -1,0 +1,51 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -36777,6 +36777,48 @@
+ - (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
+     return [NMV2ArgumentEncoder _encoderWithDevice:(id<MTLDevice>)self descriptors:arguments];
+ }
++- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)binding {
++    if (![binding respondsToSelector:@selector(bufferStructType)]) return nil;
++    MTLStructType *root = binding.bufferStructType;
++    if (!root.members.count) return nil;
++    auto table = std::make_shared<NMV2ArgBufTable>();
++    uint64_t end = binding.bufferDataSize;
++    uint64_t alignment = binding.bufferAlignment;
++    if (alignment < 8) alignment = 8;
++    if (end > UINT32_MAX || alignment > UINT32_MAX || (alignment & (alignment - 1))) return nil;
++    std::unordered_set<uint32_t> indices;
++    for (MTLStructMember *member in root.members) {
++        const bool array = member.dataType == MTLDataTypeArray;
++        MTLArrayType *at = array ? member.arrayType : nil;
++        const uint64_t count = array ? at.arrayLength : 1;
++        const uint64_t off = member.offset, first = member.argumentIndex;
++        uint64_t size = 0, align = 0;
++        uint32_t kind = 0;
++        if (!count || off > UINT32_MAX || first > UINT32_MAX ||
++            !nm_v2_argdesc_type_size_align(array ? at.elementType : member.dataType, size, align, kind)) return nil;
++        const uint64_t stride = array ? at.stride : size;
++        const uint64_t step = array && at.argumentIndexStride ? at.argumentIndexStride : 1;
++        if (!size || stride < size || count > (UINT32_MAX - off) / stride ||
++            count - 1 > (UINT32_MAX - first) / step || count > UINT32_MAX - table->slots.size()) return nil;
++        const uint64_t limit = off + count * stride;
++        if (binding.bufferDataSize && limit > binding.bufferDataSize) return nil;
++        for (uint64_t i = 0; i < count; ++i) {
++            const uint32_t index = (uint32_t)(first + i * step);
++            if (!indices.insert(index).second) return nil;
++            table->slots.push_back(NMV2ArgBufSlotEntry{
++                index, kind, (uint32_t)(off + i * stride), (uint32_t)size, UINT32_MAX,
++            });
++        }
++        if (limit > end) end = limit;
++        if (align > alignment) alignment = align;
++    }
++    const uint64_t mask = alignment - 1;
++    if (end > UINT32_MAX - mask) return nil;
++    table->layouts.push_back(NMV2ArgBufLayoutEntry{
++        (uint32_t)((end + mask) & ~mask), (uint32_t)alignment, 0u, (uint32_t)table->slots.size(),
++    });
++    return [NMV2ArgumentEncoder _encoderWithDevice:(id<MTLDevice>)self table:std::move(table) layoutIndex:0u];
++}
+ // No indirect command buffers (supportsGFX/CMPIndirectCommandBuffers == NO), no ray tracing.
+ - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+                                                        maxCommandCount:(NSUInteger)maxCount

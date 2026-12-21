@@ -1,0 +1,93 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -39127,12 +39127,23 @@
+ 
+     // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
+     // upper bounds (stopping before any higher plane!) before creating views or shadow copies (#179.4, #510).
+-    const IOReturn lockRc = IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr);
++    IOSurfaceLockOptions lockOpts = kIOSurfaceLockReadOnly;
++    IOReturn lockRc = IOSurfaceLock(iosurface, lockOpts, nullptr);
+     if (lockRc != kIOReturnSuccess) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_lock_err", desc, 0, (int32_t)lockRc);
+         return nil;
+     }
+     void *surfBase = IOSurfaceGetBaseAddress(iosurface);
++    if (!surfBase) {
++        IOSurfaceUnlock(iosurface, lockOpts, nullptr);
++        lockOpts = 0;
++        lockRc = IOSurfaceLock(iosurface, lockOpts, nullptr);
++        if (lockRc != kIOReturnSuccess) {
++            nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_lock_err", desc, 0, (int32_t)lockRc);
++            return nil;
++        }
++        surfBase = IOSurfaceGetBaseAddress(iosurface);
++    }
+     void *planeBase = (planeCount > 0) ? IOSurfaceGetBaseAddressOfPlane(iosurface, plane) : surfBase;
+     size_t bpr = (planeCount > 0)
+         ? IOSurfaceGetBytesPerRowOfPlane(iosurface, plane)
+@@ -39156,6 +39167,34 @@
+             planeHeight = sh;
+         }
+     }
++    // Generic plane-0 geometry recovery when macOS 27 per-plane queries report 0 despite valid backing.
++    if (surfBase && allocSize > 0 && plane == 0 && (!planeBase || bpr == 0 || planeHeight == 0)) {
++        if (!planeBase) planeBase = surfBase;
++        if (planeHeight == 0) {
++            const size_t sh = IOSurfaceGetHeight(iosurface);
++            planeHeight = (sh > 0) ? sh : (size_t)desc.height;
++        }
++        if (bpr == 0 && planeHeight > 0) {
++            size_t fbBpr = IOSurfaceGetBytesPerRow(iosurface);
++            if (fbBpr == 0) {
++                const uint16_t mappedFmt = nm_v2_map_mtl_pixel_format(rawMtlFmt);
++                const uint32_t bpp = (mappedFmt != NM_FMT_NONE) ? nm_v2_bytes_per_pixel(mappedFmt) : 0u;
++                const size_t sw = IOSurfaceGetWidth(iosurface) ? IOSurfaceGetWidth(iosurface) : (size_t)desc.width;
++                if (bpp > 0u && sw > 0) {
++                    const size_t alignedRow = (sw * (size_t)bpp + 63u) & ~(size_t)63u;
++                    if (alignedRow > 0 && (uint64_t)alignedRow * (uint64_t)planeHeight <= (uint64_t)allocSize) {
++                        fbBpr = alignedRow;
++                    } else if (sw * (size_t)bpp > 0 &&
++                               (uint64_t)(sw * (size_t)bpp) * (uint64_t)planeHeight <= (uint64_t)allocSize) {
++                        fbBpr = sw * (size_t)bpp;
++                    }
++                }
++            }
++            if (fbBpr > 0 && (uint64_t)fbBpr * (uint64_t)planeHeight <= (uint64_t)allocSize) {
++                bpr = fbBpr;
++            }
++        }
++    }
+     // '&BGA' (Apple 16-line tiled lossless-compressed BGRA, e.g. WebKit GPU process): bytes-per-row
+     // covers one 16-line tile row (16 x 16px-aligned width x 4). View as linear BGRA with pitch = bpr / 16
+     // when it fits cleanly within the surface allocation. Disjoint from OPD2404 UBWC4 '&BGA' whose bpr
+@@ -39194,9 +39233,29 @@
+             }
+         }
+     }
+-    IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
++    IOSurfaceUnlock(iosurface, lockOpts, nullptr);
+ 
+     if (!surfBase || !planeBase || allocSize == 0 || bpr == 0 || planeHeight == 0) {
++        uint32_t purgeState = 0xFFFFFFFFu;
++        const kern_return_t purgeKr = IOSurfaceSetPurgeable(iosurface, kIOSurfacePurgeableKeepCurrent, &purgeState);
++        nm_v2_oslog_err(
++            "iosurface_empty_geom detail: sid=%u fcc=0x%08x pc=%zu plane=%lu surf=%zux%zu "
++            "base=%p pbase=%p alloc=%zu bpr=%zu ph=%zu purge_kr=%d purge_st=%u ws=%d",
++            (unsigned)IOSurfaceGetID(iosurface), (unsigned)surfFourCC, planeCount,
++            (unsigned long)plane, IOSurfaceGetWidth(iosurface), IOSurfaceGetHeight(iosurface),
++            surfBase, planeBase, allocSize, bpr, planeHeight, (int)purgeKr, (unsigned)purgeState,
++            nm_v2_is_window_server_proc() ? 1 : 0);
++        if (nm_v2_is_window_server_proc()) {
++            // SkyLight WSCompositeDestinationCreateWithMetalTexture asserts (texture != nil) at
++            // CompositeDestinationMetal.mm:181 and aborts WindowServer if nil is returned.
++            id<MTLTexture> fallbackTex = [self newTextureWithDescriptor:desc];
++            if (fallbackTex) {
++                nm_v2_oslog_err("iosurface_empty_geom: WindowServer fallback owned texture %lux%lu mtlFmt=%lu",
++                                (unsigned long)desc.width, (unsigned long)desc.height,
++                                (unsigned long)desc.pixelFormat);
++                return fallbackTex;
++            }
++        }
+         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_empty_geom", desc, 0, 0);
+         return nil;
+     }

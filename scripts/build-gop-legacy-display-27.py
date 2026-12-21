@@ -598,10 +598,134 @@ def patch_display_direct_panel_wake():
     require(marker in text, 'display direct panel wake patch did not apply')
     source.write_text(text)
 
+def patch_display_plane_layout():
+    """Honour the IOSurface plane base offset in both scanout paths.
+
+    Reference build-tb710fu-gop-display.py (PL181-191): an IOSurface's visible pixels can
+    start at a non-zero plane base offset inside the backing descriptor (the plane table's
+    getPlaneBase). The old direct flip and the CPU copy both started at offset 0, so any
+    surface with a plane offset (seen on app cold start and widget/IOSurface-backed cards)
+    scanned out unrelated allocation bytes as garbage/white blocks. Resolve the plane base
+    once per swap, validate the visible span against the descriptor, add the offset to the
+    DPU IOVA and read the CPU copy from the same plane base. GopDisplayLayout.h holds the
+    checked span/iova helpers already sent by GopDisplaySupport.cpp.
+    """
+    source = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+    text = source.read_text()
+    marker = 'TB710FU iPadOS 27: honour the IOSurface plane base offset in direct and CPU scanout'
+    if marker in text:
+        return
+    header = ROOT / 'kits/tb710fu/GopDisplayLayout.h'
+    if not header.is_file():
+        header = Path(__file__).resolve().parents[1] / 'package/GopDisplayLayout.h'
+    require(header.is_file(), 'display GopDisplayLayout.h missing')
+    (OUT / 'GopDisplayLayout.h').write_bytes(header.read_bytes())
+
+    inc_old = '#include "NativeLegacyRequest.h"\n'
+    require(text.count(inc_old) == 1, 'display request include anchor missing')
+    text = text.replace(inc_old, inc_old + '#include "GopDisplayLayout.h"\n', 1)
+
+    decl_old = 'extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);\n'
+    require(text.count(decl_old) == 1, 'display surface stride declaration missing')
+    text = text.replace(decl_old, decl_old +
+        '/* TB710FU iPadOS 27: honour the IOSurface plane base offset in direct and CPU scanout. */\n'
+        'extern "C" uint64_t native_legacy_surface_base_offset(OSObject *);\n', 1)
+
+    stride_old = ('        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
+                  '        uint64_t allocation=native_legacy_surface_allocation(surface);\n')
+    require(text.count(stride_old) == 1, 'display source stride anchor missing')
+    text = text.replace(stride_old,
+        '        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
+        '        uint64_t sourceBaseOffset=native_legacy_surface_base_offset(surface);\n'
+        '        uint64_t allocation=native_legacy_surface_allocation(surface);\n', 1)
+
+    bounds_old = ('        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||\n')
+    require(text.count(bounds_old) == 1, 'display bounds anchor missing')
+    text = text.replace(bounds_old,
+        bounds_old + '           !tb710fu_gop_plane_span(sourceBaseOffset,sourceStride,height,memory->getLength(),nullptr,nullptr) ||\n', 1)
+
+    center_old = ('                if(descriptor && offset+8<=descriptor->getLength() && descriptor->readBytes(offset,pixel,8)==8) {\n')
+    require(text.count(center_old) == 1, 'display half center anchor missing')
+    text = text.replace(center_old,
+        '                if(descriptor && sourceBaseOffset<=descriptor->getLength() && offset+8<=descriptor->getLength()-sourceBaseOffset &&\n'
+        '                   descriptor->readBytes(sourceBaseOffset+offset,pixel,8)==8) {\n', 1)
+
+    direct_old = ('            if(slot>=0) {\n'
+                  '                native_legacy_swap_stage(1);\n'
+                  '                flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;\n'
+                  '                /* TB710FU iPadOS 27: direct scanout restores the panel after a blank. */\n'
+                  '                native_legacy_panel_frame_observed();\n')
+    require(text.count(direct_old) == 1, 'display direct plane anchor missing')
+    text = text.replace(direct_old,
+        '            uint32_t planeIova=0;\n'
+        '            if(slot>=0 && tb710fu_gop_plane_iova(directSlots[slot].iova,sourceBaseOffset,memory->getLength(),&planeIova)) {\n'
+        '                native_legacy_swap_stage(1);\n'
+        '                flip(planeIova,uint32_t(sourceStride));directBoot=false;\n'
+        '                /* TB710FU iPadOS 27: direct scanout restores the panel after a blank. */\n'
+        '                native_legacy_panel_frame_observed();\n', 1)
+
+    map_old = ('        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);\n'
+               '        if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {\n'
+               '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;\n'
+               '        }\n'
+               '        flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);\n')
+    require(text.count(map_old) == 1, 'display source map anchor missing')
+    text = text.replace(map_old,
+        '        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);\n'
+        '        if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {\n'
+        '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;\n'
+        '        }\n'
+        '        uint64_t sourceOffset=0,sourceBytes=0;\n'
+        '        const uintptr_t sourceAddress=(uintptr_t)source->getVirtualAddress();\n'
+        '        if(!tb710fu_gop_plane_span(sourceBaseOffset,sourceStride,height,source->getLength(),&sourceOffset,&sourceBytes) ||\n'
+        '           sourceOffset>UINTPTR_MAX-sourceAddress) {\n'
+        '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+        '        }\n'
+        '        const void *sourcePixels=(const void *)(sourceAddress+sourceOffset);\n'
+        '        flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);\n', 1)
+
+    half_old = ('                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)) {\n')
+    require(text.count(half_old) == 1, 'display half copy anchor missing')
+    text = text.replace(half_old, '                sourcePixels,sourceBytes,sourceStride,width,height)) {\n', 1)
+
+    layout_old = ('            bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
+                  '            source->getLength(),sourceStride,width,height)) {\n')
+    require(text.count(layout_old) == 1, 'display copy layout anchor missing')
+    text = text.replace(layout_old,
+        '            bootMapping->getLength(),video.v_rowBytes,sourcePixels,\n'
+        '            sourceBytes,sourceStride,width,height)) {\n', 1)
+
+    diff_old = ('                    bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
+                '                    source->getLength(),sourceStride,width,height,shadow,shadowValid);\n')
+    require(text.count(diff_old) == 1, 'display copy diff anchor missing')
+    text = text.replace(diff_old,
+        '                    bootMapping->getLength(),video.v_rowBytes,sourcePixels,\n'
+        '                    sourceBytes,sourceStride,width,height,shadow,shadowValid);\n', 1)
+
+    pixels_old = ('                bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
+                  '                source->getLength(),sourceStride,width,height)) {\n')
+    require(text.count(pixels_old) == 1, 'display copy pixels anchor missing')
+    text = text.replace(pixels_old,
+        '                bootMapping->getLength(),video.v_rowBytes,sourcePixels,\n'
+        '                sourceBytes,sourceStride,width,height)) {\n', 1)
+
+    validate_old = ('                       native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),\n'
+                    '                           native_legacy_surface_allocation(surface),memory->getLength())) {\n')
+    require(text.count(validate_old) == 1, 'display validate anchor missing')
+    text = text.replace(validate_old,
+        '                       native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),\n'
+        '                           native_legacy_surface_allocation(surface),memory->getLength()) &&\n'
+        '                       tb710fu_gop_plane_span(native_legacy_surface_base_offset(surface),\n'
+        '                           native_legacy_surface_stride(surface),height,memory->getLength(),nullptr,nullptr)) {\n', 1)
+
+    require(marker in text, 'display plane layout patch did not apply')
+    source.write_text(text)
+
 if not MACOS:
     patch_display_fence_wait()
     patch_display_scanout_pacing()
     patch_display_direct_panel_wake()
+    patch_display_plane_layout()
     patch_display_direct_pipes()
     # user89: disabled — the INTF frame-counter latch wait could stall WindowServer/SpringBoard
     # startup on this panel and did not remove the Maps/Find glitch (same glitch as user87).
@@ -966,6 +1090,7 @@ candidate_sources = [
     ROOT / 'drivers/GopFramebuffer/NativeScanReturn.h',
     ROOT / 'drivers/GopFramebuffer/NativeSnapshotPin.h',
     ROOT / 'drivers/GopFramebuffer/NativeTimedPresent.h',
+    ROOT / 'kits/tb710fu/GopDisplayLayout.h',
     source,
     ROOT / 'scripts' / ABI_PATH.name,
     keystore_source,

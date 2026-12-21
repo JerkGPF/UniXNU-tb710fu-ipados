@@ -406,6 +406,22 @@ jobs:
           print('patched NativeMetal shader-cache diagnostics')
           PY
 
+      - name: Check out device NativeMetal patches
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: app
+          persist-credentials: false
+
+      - name: Apply TB710FU NativeMetal rendering fixes
+        env:
+          NATIVE_METAL_DIR: ${{ github.workspace }}/NativeMetal
+        run: |
+          set -euo pipefail
+          for patch in "$GITHUB_WORKSPACE"/app/scripts/native-metal-ios27/*.patch; do
+            echo "applying $(basename "$patch")"
+            git -C "$NATIVE_METAL_DIR" apply "$patch"
+          done
+
       - name: Build iPadOS 27 NativeAdrenoMetal bundle
         working-directory: UniXNU
         env:

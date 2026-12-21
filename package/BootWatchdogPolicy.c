@@ -40,7 +40,7 @@ static const char lite_jobs[] =
     "com.apple.fairplayd.A2,com.apple.filesystems.fskitd,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
     "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
     "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
-    "com.apple.ReportMemoryException";
+    "com.apple.aonsensed,com.apple.ReportMemoryException";
 
 volatile int tb710fu_watchdog_policy_status = -1;
 extern void tb710fu_cdc_notify_root_ready(void) __attribute__((weak_import));

@@ -77,8 +77,11 @@ struct QrtrPkt {
     uint8_t  data[1200];
 };
 constexpr unsigned kQrtrRingSlots = 64u;
-constexpr uint32_t kAccelRate20HzBits = 0x41a00000u; // 20.0f Hz
-constexpr uint32_t kGravRate10HzBits  = 0x41200000u; // 10.0f Hz
+/* Idle power: 10 Hz accel + 5 Hz gravity is plenty for auto-rotate/orientation, and cuts
+ * the ADSP-to-APPS QRTR interrupt/event rate in half while the panel is on (the HID bridge
+ * is motion-gated separately). */
+constexpr uint32_t kAccelRate20HzBits = 0x41200000u; // 10.0f Hz
+constexpr uint32_t kGravRate10HzBits  = 0x40a00000u; //  5.0f Hz
 
 struct SensorsState {
     uint32_t started = 0;

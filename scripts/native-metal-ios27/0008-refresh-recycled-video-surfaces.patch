@@ -1,0 +1,36 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -5341,10 +5341,24 @@
+             if (outRc) *outRc = NM_V2_ERR_BACKEND;
+             return nil;
+         }
++        // A video pool may refill the same two planes while another texture
++        // still retains the import. External writes need not bump the seed.
++        const BOOL videoPool = (activeHit || idleHit) && IOSurfaceGetPlaneCount(iosurface) == 2;
+         if (activeHit) {
+             activeHit->_refCount += 1u;
+             _diagIoSurfaceActiveHits += 1ULL;
++            const NmV2ResourceInfo held = activeHit->_res;
+             [_ioSurfaceRootCond unlock];
++            // Keep the root pinned but leave the cache lock before calling the backend.
++            if (videoPool && held.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
++                const int32_t rc = nm_v2_resource_mark_cpu_written(
++                    _dev, held.token_id, held.token_generation, held.token_kind, held.token_flags);
++                if (rc != NM_V2_OK) {
++                    [self _releaseIoSurfaceRoot:activeHit];
++                    if (outRc) *outRc = rc;
++                    return nil;
++                }
++            }
+             return activeHit;
+         }
+         if (idleHit) {
+@@ -5371,7 +5385,7 @@
+             const BOOL isNonCoherent = (idleHit->_res.coherency_mode != NM_COHERENCY_OWNED_COHERENT);
+             const uint32_t curSeed = isNonCoherent ? IOSurfaceGetSeed(iosurface) : 0u;
+             const BOOL needCpuSync = isNonCoherent && idleHit->_res.token_id != 0 &&
+-                (curSeed != idleHit->_lastSyncedSeed || curSeed == 0u ||
++                (videoPool || curSeed != idleHit->_lastSyncedSeed || curSeed == 0u ||
+                  idleHit->_cpuMappedDirectly.load(std::memory_order_acquire));
+             idleHit->_idleSinceNs = 0ULL;
+             _diagIoSurfaceIdleHits += 1ULL;
