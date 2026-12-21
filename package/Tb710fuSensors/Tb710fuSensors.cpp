@@ -164,6 +164,8 @@ struct SensorsState {
     bool     accelHidSeeded = false;
     uint64_t accelHidLastMs = 0;
     int32_t  accelHidLastMg[3] = {0, 0, 0};
+    int32_t  accelHidLastOrient = -1;
+    uint32_t accelHidBurst = 0;
     uint64_t accelHidActiveUntilMs = 0;
     uint32_t qmiTx = 0;
     uint32_t qmiRxResp = 0;
@@ -595,27 +597,10 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                         gSens.alsEvents++;
                         __atomic_store_n(&gSens.alsLastMlux, (int32_t)mlux, __ATOMIC_RELEASE);
                         tb710fu_backlight_auto_lux(mlux);
-                        /* iPadOS CoreBrightness does not consume this HID ALS stream (the
-                         * kernel auto-brightness loop owns it); keep the bridge alive at a
-                         * low rate (>=20% change, >=2 s apart) so idle backboardd wakeups
-                         * and HID event traffic do not disturb idle/auto-lock. */
-                        if (tb710fu_hid_als_ready()) {
-                            const uint64_t now = nowMs();
-                            const uint32_t last = gSens.alsHidLastMlux;
-                            bool changed = last == 0u;
-                            if (!changed) {
-                                const uint64_t a = mlux, b = last;
-                                changed = a * 10u > b * 12u || b * 10u > a * 12u;
-                            }
-                            if (gSens.alsHidPushes == 0u ||
-                                (now - gSens.alsHidLastMs >= 2000u && changed)) {
-                                tb710fu_hid_als_report(mlux);
-                                gSens.alsHidSeeded = true;
-                                gSens.alsHidLastMs = now;
-                                gSens.alsHidLastMlux = mlux;
-                                gSens.alsHidPushes++;
-                            }
-                        }
+                        /* Do not mirror ALS samples to a HID sensor. iPadOS CoreBrightness
+                         * does not consume this stream on the port, and every periodic HID
+                         * report resets the system idle timer, which prevented auto-lock and
+                         * added wakeups. The kernel auto-brightness loop owns the sensor. */
                     }
                 }
             } else if (gSens.accelSuidFound && ssc_suid_equal(&evs.suid, &gSens.accelSuid) &&
@@ -634,23 +619,21 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                         updateOrientationFromVector(x, y);
                     }
                     if (tb710fu_hid_accel_ready()) {
-                        /* Auto-rotate only needs the stream while the tablet is actually
-                         * moving: push at the sensor rate while a 90 mg delta is seen and for
-                         * 1.5 s after, then stay quiet so a stationary tablet gets no 20 Hz
-                         * HID wakeups (idle timer / power). */
-                        const int16_t mgx = mms2ToMilliG(x);
-                        const int16_t mgy = mms2ToMilliG(y);
-                        const int16_t mgz = mms2ToMilliG(z);
+                        /* Push only a short burst when the coarse orientation changes (plus
+                         * one startup seed). Continuous or tail-window accelerometer reports
+                         * reset the backboardd idle timer and prevented auto-lock; a stationary
+                         * tablet now emits no HID traffic at all, while rotation still works. */
+                        const int32_t orient = __atomic_load_n(&gSens.orientationDeg, __ATOMIC_ACQUIRE);
                         const uint64_t now = nowMs();
-                        bool moved = !gSens.accelHidSeeded;
-                        if (!moved) {
-                            int32_t dx = (int32_t)mgx - gSens.accelHidLastMg[0]; if (dx < 0) dx = -dx;
-                            int32_t dy = (int32_t)mgy - gSens.accelHidLastMg[1]; if (dy < 0) dy = -dy;
-                            int32_t dz = (int32_t)mgz - gSens.accelHidLastMg[2]; if (dz < 0) dz = -dz;
-                            moved = dx > 90 || dy > 90 || dz > 90;
+                        if (!gSens.accelHidSeeded || orient != gSens.accelHidLastOrient) {
+                            gSens.accelHidBurst = 3u;
+                            gSens.accelHidLastOrient = orient;
                         }
-                        if (moved) gSens.accelHidActiveUntilMs = now + 1500u;
-                        if (moved || now < gSens.accelHidActiveUntilMs) {
+                        if (gSens.accelHidBurst > 0u &&
+                            (!gSens.accelHidSeeded || now - gSens.accelHidLastMs >= 80u)) {
+                            const int16_t mgx = mms2ToMilliG(x);
+                            const int16_t mgy = mms2ToMilliG(y);
+                            const int16_t mgz = mms2ToMilliG(z);
                             tb710fu_hid_accel_report(mgx, mgy, mgz);
                             gSens.accelHidSeeded = true;
                             gSens.accelHidLastMs = now;
@@ -658,6 +641,7 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                             gSens.accelHidLastMg[1] = mgy;
                             gSens.accelHidLastMg[2] = mgz;
                             gSens.accelHidPushes++;
+                            gSens.accelHidBurst--;
                         }
                     }
                 }
@@ -869,18 +853,6 @@ static void sscWorker(void *, wait_result_t)
                         gSens.gyroLastReqMs = now;
                     }
                 }
-            }
-        }
-
-        // Seed AppleHIDALS.plugin with the latest lux as soon as the HID device starts
-        if (!gSens.alsHidSeeded && tb710fu_hid_als_ready()) {
-            const int32_t mlux = __atomic_load_n(&gSens.alsLastMlux, __ATOMIC_ACQUIRE);
-            if (mlux >= 0) {
-                tb710fu_hid_als_report((uint32_t)mlux);
-                gSens.alsHidSeeded = true;
-                gSens.alsHidLastMs = nowMs();
-                gSens.alsHidLastMlux = (uint32_t)mlux;
-                gSens.alsHidPushes++;
             }
         }
 

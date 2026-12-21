@@ -1775,7 +1775,7 @@ void touch_loop(void)
                             /* Feed a synthetic POWER press through the keys filter so the exact
                              * display-off wake path (requestUserActive + HID Consumer Power tap +
                              * retry) runs as for a physical power press. */
-                            __atomic_store_n(&gWakeKeyHoldUntilNs, tNow + 100000000ull, __ATOMIC_RELEASE);
+                            __atomic_store_n(&gWakeKeyHoldUntilNs, tNow + 140000000ull, __ATOMIC_RELEASE);
                             TB710FU_LOG("touch: double-tap wake at (%u,%u) wakes=%u\n",
                                         (unsigned)dtwDownX, (unsigned)dtwDownY, wakes);
                         } else {
@@ -2379,12 +2379,11 @@ void keys_loop(void)
                 if (auto *root = ::IOService::getPMRootDomain()) {
                     root->requestUserActive(gKeysDevice, "PowerButton");
                 }
-                /* If the OS cannot present a fresh frame (locked/busy compositor), restore
-                 * the backlight here instead of leaving the panel dark forever. The retry
-                 * deadline is long enough for the normal compositor frame to light the
-                 * panel together with the UI instead of showing the old frame first. */
-                (void)tb710fu_backlight_power(true);
-                TB710FU_LOG("keys: wake retry HID tap (display still off) -> backlight ON\n");
+                /* Never force the backlight on here: doing so lit the old/blank frame while
+                 * the compositor was still asleep, so the user saw a lit black panel and
+                 * needed a second press to make the UI appear. Retry only the wake tap; the
+                 * backlight comes on in copy timing when a real frame is presented. */
+                TB710FU_LOG("keys: wake retry HID tap (display still off)\n");
             }
         }
 
@@ -2417,7 +2416,7 @@ void keys_loop(void)
                 if (auto *root = ::IOService::getPMRootDomain()) {
                     root->requestUserActive(gKeysDevice, reason);
                 }
-                __atomic_store_n(&gWakeHidHoldUntilNs, now + 120000000ull, __ATOMIC_RELEASE);
+                __atomic_store_n(&gWakeHidHoldUntilNs, now + 160000000ull, __ATOMIC_RELEASE);
                 __atomic_store_n(&gWakeRetryAtNs, now + 1500000000ull, __ATOMIC_RELEASE);
                 if (cover) __atomic_add_fetch(&gCoverOpens, 1u, __ATOMIC_RELAXED);
                 else __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
@@ -2442,10 +2441,12 @@ void keys_loop(void)
         if (pwrSleepDeadlineNs != 0u && now >= pwrSleepDeadlineNs) {
             pwrSleepDeadlineNs = 0u;
             if (!display_is_off()) {
-                TB710FU_LOG("keys: power short-press -> backlight OFF\n");
-                if (tb710fu_backlight_power(false)) {
-                    __atomic_add_fetch(&gKeySleeps, 1u, __ATOMIC_RELAXED);
-                }
+                /* Let CoreBrightness/backboardd blank the display and turn the backlight off
+                 * through the blank frame. Forcing the panel off before the OS display state
+                 * reached sleep made display_is_off() disagree with the OS: the next power tap
+                 * was then treated as a sleep toggle instead of a wake, so the first press lit
+                 * only the backlight and a second press was needed. */
+                TB710FU_LOG("keys: power short-press -> waiting for OS display blank\n");
             }
             if (display_is_off() &&
                 __atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE)) {
@@ -2514,7 +2515,7 @@ void keys_loop(void)
                         if (auto *root = ::IOService::getPMRootDomain()) {
                             root->requestUserActive(gKeysDevice, "PowerButton");
                         }
-                        __atomic_store_n(&gWakeHidHoldUntilNs, now + 120000000ull, __ATOMIC_RELEASE);
+                        __atomic_store_n(&gWakeHidHoldUntilNs, now + 160000000ull, __ATOMIC_RELEASE);
                         __atomic_store_n(&gWakeRetryAtNs, now + 1500000000ull, __ATOMIC_RELEASE);
                         __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
                     }
@@ -2523,7 +2524,7 @@ void keys_loop(void)
                     pwrDownNs = now;
                     // Keep short taps visible to the event driver only when resume is armed.
                     if (__atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE))
-                        holdUntilNs = now + 420000000ull;
+                        holdUntilNs = now + 160000000ull;
                     TB710FU_LOG("keys: power down (awake)\n");
                 }
             }
@@ -2589,7 +2590,7 @@ void keys_loop(void)
                                 if (auto *root = ::IOService::getPMRootDomain()) {
                                     root->requestUserActive(gKeysDevice, "HallCover");
                                 }
-                                __atomic_store_n(&gWakeHidHoldUntilNs, now + 120000000ull, __ATOMIC_RELEASE);
+                                __atomic_store_n(&gWakeHidHoldUntilNs, now + 160000000ull, __ATOMIC_RELEASE);
                                 __atomic_store_n(&gWakeRetryAtNs, now + 1500000000ull, __ATOMIC_RELEASE);
                                 __atomic_add_fetch(&gCoverOpens, 1u, __ATOMIC_RELAXED);
                             }

@@ -56,22 +56,6 @@ uint32_t gWakeSeq;
 unsigned gKeyLogs;
 unsigned gDiagLogs;
 
-// Diagnostic dump of one unknown-key setProperties call: CoreBrightness sends slider keys
-// (DisplayBrightnessSliderPosition and a second key) when its brightness model is dark.
-bool logKeyValue(void *, const OSSymbol *key, OSObject *object)
-{
-    const char *name = key ? key->getCStringNoCopy() : "?";
-    if (OSNumber *number = OSDynamicCast(OSNumber, object)) {
-        const unsigned long long value = number->unsigned64BitValue();
-        printf("TB710FU BacklightSvc:   key %s num=%llu raw=0x%llx\n", name, value, value);
-    } else if (OSData *data = OSDynamicCast(OSData, object)) {
-        printf("TB710FU BacklightSvc:   key %s data len=%u\n", name, (unsigned)data->getLength());
-    } else {
-        const OSMetaClass *meta = object ? object->getMetaClass() : nullptr;
-        printf("TB710FU BacklightSvc:   key %s class=%s\n", name, meta ? meta->getClassName() : "null");
-    }
-    return true;
-}
 }
 
 class Tb710fuBacklightService;
@@ -230,29 +214,19 @@ public:
             source = "brightness";
         } else {
             OSNumber *slider = OSDynamicCast(OSNumber, dictionary->getObject("DisplayBrightnessSliderPosition"));
-            OSNumber *fade = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
             OSNumber *cap = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits-cap"));
             OSNumber *display = OSDynamicCast(OSNumber, dictionary->getObject("DisplayBrightness"));
-            if (fade) {
-                printf("TB710FU BacklightSvc: marker fade=%d slider=%d cap=%d display=%d pub=%u\n",
-                       (int)fade->unsigned32BitValue(),
-                       slider ? (int)slider->unsigned32BitValue() : -1,
-                       cap ? (int)cap->unsigned32BitValue() : -1,
-                       display ? (int)display->unsigned32BitValue() : -1,
-                       gLastPublished);
-            } else if (gRequests < 128u) {
+            /* FadePeriod and the slider keys are written by CoreBrightness during its own
+             * fade/power transitions. They are not level requests and must stay silent:
+             * logging each one on the serial console burned CPU and the FadePeriod write
+             * itself was re-entering CoreBrightness's fade path. */
+            if (gRequests < 16u) {
                 ++gRequests;
                 printf("TB710FU BacklightSvc: setProperties keys=%u slider=%d display=%d cap=%d\n",
                        dictionary->getCount(),
                        slider ? (int)slider->unsigned32BitValue() : -1,
                        display ? (int)display->unsigned32BitValue() : -1,
                        cap ? (int)cap->unsigned32BitValue() : -1);
-            }
-            if (gKeyLogs < 64u) {
-                ++gKeyLogs;
-                printf("TB710FU BacklightSvc: keys#%u count=%u set#%u\n",
-                       gKeyLogs, (unsigned)dictionary->getCount(), gSetCalls);
-                dictionary->iterateObjects(this, logKeyValue);
             }
             return kIOReturnSuccess;
         }
@@ -289,9 +263,11 @@ public:
         }
         uint32_t autoLevel = 0u;
         if (tb710fu_backlight_auto_override(goal, &autoLevel)) {
-            /* CoreBrightness boot/fade echo before any user touch: keep the ALS auto level
-             * and publish it back so its model and slider follow the kernel loop. */
-            publish(autoLevel, quantizedNitsForLevel(autoLevel));
+            /* CoreBrightness echo of its own fade/boot/wake write: keep the ALS level and
+             * publish it back once. An unconditional publish here re-triggered setProperties
+             * forever (and was the source of the endless marker/nits churn). */
+            if (autoLevel && autoLevel != gLastPublished)
+                publish(autoLevel, quantizedNitsForLevel(autoLevel));
             return kIOReturnSuccess;
         }
         if (goal) tb710fu_backlight_submit_level(goal);

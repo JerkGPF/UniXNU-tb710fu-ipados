@@ -1086,7 +1086,7 @@ void trafficLog(void *, wait_result_t) {
     if (gIf && gPower && st.state < NW_STA_AUTH && (second == 1 || second == 3 || second == 6)) {
       post_driver_available(true);
     }
-    if (diagnostics && second % 10 == 0) {
+    if (diagnostics && second % 60 == 0) {
       nw_control_stats control{}; nw_wifi_control_stats_get(&control);
       log(6, "wifi-net: control session %llu opened %llu closed %llu", static_cast<unsigned long long>(control.active_session),
           static_cast<unsigned long long>(control.connections), static_cast<unsigned long long>(control.disconnections));
@@ -1094,7 +1094,7 @@ void trafficLog(void *, wait_result_t) {
           static_cast<unsigned long long>(control.accepted), static_cast<unsigned long long>(control.dispatched), control.last_operation, control.last_status);
     }
     if (st.state != NW_STA_UP) continue;
-    check_input(); if (second % 10 == 0) log_traffic();
+    check_input(); if (second % 60 == 0) log_traffic();
   }
 }
 

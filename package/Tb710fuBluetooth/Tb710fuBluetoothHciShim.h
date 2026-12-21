@@ -245,15 +245,16 @@ struct Tb710fuBtVscShim {
         }
         if ((event == 0x05u || event == 0x07u || event == 0x09u || event == 0x0au ||
              event == 0x0bu || event == 0x0cu || event == 0x0du || event == 0x16u ||
-             event == 0x22u || event == 0x2bu || event == 0x2cu || event == 0x2fu ||
-             event == 0x30u || event == 0x31u || event == 0x36u || event == 0x3bu ||
-             event == 0x3cu) && pairLogs < 128u) {
-            uint8_t d[9] = {};
+             event == 0x17u || event == 0x19u || event == 0x1bu || event == 0x1du ||
+             event == 0x1fu || event == 0x22u || event == 0x23u || event == 0x2bu ||
+             event == 0x2cu || event == 0x2fu || event == 0x30u || event == 0x31u ||
+             event == 0x36u || event == 0x3bu || event == 0x3cu) && pairLogs < 160u) {
+            uint8_t d[12] = {};
             const size_t n = len > 3u ? (len - 3u < sizeof(d) ? len - 3u : sizeof(d)) : 0u;
             for (size_t i = 0; i < n; ++i) d[i] = ev[3u + i];
             ++pairLogs;
-            printf("TB710FU BT: pair event=0x%02x len=%u p0=%02x p1=%02x p2=%02x p3=%02x p4=%02x p5=%02x p6=%02x p7=%02x p8=%02x\n",
-                   event, (unsigned)len, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8]);
+            printf("TB710FU BT: pair event=0x%02x len=%u p0=%02x p1=%02x p2=%02x p3=%02x p4=%02x p5=%02x p6=%02x p7=%02x p8=%02x p9=%02x p10=%02x p11=%02x\n",
+                   event, (unsigned)len, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11]);
         }
         if (event == 0x03u && len >= 14u) {
             /* Connection Complete: status, handle(2), bdaddr(6), link_type, encryption_enabled */

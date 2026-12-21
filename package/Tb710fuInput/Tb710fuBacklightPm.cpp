@@ -464,25 +464,31 @@ static void record_manual_trim_locked(uint32_t level)
         return;
     }
     const uint64_t nowNs = auto_now_ns();
-    if (!auto_recent_touch(3000000000ull)) {
+    if (!auto_recent_touch(1500000000ull)) {
         /* no finger on screen: CoreBrightness echo, never a manual trim */
         if (level) gAutoBootEchoLevel = level;
         return;
     }
     /* Echoes of the level the auto loop already chose or published must not be mistaken
      * for a manual slider drag. */
-    if (gAutoGoalLevel && level + 60u >= gAutoGoalLevel && level <= gAutoGoalLevel + 60u) return;
-    if (gAutoLastPublishLevel && level + 60u >= gAutoLastPublishLevel && level <= gAutoLastPublishLevel + 60u) return;
-    if (gAutoBootEchoLevel && level + 60u >= gAutoBootEchoLevel && level <= gAutoBootEchoLevel + 60u) return;
+    if (gAutoGoalLevel && level + 40u >= gAutoGoalLevel && level <= gAutoGoalLevel + 40u) return;
+    if (gAutoLastPublishLevel && level + 40u >= gAutoLastPublishLevel && level <= gAutoLastPublishLevel + 40u) return;
+    if (gAutoBootEchoLevel && level + 40u >= gAutoBootEchoLevel && level <= gAutoBootEchoLevel + 40u) return;
+    /* A republish lands back as a property change within a few hundred ms; never treat
+     * that fast return as a finger on the slider. */
+    if (gAutoLastPublishNs != 0u && nowNs >= gAutoLastPublishNs &&
+        nowNs - gAutoLastPublishNs < 200000000ull) return;
     int32_t delta = (int32_t)level - (int32_t)gAutoBaseLevel;
     if (delta < -2800) delta = -2800;
     if (delta > 2800) delta = 2800;
     gAutoTrim = delta;
     gAutoGoalLevel = clamp_auto_level((int32_t)gAutoBaseLevel + gAutoTrim);
     gAutoBootEchoLevel = 0u;
-    /* Hold the manual choice for five minutes (sheng ALS controller's override pause)
-     * before ambient tracking resumes relative to the new trim. */
-    gAutoHoldUntilNs = nowNs + 300000000000ull;
+    gAutoLastPublishLevel = level;
+    gAutoLastPublishNs = nowNs;
+    /* Pause ambient tracking only while the drag is in progress; a five-minute freeze
+     * made every touch look like auto-brightness had stopped working. */
+    gAutoHoldUntilNs = nowNs + 1000000000ull;
     ++gAutoTrimUpdates;
 }
 
@@ -804,15 +810,26 @@ void apply_native_brightness(thread_call_param_t, thread_call_param_t)
     uint64_t request = __atomic_load_n(&gBlNativeRequest, __ATOMIC_ACQUIRE);
     const uint32_t level = static_cast<uint32_t>(request);
     if (level) {
-        if (set_panel_level_locked(level) == 0) {
-            record_manual_trim_locked(level);
-            __atomic_add_fetch(&gBlNativeSets, 1u, __ATOMIC_RELAXED);
-        } else {
-            // A failed attempt only clears its own target so a repeated
-            // request can try again without discarding a newer submission.
-            const uint64_t cleared = request & ~uint64_t(UINT32_MAX);
-            __atomic_compare_exchange_n(&gBlNativeRequest, &request, cleared, false,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        /* CoreBrightness echoes our own auto level, boot fade or wake restore back
+         * without a finger on the panel. Drop those stale writes so they cannot fight
+         * the ALS loop; genuine slider drags arrive while the touch timestamp is recent. */
+        bool staleEcho = false;
+        if (gAutoEnabled && gAutoHasLux && gAutoGoalLevel &&
+            !auto_recent_touch(1500000000ull)) {
+            const int32_t target = (int32_t)level;
+            const int32_t goal = (int32_t)gAutoGoalLevel;
+            staleEcho = target < goal - 40 || target > goal + 40;
+        }
+        if (!staleEcho) {
+            if (set_panel_level_locked(level) == 0) {
+                __atomic_add_fetch(&gBlNativeSets, 1u, __ATOMIC_RELAXED);
+            } else {
+                // A failed attempt only clears its own target so a repeated
+                // request can try again without discarding a newer submission.
+                const uint64_t cleared = request & ~uint64_t(UINT32_MAX);
+                __atomic_compare_exchange_n(&gBlNativeRequest, &request, cleared, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            }
         }
     }
     IOLockUnlock(lock);
@@ -958,7 +975,6 @@ extern "C" int tb710fu_backlight_panel_set(int percent)
     IOLockLock(lock);
     const uint32_t level = tb710fu_backlight_level_for_percent((unsigned)percent);
     const int error = set_panel_level_locked(level);
-    if (error == 0) record_manual_trim_locked(level);
     IOLockUnlock(lock);
     return error;
 }
@@ -1005,10 +1021,13 @@ extern "C" void tb710fu_backlight_auto_lux(uint32_t milli_lux)
     const bool hold = gAutoHoldUntilNs != 0u && nowNs < gAutoHoldUntilNs;
     const uint32_t base = tb710fu_backlight_level_for_mlux(gAutoEmaMlux);
     if (!hold) {
+        /* The base always follows the ambient light; the user's trim is an offset on
+         * top of it, so a manual slider choice never freezes ambient tracking. */
+        gAutoBaseLevel = base;
         const int32_t want = (int32_t)clamp_auto_level((int32_t)base + gAutoTrim);
         /* Emission hysteresis from the sheng ALS controller: +15% / -20% (with a 64-level
          * floor) before the goal moves, so sensor noise does not flap the panel. */
-        bool emit = gAutoJumpNext || !gAutoBaseLevel || !gAutoGoalLevel;
+        bool emit = gAutoJumpNext || !gAutoGoalLevel;
         if (!emit && want > (int32_t)gAutoGoalLevel) {
             const uint32_t diff = (uint32_t)want - gAutoGoalLevel;
             uint32_t thresh = (gAutoGoalLevel * 15u) / 100u;
@@ -1021,7 +1040,6 @@ extern "C" void tb710fu_backlight_auto_lux(uint32_t milli_lux)
             emit = diff >= thresh;
         }
         if (emit) {
-            gAutoBaseLevel = base;
             const uint32_t goal = (uint32_t)want;
             if (gAutoGoalLevel != goal) ++gAutoGoalChanges;
             gAutoGoalLevel = goal;
@@ -1034,7 +1052,7 @@ extern "C" void tb710fu_backlight_auto_lux(uint32_t milli_lux)
     const bool bigSwing = goalDiff >= 240u;
     uint32_t applied = 0u;
     bool publish = false;
-    if (gAutoEnabled && gAutoGoalLevel && (gAutoJumpNext || bigSwing) &&
+    if (gAutoEnabled && !hold && gAutoGoalLevel && (gAutoJumpNext || bigSwing) &&
         panel_level_supported() && !tb710fu_backlight_is_off()) {
         if (set_panel_level_locked(gAutoGoalLevel) == 0) {
             ++gAutoSets;
@@ -1127,20 +1145,28 @@ extern "C" void tb710fu_backlight_auto_get_info(uint32_t *out_mlux, int32_t *out
 
 extern "C" bool tb710fu_backlight_auto_override(uint32_t requested, uint32_t *outLevel)
 {
-    (void)requested;
     IOLock *lock = ensure_bl_lock();
     if (!lock) return false;
     IOLockLock(lock);
     bool override = false;
     uint32_t level = 0u;
     /* CoreBrightness writes without a finger on the screen are its own echoes (boot fade,
-     * wake restore, republished auto level), even after the first touch. Only a write
-     * within 3 s of a touch is the user dragging the slider, which sets the manual trim. */
+     * wake restore, republished auto level). A write within 1.5 s of a touch that differs
+     * from the auto level is the user dragging the slider: accept it as a trim instead of
+     * swallowing it. Everything else is an echo and keeps the ALS goal. */
     if (gAutoEnabled && gAutoHasLux && gAutoGoalLevel &&
-        panel_level_supported() && !tb710fu_backlight_is_off() &&
-        !auto_recent_touch(3000000000ull)) {
-        override = true;
-        level = gAutoGoalLevel;
+        panel_level_supported() && !tb710fu_backlight_is_off()) {
+        const int32_t req = (int32_t)requested;
+        const int32_t goal = (int32_t)gAutoGoalLevel;
+        const int32_t pub = (int32_t)gAutoLastPublishLevel;
+        const bool nearGoal = req >= goal - 40 && req <= goal + 40;
+        const bool nearPub = pub > 0 && req >= pub - 40 && req <= pub + 40;
+        if (nearGoal || nearPub || !auto_recent_touch(1500000000ull)) {
+            override = true;
+            level = gAutoGoalLevel;
+        } else {
+            record_manual_trim_locked(requested);
+        }
     }
     IOLockUnlock(lock);
     if (override && outLevel) *outLevel = level;

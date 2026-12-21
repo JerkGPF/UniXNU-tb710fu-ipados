@@ -42,15 +42,10 @@ static BOOL initBLControl(id self, SEL command, long long mode) {
 // panel, and post CA's power-on notification at that transition so CoreBrightness restores its
 // brightness state. The CA proxy's own power notifications are logged and also called directly.
 static void set_marker(int value) {
-    const io_service_t service = gMarkerService;
-    const SetCFPropertyFn set_property = gSetCFProperty;
-    if (!service || !set_property) return;
-    int marker = value;
-    CFNumberRef number = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &marker);
-    if (number) {
-        set_property(service, CFSTR("FadePeriod"), number);
-        CFRelease(number);
-    }
+    /* Marker writes were a bring-up trace. They targeted FadePeriod, which CoreBrightness
+     * watches and writes itself, so each marker could re-enter its fade/power path and the
+     * console printed thousands of "marker fade=" lines. Keep the call sites as no-ops. */
+    (void)value;
 }
 
 static long long read_number(io_service_t service, CFStringRef key) {

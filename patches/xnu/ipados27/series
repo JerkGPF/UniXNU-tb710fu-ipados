@@ -11,6 +11,7 @@
 ../core/0013-tb710fu-macos-desiredvnodes.patch
 0014-tb710fu-ipados27-panic-cdc.patch
 0015-tb710fu-ipados27-watchdogd-exit.patch
+../core/0016-tb710fu-kev-post-large-mbuf.patch
 ../gpu-abi/0001-tb710fu-adreno-pmap-user-mappings.patch
 ../gpu-abi/0002-tb710fu-scanout-writecombine.patch
 ../gpu-abi/0004-tb710fu-smp-secondary-ttbr-clean.patch

@@ -1031,23 +1031,36 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
      * (mediaserverd) may listen on either one. */
     if (gHost) {
         if (changedVolume) {
-            AudioObjectPropertyAddress control[2] = {
+            /* iOS Control Center / mediaserverd register device-volume listeners with the
+             * Output scope and on the Main element; Settings observes the Volume control
+             * with Global/Output. Announce both scopes and channels so every listener sees
+             * hardware-key, Settings and Control Center changes. */
+            AudioObjectPropertyAddress control[4] = {
                 {kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
-                {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}};
-            gHost->PropertiesChanged(gHost, kObjVolume, 2, control);
-            AudioObjectPropertyAddress device[4] = {
+                {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+                {kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain},
+                {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain}};
+            gHost->PropertiesChanged(gHost, kObjVolume, 4, control);
+            AudioObjectPropertyAddress device[8] = {
                 {kSelDeviceVolumeScalar, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain},
                 {kSelDeviceVolumeDecibels, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain},
                 {kSelDeviceVolumeScalar, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
-                {kSelDeviceVolumeDecibels, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}};
-            gHost->PropertiesChanged(gHost, kObjDevice, 4, device);
+                {kSelDeviceVolumeDecibels, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+                {kSelDeviceVolumeScalar, kAudioObjectPropertyScopeOutput, 1},
+                {kSelDeviceVolumeDecibels, kAudioObjectPropertyScopeOutput, 1},
+                {kSelDeviceVolumeScalar, kAudioObjectPropertyScopeOutput, 2},
+                {kSelDeviceVolumeDecibels, kAudioObjectPropertyScopeOutput, 2}};
+            gHost->PropertiesChanged(gHost, kObjDevice, 8, device);
         } else if (changedMute) {
-            AudioObjectPropertyAddress control = {kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-            gHost->PropertiesChanged(gHost, kObjMute, 1, &control);
-            AudioObjectPropertyAddress device[2] = {
+            AudioObjectPropertyAddress control[2] = {
+                {kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+                {kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain}};
+            gHost->PropertiesChanged(gHost, kObjMute, 2, control);
+            AudioObjectPropertyAddress device[3] = {
                 {kSelDeviceMute, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain},
-                {kSelDeviceMute, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}};
-            gHost->PropertiesChanged(gHost, kObjDevice, 2, device);
+                {kSelDeviceMute, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+                {kSelDeviceMute, kAudioObjectPropertyScopeOutput, 1}};
+            gHost->PropertiesChanged(gHost, kObjDevice, 3, device);
         }
     }
     return applied ? saved : kAudioHardwareUnspecifiedError;

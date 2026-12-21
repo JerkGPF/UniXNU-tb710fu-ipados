@@ -722,12 +722,37 @@ def patch_display_plane_layout():
     require(marker in text, 'display plane layout patch did not apply')
     source.write_text(text)
 
+def patch_display_refresh_properties():
+    """Publish IOMFBDisplayRefresh for the primary display at 60 Hz as well.
+
+    NativeLegacyDisplay's registerService only calls the family's
+    setDisplayRefreshProperties when vsync asks for more than 60 Hz. With the board's
+    vsync=60 the property never appears, so QuartzCore clients (chronod/WidgetKit,
+    CADisplay users) can fall back to an invalid display description. The macOS
+    reference (GopDisplaySupport 3a79d6c) calls it unconditionally on startDisplay.
+    """
+    source = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+    text = source.read_text()
+    marker = 'TB710FU iPadOS 27: publish IOMFBDisplayRefresh for primary display at 60 Hz'
+    if marker in text:
+        return
+    old = ('        unsigned hz=native_legacy_refresh_hz();\n'
+           '        if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);\n')
+    require(text.count(old) == 1, 'display refresh property anchor missing')
+    new = ('        /* TB710FU iPadOS 27: publish IOMFBDisplayRefresh for primary display at 60 Hz. */\n'
+           '        (void)native_legacy_refresh_hz();\n'
+           '        if(primary)native_legacy_set_refresh_properties(this);\n')
+    text = text.replace(old, new, 1)
+    require(marker in text, 'display refresh property patch did not apply')
+    source.write_text(text)
+
 if not MACOS:
     patch_display_fence_wait()
     patch_display_scanout_pacing()
     patch_display_direct_panel_wake()
     patch_display_plane_layout()
     patch_display_direct_pipes()
+    patch_display_refresh_properties()
     # user89: disabled — the INTF frame-counter latch wait could stall WindowServer/SpringBoard
     # startup on this panel and did not remove the Maps/Find glitch (same glitch as user87).
     # patch_display_direct_coherency()
