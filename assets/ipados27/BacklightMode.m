@@ -23,7 +23,6 @@ typedef kern_return_t (*SetCFPropertyFn)(io_registry_entry_t, CFStringRef, CFTyp
 static BOOL (*originalInit)(id, SEL, long long);
 static id (*originalInitProxy)(id, SEL, id);
 static void (*originalPowerOn)(id, SEL);
-static void (*originalPowerOff)(id, SEL);
 static SetCFPropertyFn gSetCFProperty;
 static void *gProxy;
 static volatile io_service_t gMarkerService;
@@ -91,7 +90,7 @@ static void swizzle_proxy(Class cls) {
     if (!cls) return;
     Method off = class_getInstanceMethod(cls, sel_registerName("brightnessNotificationPowerOff"));
     if (off && method_getNumberOfArguments(off) == 2 && method_getTypeEncoding(off)[0] == 'v') {
-        originalPowerOff = (void *)method_setImplementation(off, (IMP)hook_power_off);
+        (void)method_setImplementation(off, (IMP)hook_power_off);
     }
     Method on = class_getInstanceMethod(cls, sel_registerName("brightnessNotificationPowerOn"));
     if (on && method_getNumberOfArguments(on) == 2 && method_getTypeEncoding(on)[0] == 'v') {

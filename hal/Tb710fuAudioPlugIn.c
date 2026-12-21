@@ -51,7 +51,6 @@ static UInt32 gIoUsers = 0;
 static Float32 gVolumeScalar = 1.0f;
 static Float32 gInVolumeScalar = 0.85f;
 static UInt32 gMuted = 0;
-static pthread_mutex_t gStorageLock = PTHREAD_MUTEX_INITIALIZER;
 static Float64 gHostTicksPerFrame = 0.0;
 static uint64_t gAnchorHost = 0;
 static uint64_t gZeroSeed = 1;
@@ -237,8 +236,6 @@ static Float32 dbToScalar(Float32 db)
     if (db >= 0.0f) return 1.0f;
     return powf(10.0f, db / 40.0f);
 }
-
-#define kOutputStateKey CFSTR(kDeviceUID ".output.v1")
 
 /* CoreAudio owns persistent storage. Reject incomplete pairs rather than combining a
  * saved volume with a guessed mute flag. Access the host only outside gLock. */
