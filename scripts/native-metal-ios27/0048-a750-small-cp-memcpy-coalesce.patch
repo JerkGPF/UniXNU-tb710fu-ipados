@@ -1,0 +1,81 @@
+Subject: [TB710FU] Lower CopyBuf CP_MEMCPY floor to 32B for small-copy coalescing
+
+Origin-Commit: local-pl287-v7
+Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
+
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -3541,7 +3541,20 @@
+     static const bool sDisableCpMemcpy = []() {
+         const char *v = getenv("NATIVE_METAL_DISABLE_CP_MEMCPY");
+         return v && v[0] && v[0] != '0';
++    }();
++    static const uint64_t sCpMemcpyMinBytes = []() -> uint64_t {
++        const char *v = getenv("NATIVE_METAL_CP_MEMCPY_MIN_BYTES");
++        if (v && v[0]) {
++            const unsigned long parsed = std::strtoul(v, nullptr, 10);
++            if (parsed >= 4ul && (parsed & 3ul) == 0ul) {
++                return static_cast<uint64_t>(parsed);
++            }
++        }
++        // Match B2T/T2B CP_MEMCPY's hardware-proven 8-dword (32B) floor so 48B uniform/staging
++        // buffer copies coalesce into a single CP_MEMCPY burst instead of per-copy CP_MEM_TO_MEM.
++        return 32ULL;
+     }();
++    const uint64_t cp_memcpy_min_dwords = sCpMemcpyMinBytes / 4ULL;
+     static const bool sDisableA2dCopyBuf = []() {
+         const char *v = getenv("NATIVE_METAL_DISABLE_A2D_COPY_BUF");
+         return v && v[0] && v[0] != '0';
+@@ -3607,7 +3620,7 @@
+         if (c.opcode == NM_CMD_BLIT_COPY_BUFFER) {
+             if (is_a2d_copy_buf_rec(c)) return false;
+             const uint64_t s = c.inline_args[0], d = c.inline_args[1], sz = c.inline_args[2];
+-            if (s == 0 || d == 0 || sz < 64ULL || ((s | d | sz) & 3u) != 0u) return false;
++            if (s == 0 || d == 0 || sz < sCpMemcpyMinBytes || ((s | d | sz) & 3u) != 0u) return false;
+             return (d >= s + sz) || (s >= d + sz);
+         }
+         if (c.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE ||
+@@ -9295,7 +9308,7 @@
+                     break;
+                 }
+ 
+-                if (!disable_cp_memcpy && non_overlapping && total_dwords >= 16u) {
++                if (!disable_cp_memcpy && non_overlapping && total_dwords >= cp_memcpy_min_dwords) {
+                     if (log_blit_stats) {
+                         const uint64_t n = g_cb_cp_n.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                         const uint64_t b = g_cb_cp_b.fetch_add(size_bytes, std::memory_order_relaxed) + size_bytes;
+@@ -9318,7 +9331,7 @@
+                             return false;
+                         }
+                         const uint64_t s = c.inline_args[0], d = c.inline_args[1], sz = c.inline_args[2];
+-                        if (s == 0 || d == 0 || sz < 64ULL || ((s | d | sz) & 3u) != 0u) return false;
++                        if (s == 0 || d == 0 || sz < sCpMemcpyMinBytes || ((s | d | sz) & 3u) != 0u) return false;
+                         return (d >= s + sz) || (s >= d + sz);
+                     };
+                     const bool prev_is_cp_copy = sDisableBlitCoalesce
+@@ -9327,11 +9340,13 @@
+                     const bool next_is_cp_copy = sDisableBlitCoalesce
+                         ? ((ci + 1u < hdr.command_count) && is_legacy_cp_copy_buf(commands[ci + 1u]))
+                         : next_in_cp_memcpy_run(ci);
++                    bool attached_once = false;
+                     if (!prev_is_cp_copy) {
+                         st = writer.ensure_budget(4, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
+                         if (st != NM_EMIT_OK) return st;
+                         st = attach_cmd_refs();
+                         if (st != NM_EMIT_OK) return st;
++                        attached_once = true;
+                         if (sDisableBlitCoalesce) {
+                             st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+                             if (st != NM_EMIT_OK) return st;
+@@ -9351,9 +9366,10 @@
+                         const uint32_t seg_before = writer.segment_count();
+                         st = writer.ensure_budget(12, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
+                         if (st != NM_EMIT_OK) return st;
+-                        if (copied_dwords == 0 || writer.segment_count() != seg_before) {
++                        if (!attached_once || writer.segment_count() != seg_before) {
+                             st = attach_cmd_refs();
+                             if (st != NM_EMIT_OK) return st;
++                            attached_once = true;
+                         }
+                         const uint64_t cur_src = src_va + copied_dwords * 4u;
+                         const uint64_t cur_dst = dst_va + copied_dwords * 4u;

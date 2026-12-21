@@ -240,40 +240,29 @@ static int callScalar1(uint32_t selector, uint64_t arg)
     return IOConnectCallScalarMethod(gConnect, selector, in, 1, NULL, NULL) == kIOReturnSuccess;
 }
 
-/* iPadOS's 16-step speaker volume law, ported from the validated sheng HAL
- * (hal/ShengAudioVolume.h): concave-down perceptual taper from -40 dB at step 1
- * to 0 dB at step 16, finer below step 1 down to -72 dB. The old linear-in-dB
- * 20log10 mapping made the lower half of the UI slider far quieter than iPadOS
- * expects; the coarse steps here match the system volume index 1..16. */
-#define TB710FU_VOLUME_MIN_DB (-72.0f)
-static const Float32 kVolumeDbSteps[17] = {
-    -72.0f, -40.0f, -35.0f, -30.5f, -26.5f, -22.5f, -19.0f, -16.0f, -13.0f,
-    -10.5f, -8.5f, -6.5f, -5.0f, -3.5f, -2.0f, -1.0f, 0.0f
-};
+/* iPadOS's system volume has 16 coarse steps. The system may write either the
+ * scalar or the decibel selector, and the old -96 dB range made a linear UI
+ * mapping silent below the halfway point (step 8 = -48 dB). Use one consistent
+ * linear-in-dB law over a -30..0 dB range for both selectors: step 8 (scalar
+ * 0.5 or dB -15) gives -15 dB, step 1 gives about -28 dB, and 100% is 0 dB.
+ * If a writer still uses the old wide range, clamp its sub -30 dB values to the
+ * lowest audible step instead of muting the whole lower half. */
+#define TB710FU_VOLUME_MIN_DB (-30.0f)
+#define TB710FU_VOLUME_FLOOR_SCALAR (1.0f / 16.0f)
 
 static Float32 scalarToDb(Float32 s)
 {
-    if (!isfinite(s) || s <= 0.0f) return TB710FU_VOLUME_MIN_DB;
+    if (!isfinite(s) || s <= 0.0f) return -96.0f;
     if (s >= 1.0f) return 0.0f;
-    const Float32 step = s * 16.0f;
-    const unsigned lower = (unsigned)step;
-    if (lower >= 16u) return 0.0f;
-    return kVolumeDbSteps[lower] +
-           (kVolumeDbSteps[lower + 1u] - kVolumeDbSteps[lower]) * (step - (Float32)lower);
+    return TB710FU_VOLUME_MIN_DB * (1.0f - s);
 }
 
 static Float32 dbToScalar(Float32 db)
 {
-    if (!isfinite(db) || db <= TB710FU_VOLUME_MIN_DB) return 0.0f;
+    if (!isfinite(db) || db <= -96.0f) return 0.0f;
     if (db >= 0.0f) return 1.0f;
-    for (unsigned upper = 1u; upper < 17u; ++upper) {
-        if (db <= kVolumeDbSteps[upper]) {
-            return ((Float32)(upper - 1u) +
-                    (db - kVolumeDbSteps[upper - 1u]) /
-                        (kVolumeDbSteps[upper] - kVolumeDbSteps[upper - 1u])) / 16.0f;
-        }
-    }
-    return 1.0f;
+    if (db < TB710FU_VOLUME_MIN_DB) return TB710FU_VOLUME_FLOOR_SCALAR;
+    return 1.0f + db / (-TB710FU_VOLUME_MIN_DB);
 }
 
 /* CoreAudio owns persistent storage. Reject incomplete pairs rather than combining a

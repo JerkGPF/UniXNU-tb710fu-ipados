@@ -136,6 +136,7 @@ struct Config {
     char fwDir[160];
     uint8_t bdAddr[6];
     bool bdAddrSet;
+    bool allowLe2mPhy;
 };
 Config gCfg;
 
@@ -754,7 +755,9 @@ void readConfig()
     gCfg.level = PE_parse_boot_argn("bt", &level, sizeof level) ? level : 0u;
     if (gCfg.level > 4u) gCfg.level = 4u;
     uint32_t value = 0;
+    gCfg.allowLe2mPhy = false;
     if (PE_parse_boot_argn("tb710fu-bt-log", &value, sizeof value)) gCfg.log = value;
+    if (PE_parse_boot_argn("tb710fu-bt-le2m", &value, sizeof value)) gCfg.allowLe2mPhy = (value != 0u);
     if (PE_parse_boot_argn("tb710fu-bt-speed", &value, sizeof value) && value >= 115200u &&
         value <= kMaxBaudPlan)
         gCfg.speed = value;
@@ -1303,6 +1306,7 @@ void btWorker(void *, wait_result_t)
              * reconnect that never happened looks exactly like a reconnect that was never attempted. */
             if (!active) gVscShim.printSummary();
             gVscShim.reset();
+            gVscShim.allowLe2mPhy = gCfg.allowLe2mPhy;
             txLogCount = 0;
             rxLogCount = 0;
             idleTicks = 0;

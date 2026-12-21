@@ -1,0 +1,63 @@
+Subject: [TB710FU] Skip synchronous capture fence wait during WindowServer linear scanout updates
+
+Origin-Commit: d61aa4df97e856eb9ed8dc287b8a3731b9b4c67f
+Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
+
+TB710FU GopDisplay scans out linear BGRA ('BGRA', NM_LAYOUT_LINEAR) IOSurfaces
+with kernel-side OPT-E1 per-surface GPU fence wait + GPU primary IRQ display
+wake (native_adreno_surface_fence / native_adreno_arm_display_watch).
+
+Upstream nm_v2_is_ws_linear_iosurface_write() only excluded UBWC ('&BGA'/'&w4a')
+swapchains, falsely flagging 100% of WindowServer linear scanout composite
+passes as direct screen-capture writes (_hasDirectCaptureWrite = YES). That:
+  1. Blocked WindowServer's PRI 79R _rtSubmitExecutor async offload
+     (WS_SUBMIT: async=0 inline=90).
+  2. Forced ws_main_thread to block synchronously in nm_v2_wait_fence for
+     ~4.1 ms/frame during 16-chunk MCPE waiting for the entire GPU queue to
+     retire before finishExternalUpdate could hand the swap to GopDisplay,
+     capping the 144 Hz display pipeline to 72 FPS (13.89 ms).
+
+Skip capture-write classification on WindowServer's main thread while inside
+CAWindowServerDisplay beginExternalUpdate..finishExternalUpdate (where
+finishExternalUpdate drains pending submits before handing off to GopDisplay).
+Capture writes outside beginExternalUpdate (screencapture, CGDisplayCreateImage)
+and in replayd (ScreenCaptureKit) keep synchronous capture wait intact.
+Opt-out kill switch: NATIVE_METAL_FORCE_WS_SCANOUT_SYNC=1.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -12658,15 +12658,34 @@
+ static inline BOOL nm_v2_is_ws_linear_iosurface_write(NMV2Texture *tex) {
+     if (__builtin_expect(!nm_v2_is_window_server_proc() && !nm_v2_is_replayd_proc(), 1)) return NO;
+     static const bool sDisableCaptureSync = []() {
+         const char *e = getenv("NATIVE_METAL_DISABLE_CAPTURE_SYNC");
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
+     if (sDisableCaptureSync || !tex) return NO;
++    static const bool sForceWsScanoutSync = []() {
++        const char *e = getenv("NATIVE_METAL_FORCE_WS_SCANOUT_SYNC");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    // Linear-scanout displays (e.g. TB710FU GopDisplay OPT-E1) composite to linear
++    // BGRA swapchains inside CAWindowServerDisplay beginExternalUpdate..finishExternalUpdate,
++    // where finishExternalUpdate drains pending submits and GopDisplay waits on the
++    // per-surface GPU fence asynchronously in-kernel before latching DPU scanout.
++    if (!sForceWsScanoutSync &&
++        nm_v2_is_window_server_proc() &&
++        pthread_main_np() != 0 &&
++        gNmWsFinishHooked.load(std::memory_order_acquire) &&
++        gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
++        const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
++        if (nowNs >= startNs && (nowNs - startNs) < 150000000ULL) {
++            return NO;
++        }
++    }
+     NMV2Texture *base = tex;
+     while (base->_parentTexture) base = base->_parentTexture;
+     if (!base->_iosurface || base->_iosurfaceShadowRoot || !base->_iosurfaceRoot) return NO;
+     if (base->_layout == NM_LAYOUT_UBWC_4) return NO;
+     const OSType fourcc = IOSurfaceGetPixelFormat(base->_iosurface);
+     if (fourcc == 0x26424741u /* '&BGA' */ || fourcc == 0x26773461u /* '&w4a' */) return NO;
+     return YES;
+ }

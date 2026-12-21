@@ -1,0 +1,118 @@
+Subject: [TB710FU] Keep separate index and parameter read caches during barrier planning
+
+Origin-Commit: 131520c61ef4030ccf385ba01cc0b2fa4b05a109
+Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
+
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -5067,7 +5067,11 @@
+                                     add_hoist(utok, stg, acc);
+                                 }
+                             }
++                            // The two reads alternate for each indexed indirect draw.
++                            // Cache full tokens per role for this pass only. Even when
++                            // both roles alias, add_hoist must see both stage masks.
+                             let mut last_hoist_ib: Option<NmResourceToken> = None;
++                            let mut last_hoist_args: Option<NmResourceToken> = None;
+                             for inner in &self.ops[op_idx + 1..] {
+                                 match inner {
+                                     PlannedOp::EndPass { .. }
+@@ -5109,25 +5113,25 @@
+                                         // from DDR (bypassing dirty L2 UCHE writes).
+                                         add_hoist(*buffer, stage_mask::ALL_COMMANDS, ACCESS_READ);
+                                     }
+-                                    PlannedOp::DrawIndexedPrimitives { index_buffer, .. } => {
++                                    PlannedOp::DrawIndexedPrimitives { index_buffer, .. }
++                                    | PlannedOp::DrawIndexedPrimitivesIndirect { index_buffer, .. } => {
+                                         if last_hoist_ib != Some(*index_buffer) {
+                                             last_hoist_ib = Some(*index_buffer);
+                                             add_hoist(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
+                                         }
++                                        if let PlannedOp::DrawIndexedPrimitivesIndirect { indirect_buffer, .. } = inner {
++                                            if last_hoist_args != Some(*indirect_buffer) {
++                                                last_hoist_args = Some(*indirect_buffer);
++                                                add_hoist(*indirect_buffer, stage_mask::ALL_COMMANDS, ACCESS_READ);
++                                            }
++                                        }
+                                     }
+                                     PlannedOp::DrawPrimitivesIndirect { indirect_buffer, .. } => {
+-                                        // CP_DRAW_INDIRECT_MULTI reads indirect_buffer via CP PFP/ME
+-                                        // directly from DDR (bypassing L2 UCHE), matching Mesa
+-                                        // TU_ACCESS_SYSMEM_READ and DispatchComputeIndirect!
+-                                        add_hoist(*indirect_buffer, stage_mask::ALL_COMMANDS, ACCESS_READ);
+-                                    }
+-                                    PlannedOp::DrawIndexedPrimitivesIndirect {
+-                                        index_buffer,
+-                                        indirect_buffer,
+-                                        ..
+-                                    } => {
+-                                        add_hoist(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
+-                                        add_hoist(*indirect_buffer, stage_mask::ALL_COMMANDS, ACCESS_READ);
++                                        // CP reads the parameter buffer from DDR, bypassing UCHE.
++                                        if last_hoist_args != Some(*indirect_buffer) {
++                                            last_hoist_args = Some(*indirect_buffer);
++                                            add_hoist(*indirect_buffer, stage_mask::ALL_COMMANDS, ACCESS_READ);
++                                        }
+                                     }
+                                     _ => {}
+                                 }
+@@ -12264,6 +12268,59 @@
+     }
+
+     #[test]
++    fn repeated_indirect_reads_hoist_prior_writes_for_each_role() {
++        let (reg, t) = setup();
++        for (write_ib, write_args, shared, switch_roles, dst) in [
++            (true, false, false, false, stage_mask::VERTEX),
++            (false, true, false, false, stage_mask::ALL_COMMANDS),
++            (true, false, true, false, stage_mask::ALL_COMMANDS),
++            (true, false, false, true, stage_mask::ALL_COMMANDS),
++        ] {
++            let mut p = new_plan();
++            p.set_chip_id(native_metal_schema::ADRENO750_CHIP_ID);
++            let color = [RenderPassAttachment {
++                texture: t.rt, resolve_texture: None, load_action: LoadAction::Clear,
++                store_action: StoreAction::Store, clear_value: [0; 4],
++            }];
++            for _ in 0..2 {
++                if write_ib { p.blit_fill_buffer(t.vb, 0, 65536, 0); }
++                if write_args { p.blit_fill_buffer(t.ubo, 0, 65536, 0); }
++                p.begin_render_pass_from_parts(&color, None, 256, 256, 1, RenderMode::Sysmem, 0, 0, false, 0).unwrap();
++                p.bind_render_pipeline_sds_slice(pso(&t), None, None, None, &[], 0, 0, 0, None).unwrap();
++                for i in 0..256u64 {
++                    let (ib, args) = if switch_roles && i == 128 { (t.ubo, t.vb) }
++                        else if shared { (t.vb, t.vb) } else { (t.vb, t.ubo) };
++                    p.draw_indexed_primitives_indirect(PrimitiveType::TriangleList, ib, 0,
++                        IndexType::UInt16, args, i * 20, 1, 20).unwrap();
++                }
++                p.end_render_pass().unwrap();
++            }
++            let batch = p.prepare_inprocess(&reg, &mut CacheOwnershipTracker::default(), 1).unwrap();
++            let mut checked = 0;
++            let mut pending = false;
++            for c in &batch.commands {
++                // Reusing the same target coalesces its COLOR_OUTPUT write
++                // barrier into the second pass. Check both exact masks.
++                let color = if checked == 0 { 0 } else { stage_mask::COLOR_OUTPUT };
++                if c.opcode == CommandOpcode::Barrier as u16 && c.pass_id == 0
++                    && c.inline_args[0] == u64::from(stage_mask::BLIT | color)
++                    && c.inline_args[1] == u64::from(dst | color)
++                {
++                    assert_ne!(c.flags & command_flags::REQUIRES_CACHE_FLUSH, 0);
++                    assert_ne!(c.flags & command_flags::REQUIRES_CACHE_INVALIDATE, 0);
++                    pending = true;
++                }
++                if c.opcode == CommandOpcode::BeginPass as u16 {
++                    assert!(pending, "missed pre-pass barrier for destination {dst:#x}");
++                    pending = false;
++                    checked += 1;
++                }
++            }
++            assert_eq!(checked, 2);
++        }
++    }
++
++    #[test]
+     fn planned_op_is_a_small_copy_record() {
+         fn assert_copy<T: Copy>() {}
+         assert_copy::<PlannedOp>();

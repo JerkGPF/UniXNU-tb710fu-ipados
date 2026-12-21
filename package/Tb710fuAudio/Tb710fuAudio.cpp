@@ -226,7 +226,13 @@ void Tb710fuAudioDevice::onTick(OSObject *owner, IOTimerEventSource *sender)
     Tb710fuAudioDevice *self = static_cast<Tb710fuAudioDevice *>(owner);
     if (!self) return;
     self->tickOnce();
-    if (sender) sender->setTimeoutMS(kTickMs);
+    if (sender) {
+        const bool idle = (self->stage == Tb710fuAudioStreaming &&
+                           self->graph.step == Tb710fuGraphRunning &&
+                           self->streamMask == 0u &&
+                           __atomic_load_n(&self->ringCount, __ATOMIC_RELAXED) == 0u);
+        sender->setTimeoutMS(idle ? 50u : kTickMs);
+    }
 }
 
 /* ------------------------------ bring-up stages ------------------------------ */
@@ -534,8 +540,6 @@ void Tb710fuAudioDevice::enablePlaybackAmps(uint64_t now)
         i2c.geni.address = part.address;
         if (tb710fu_amp_enable(&part) == 0) {
             printf("TB710FU audio: amp 0x%02x output enabled SYSST=0x%04x\n", part.address, part.status_word);
-            /* Apply the current CoreAudio volume now that the amplifier is live. */
-            if (options.ampVolume) tb710fu_amp_volume(&part, volumeDb);
         } else {
             pending = true;
             if (ampEnableAttempts == kAttempts)
@@ -1205,10 +1209,8 @@ void tb710fu_audio_parse_options(Tb710fuAudioBootOptions *o)
     o->gprDst = TB710FU_GPR_DOMAIN_ADSP;
     o->gprSrc = TB710FU_GPR_DOMAIN_APPS;
     strlcpy(o->acfPath, kAcfDefault, sizeof o->acfPath);
-    /* user89: hardware mute stays on HMUTE, but volume uses the software fader with the
-     * corrected 20*log10 curve; the AW88461 attenuation scale added extra quietness. */
-    o->ampMute = 1;
-    o->ampVolume = 0;
+    /* Software mute and the single-pass digital gain are the defaults (reference PL262);
+     * audio-amp-mute=1 / audio-amp-volume=1 opt into the AW88461 HMUTE/SYSCTRL2 controls. */
     if (!PE_parse_boot_argn("audio", &value, sizeof value)) return;   // default off
     o->stage = value > Tb710fuAudioStreaming ? Tb710fuAudioStreaming : value;
     if (PE_parse_boot_argn("audio-rate", &value, sizeof value) && value >= 8000 && value <= 192000) o->rate = value;

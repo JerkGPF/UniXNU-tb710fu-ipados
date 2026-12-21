@@ -1,0 +1,183 @@
+Subject: [TB710FU] Size A750 VSC scratch for the active binning mode
+
+Origin-Commit: 3971bdd407c4d37d0916db02730fd778740c9abd
+Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
+
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -144,6 +144,11 @@
+     NmPm4SegmentedResult *out_result);
+ void nm_pm4_a740_release_borrowed(void);
+
++/* Allocation and static init must use the same cached concurrent-binning policy.
++ * Initialize only the size/state pages. Return zero on a missing/short mapping. */
++uint32_t nm_pm4_a750_vsc_bo_bytes(void);
++int nm_pm4_a750_init_vsc(void *base, size_t bytes);
++
+ /* Free buffers owned by NmPm4SegmentedResult. Safe to call on zeroed structs. */
+ void nm_pm4_a740_result_free(NmPm4SegmentedResult *result);
+
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -2932,3 +2932,21 @@
+ }
+
+ } // namespace nm::pm4
++
++extern "C" uint32_t nm_pm4_a750_vsc_bo_bytes(void) {
++    return nm::pm4::a750_concurrent_bin_enabled()
++        ? NM_A750_VSC_CB_MIN_BO_BYTES : NM_A750_VSC_SLOT_STRIDE;
++}
++
++extern "C" int nm_pm4_a750_init_vsc(void *base, size_t bytes) {
++    static_assert(NM_A750_VSC_MIN_BO_BYTES <= NM_A750_VSC_SLOT_STRIDE);
++    static_assert(NM_A750_VSC_MIN_BO_BYTES == NM_A750_VSC_SIZE_OFFSET + 0x2000u);
++    const size_t required = nm_pm4_a750_vsc_bo_bytes();
++    if (!base || bytes < required) return 0;
++    // VSC_BINNING_START overwrites the prim/draw streams before any read.
++    for (size_t slot = 0; slot < required; slot += NM_A750_VSC_SLOT_STRIDE) {
++        std::memset(static_cast<uint8_t *>(base) + slot + NM_A750_VSC_SIZE_OFFSET,
++                    0, NM_A750_VSC_MIN_BO_BYTES - NM_A750_VSC_SIZE_OFFSET);
++    }
++    return 1;
++}
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -232,6 +232,8 @@
+         out_result: *mut NmPm4SegmentedResult,
+     ) -> i32;
+     fn nm_pm4_a740_release_borrowed();
++    fn nm_pm4_a750_vsc_bo_bytes() -> u32;
++    fn nm_pm4_a750_init_vsc(base: *mut u8, bytes: usize) -> i32;
+     fn nm_pm4_a740_take_last_failure(
+         site_out: *mut core::ffi::c_char,
+         site_cap: usize,
+@@ -10370,12 +10372,10 @@
+                             }
+                             g.vsc_last_used = None;
+                         }
+-                        // A750: double-buffered 82 MiB VSC BO (2 x 41 MiB slots) for HW Concurrent
+-                        // Binning (BV + BR), zeroing only the 8 KiB size+state tail per slot.
+-                        // A740: 8..64 MiB (default 8 MiB, via `NATIVE_METAL_VSC_BO_MB`), fully zeroed.
+-                        const A750_VSC_SLOT_STRIDE: usize = 0x2900000;
++                        // A750 needs a second slot only for concurrent BV + BR. Let the
++                        // emitter own the layout and the process-wide binning decision.
+                         let vsc_bo_bytes_cfg: u64 = if is_a750 {
+-                            (2 * A750_VSC_SLOT_STRIDE) as u64
++                            u64::from(unsafe { nm_pm4_a750_vsc_bo_bytes() })
+                         } else {
+                             static A740_VSC_BO_BYTES_CFG: std::sync::OnceLock<u64> =
+                                 std::sync::OnceLock::new();
+@@ -10403,40 +10403,30 @@
+                             external_handle: None,
+                         };
+                         if let Ok(desc) = g.backend.allocate_or_import(&req) {
+-                            if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
+-                                if !ptr.is_null() {
+-                                    if is_a750 {
+-                                        // Only zero the VSC size + state tail (8 KiB @ +0x2800000) in both slots;
+-                                        // prim/draw streams are written by VSC_BINNING_START before any read.
+-                                        const VSC_META_OFF: usize = 0x2800000;
+-                                        const VSC_META_BYTES: usize = 0x2000;
+-                                        for slot_i in 0..2usize {
+-                                            let off = slot_i * A750_VSC_SLOT_STRIDE + VSC_META_OFF;
+-                                            if len >= off + VSC_META_BYTES {
+-                                                unsafe {
+-                                                    core::ptr::write_bytes(
+-                                                        ptr.add(off),
+-                                                        0,
+-                                                        VSC_META_BYTES,
+-                                                    );
+-                                                }
+-                                            }
+-                                        }
+-                                    } else {
+-                                        let zero_n = len.min(vsc_bo_bytes_cfg as usize);
+-                                        if zero_n > 0 {
+-                                            unsafe {
+-                                                core::ptr::write_bytes(ptr, 0, zero_n);
+-                                            }
+-                                        }
++                            let mapping = g.backend.bo_cpu_ptr(desc.token);
++                            let initialized = if is_a750 {
++                                mapping.is_some_and(|(ptr, len)| {
++                                    // SAFETY: newly allocated, CPU-writable BO, not yet submitted.
++                                    unsafe { nm_pm4_a750_init_vsc(ptr, len) != 0 }
++                                })
++                            } else {
++                                if let Some((ptr, len)) = mapping {
++                                    let zero_n = len.min(vsc_bo_bytes_cfg as usize);
++                                    if !ptr.is_null() && zero_n > 0 {
++                                        unsafe { core::ptr::write_bytes(ptr, 0, zero_n); }
+                                     }
+                                 }
++                                true
++                            };
++                            if initialized && g.backend.make_gpu_visible(desc.token).is_ok() {
++                                vsc_va = desc.gpu_addr.va;
++                                vsc_bytes = vsc_bo_bytes_cfg as u32;
++                                g.vsc_bo = Some((as_gen, desc.token, vsc_va, vsc_bytes));
++                                g.vsc_last_used = Some(std::time::Instant::now());
++                            } else if g.backend.free_bo(desc.token).is_err() {
++                                // No commit has captured this VA. Fall back to no VSC.
++                                g.queue_vsc_bo_free(desc.token);
+                             }
+-                            let _ = g.backend.make_gpu_visible(desc.token);
+-                            vsc_va = desc.gpu_addr.va;
+-                            vsc_bytes = vsc_bo_bytes_cfg as u32;
+-                            g.vsc_bo = Some((as_gen, desc.token, vsc_va, vsc_bytes));
+-                            g.vsc_last_used = Some(std::time::Instant::now());
+                         }
+                     } else if g.vsc_bo.is_some() && vsc_va == 0 {
+                         // as_gen bumped on non-RP batch -> safely retire stale VSC BO.
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -15079,6 +15079,11 @@
+
+         NmA740VscPlan v_bad{};
+         assert(!plan_gmem_vsc_pipes(tp, v_bad, NM_A740_VSC_MIN_BO_BYTES - 4096u));
++        NmA740VscPlan v750{};
++        assert(!plan_gmem_vsc_pipes(tp, v750, NM_A750_VSC_MIN_BO_BYTES - 1u, NM_ADRENO750_CHIP_ID));
++        assert(plan_gmem_vsc_pipes(tp, v750, NM_A750_VSC_MIN_BO_BYTES, NM_ADRENO750_CHIP_ID));
++        assert(plan_gmem_vsc_pipes(tp, v750, nm_pm4_a750_vsc_bo_bytes(), NM_ADRENO750_CHIP_ID));
++        assert(v750.size_offset == NM_A750_VSC_SIZE_OFFSET);
+
+         NmA740VscPlan v8{}, v16{}, v32{};
+         assert(plan_gmem_vsc_pipes(tp, v8, 8u * 1024u * 1024u));
+@@ -16020,6 +16025,27 @@
+     std::printf("PASS: test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence\n");
+ }
+
++static void test_a750_vsc_scratch() {
++    const char *env = std::getenv("NM_A750_CONCURRENT_BIN");
++    const bool dual = env && *env && *env != '0';
++    const size_t expected = (dual ? 2u : 1u) * NM_A750_VSC_SLOT_STRIDE;
++    assert(nm_pm4_a750_vsc_bo_bytes() == expected);
++    std::vector<uint8_t> bytes(expected + 1u, 0x5au);
++    assert(!nm_pm4_a750_init_vsc(nullptr, expected));
++    assert(!nm_pm4_a750_init_vsc(bytes.data(), expected - 1u));
++    assert(bytes[NM_A750_VSC_SIZE_OFFSET] == 0x5au);
++    assert(nm_pm4_a750_init_vsc(bytes.data(), bytes.size()));
++    for (size_t base = 0; base < expected; base += NM_A750_VSC_SLOT_STRIDE) {
++        assert(bytes[base] == 0x5au);
++        assert(bytes[base + NM_A750_VSC_SIZE_OFFSET - 1u] == 0x5au);
++        for (size_t off = NM_A750_VSC_SIZE_OFFSET; off < NM_A750_VSC_MIN_BO_BYTES; ++off)
++            assert(bytes[base + off] == 0u);
++        assert(bytes[base + NM_A750_VSC_MIN_BO_BYTES] == 0x5au);
++    }
++    assert(bytes[expected] == 0x5au);
++    std::printf("PASS: A750 VSC scratch %zu bytes\n", expected);
++}
++
+ int main(int argc, char **argv) {
+     test_standalone_scanout();
+     if (argc == 2 && !std::strcmp(argv[1], "--scanout-only")) return 0;
+@@ -16033,6 +16059,8 @@
+     const char *rd_layer8a = (argc >= 9) ? argv[8] : nullptr;
+     const char *rd_fusion = (argc >= 10) ? argv[9] : nullptr;
+     const char *rd_p01 = (argc >= 11) ? argv[10] : nullptr;
++    test_a750_vsc_scratch();
++    if (argc == 2 && !std::strcmp(argv[1], "--vsc-scratch-only")) return 0;
+     test_compute_and_blit_full_rd(full_rd);
+     test_auto_segmentation_and_state_restore(split_rd);
+     test_unsplittable_pass_strict_error();

@@ -2058,8 +2058,18 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
                 continue;
             }
             if (!yield_marked) cdc_lane_op(NULL, "cdcblk");
+            static uint64_t idle_ev = 0;
+            static unsigned idle_ticks = 0;
+            if (gCdc.controller.configured && !gPendingCmd &&
+                gCdc.controller.events == idle_ev) {
+                if (idle_ticks < 25u) ++idle_ticks;
+            } else {
+                idle_ev = gCdc.controller.events;
+                idle_ticks = 0u;
+            }
+            const uint32_t poll_ms = (yield_marked && idle_ticks >= 25u) ? 20u : 2u;
             uint64_t deadline;
-            clock_interval_to_deadline(2u, NSEC_PER_MSEC, &deadline);
+            clock_interval_to_deadline(poll_ms, NSEC_PER_MSEC, &deadline);
             (void)assert_wait_deadline((event_t)&gSleepChannel, THREAD_UNINT, deadline);
             thread_block(THREAD_CONTINUE_NULL);
             if (!yield_marked) {

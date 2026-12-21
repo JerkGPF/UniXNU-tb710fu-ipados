@@ -31,8 +31,12 @@ struct Tb710fuBtVscShim {
         size_t pos;
         size_t total;
         bool patchCmdMask;
+        bool patchLeFeat;
     } rxFramer;
     bool cmdMaskPatched;
+    bool leFeatPatched;
+    bool allowLe2mPhy;
+    uint32_t lePhyLogs;
 
     uint32_t vscCount;
     uint32_t vscUnique;
@@ -74,6 +78,8 @@ struct Tb710fuBtVscShim {
         rxHead = 0;
         rxLen = 0;
         rxFramer = {};
+        leFeatPatched = false;
+        lePhyLogs = 0;
         hasRandomAddress = false;
         leSanitizedCount = 0;
         scanEnableLogs = 0;
@@ -143,6 +149,40 @@ struct Tb710fuBtVscShim {
             if (!hasRandomAddress && (params[1] == 0x01u || params[1] == 0x03u)) {
                 params[1] = uint8_t(params[1] & ~0x01u);
                 ++leSanitizedCount;
+            }
+        } else if (opcode == 0x2001u && plen == 8u) {
+            if (lePhyLogs < 16u) {
+                ++lePhyLogs;
+                printf("TB710FU BT shim: 0x2001 LE_Set_Event_Mask=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                       params[7], params[6], params[5], params[4],
+                       params[3], params[2], params[1], params[0]);
+            }
+        } else if (opcode == 0x2031u && plen == 3u) {
+            const uint8_t origAll = params[0], origTx = params[1], origRx = params[2];
+            if (!allowLe2mPhy) {
+                params[1] = uint8_t(params[1] & ~0x02u);
+                params[2] = uint8_t(params[2] & ~0x02u);
+                if (!(params[0] & 0x01u) && params[1] == 0u) params[1] = 0x01u;
+                if (!(params[0] & 0x02u) && params[2] == 0u) params[2] = 0x01u;
+            }
+            if (lePhyLogs < 16u) {
+                ++lePhyLogs;
+                printf("TB710FU BT shim: 0x2031 LE_Set_Default_PHY all=0x%02x tx=0x%02x->0x%02x rx=0x%02x->0x%02x\n",
+                       origAll, origTx, params[1], origRx, params[2]);
+            }
+        } else if (opcode == 0x2032u && plen == 7u) {
+            const uint16_t handle = uint16_t(params[0]) | (uint16_t(params[1]) << 8);
+            const uint8_t origAll = params[2], origTx = params[3], origRx = params[4];
+            if (!allowLe2mPhy) {
+                params[3] = uint8_t(params[3] & ~0x02u);
+                params[4] = uint8_t(params[4] & ~0x02u);
+                if (!(params[2] & 0x01u) && params[3] == 0u) params[3] = 0x01u;
+                if (!(params[2] & 0x02u) && params[4] == 0u) params[4] = 0x01u;
+            }
+            if (lePhyLogs < 16u) {
+                ++lePhyLogs;
+                printf("TB710FU BT shim: 0x2032 LE_Set_PHY handle=0x%04x all=0x%02x tx=0x%02x->0x%02x rx=0x%02x->0x%02x\n",
+                       handle, origAll, origTx, params[3], origRx, params[4]);
             }
         } else if (opcode == 0x0c1au && plen == 1u) {
             lastScanEnable = params[0];
@@ -298,6 +338,7 @@ struct Tb710fuBtVscShim {
         if (f.pos == 0) {
             f.hdr[0] = b;
             f.patchCmdMask = false;
+            f.patchLeFeat = false;
             switch (b) {
             case 0x04: f.pos = 1; f.total = 3; break;
             case 0x03: f.pos = 1; f.total = 4; break;
@@ -344,6 +385,12 @@ struct Tb710fuBtVscShim {
             if (f.hdr[1] == 0x0e && f.hdr[2] == 0x44 &&
                 f.hdr[4] == 0x02 && f.hdr[5] == 0x10 && b == 0x00) {
                 f.patchCmdMask = true;
+            } else if (!allowLe2mPhy && f.hdr[1] == 0x0e && f.hdr[2] == 0x0c &&
+                       f.hdr[4] == 0x03 && f.hdr[5] == 0x20 && b == 0x00) {
+                /* Mask LE 2M PHY (bit 8) from LE_Read_Local_Supported_Features so
+                 * iPadOS bluetoothd stays on the mandatory 1M PHY instead of stalling
+                 * in LE_READY_WAIT_FOR_PHY with BLE 5.x HID peripherals on WCN7850. */
+                f.patchLeFeat = true;
             }
         } else if (f.patchCmdMask && f.pos == 25) {
             const uint8_t orig = b;
@@ -353,6 +400,14 @@ struct Tb710fuBtVscShim {
                 printf("TB710FU BT shim: patched Read_Local_Supported_Commands[18]: 0x%02x -> 0x%02x\n",
                        orig, b);
             }
+        } else if (f.patchLeFeat && f.pos == 8) {
+            const uint8_t orig = b;
+            b = uint8_t(b & ~0x01u);
+            if (logPatch && !leFeatPatched) {
+                leFeatPatched = true;
+                printf("TB710FU BT shim: patched LE_Read_Local_Supported_Features[1]: 0x%02x -> 0x%02x\n",
+                       orig, b);
+            }
         }
         ++f.pos;
         if (f.pos >= f.total) {
@@ -360,6 +415,7 @@ struct Tb710fuBtVscShim {
             f.pos = 0;
             f.total = 0;
             f.patchCmdMask = false;
+            f.patchLeFeat = false;
             // Only the logging pass owns the capture. The speculative pass in forwardRealRx runs on a
             // copy of the framer but shares this buffer, and clearing it there would throw away the
             // head of a frame whose tail has not been read yet.

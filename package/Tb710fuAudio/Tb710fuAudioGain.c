@@ -44,6 +44,24 @@ void tb710fu_audio_apply_gain(volatile int16_t *samples, uint32_t count, int32_t
     }
 }
 
+void tb710fu_audio_copy_gain(volatile int16_t *dst, const volatile int16_t *src, uint32_t count, int32_t db)
+{
+    if (!dst || !src) return;
+    const int32_t ppm = tb710fu_audio_gain_ppm(db);
+    if (ppm == kGainPpm[0]) {
+        for (uint32_t i = 0; i < count; ++i)
+            dst[i] = src[i];
+        return;
+    }
+    const int32_t q16 = (int32_t)(((int64_t)ppm * 65536 + 500000) / 1000000);
+    for (uint32_t i = 0; i < count; ++i) {
+        int32_t scaled = ((int32_t)src[i] * q16) >> 16;
+        if (scaled > 32767) scaled = 32767;
+        else if (scaled < -32768) scaled = -32768;
+        dst[i] = (int16_t)scaled;
+    }
+}
+
 void tb710fu_audio_clear_dma(volatile uint32_t *words, uint32_t count)
 {
     // Low DRAM is outside XNU's DRAM aperture and has Device attributes.

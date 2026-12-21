@@ -1,0 +1,506 @@
+Subject: [TB710FU] Add byte-range BlitCopyBuffer hazard tracking and skip Clear-only RO-DS op scan
+
+Origin-Commit: local-pl287-v7
+Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
+
+--- a/rust/metal-plan/src/sync.rs
++++ b/rust/metal-plan/src/sync.rs
+@@ -713,7 +713,7 @@
+         stage_mask: u32,
+         access_mask: u32,
+     ) -> Option<BarrierRequirement> {
+-        self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, true, true)
++        self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, true, true, None)
+     }
+ 
+     #[inline]
+@@ -724,7 +724,32 @@
+         stage_mask: u32,
+         access_mask: u32,
+     ) -> Option<BarrierRequirement> {
+-        self.record_access_inner(registry, token, stage_mask, access_mask, true, true)
++        self.record_access_inner(registry, token, stage_mask, access_mask, true, true, None)
++    }
++
++    /// Byte-range hazard tracking for buffer blit operations (`BlitCopyBuffer` / `BlitFillBuffer`).
++    /// Disjoint byte ranges inside the same standalone buffer or heap-placed buffer emit zero
++    /// false barriers, while overlapping spans and whole-buffer/whole-heap accesses cross-check
++    /// and synchronize with full RAW/WAR/WAW precision.
++    #[inline]
++    pub fn record_buffer_range_access_view(
++        &mut self,
++        registry: RegistryView<'_>,
++        token: NmResourceToken,
++        byte_offset: u64,
++        byte_size: u64,
++        stage_mask: u32,
++        access_mask: u32,
++    ) -> Option<BarrierRequirement> {
++        self.record_access_inner(
++            registry,
++            token,
++            stage_mask,
++            access_mask,
++            true,
++            true,
++            (byte_size > 0).then_some((byte_offset, byte_size)),
++        )
+     }
+ 
+     /// Inspect prior conflicting accesses (RAW/WAR/WAW) without clearing or mutating history.
+@@ -738,7 +763,7 @@
+         stage_mask: u32,
+         access_mask: u32,
+     ) -> Option<BarrierRequirement> {
+-        self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, false, false)
++        self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, false, false, None)
+     }
+ 
+     #[inline]
+@@ -749,7 +774,7 @@
+         stage_mask: u32,
+         access_mask: u32,
+     ) -> Option<BarrierRequirement> {
+-        self.record_access_inner(registry, token, stage_mask, access_mask, false, false)
++        self.record_access_inner(registry, token, stage_mask, access_mask, false, false, None)
+     }
+ 
+     /// Synchronize against prior conflicting accesses (RAW/WAR/WAW) without recording the new access
+@@ -762,7 +787,7 @@
+         stage_mask: u32,
+         access_mask: u32,
+     ) -> Option<BarrierRequirement> {
+-        self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, true, false)
++        self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, true, false, None)
+     }
+ 
+     #[inline]
+@@ -773,7 +798,7 @@
+         stage_mask: u32,
+         access_mask: u32,
+     ) -> Option<BarrierRequirement> {
+-        self.record_access_inner(registry, token, stage_mask, access_mask, true, false)
++        self.record_access_inner(registry, token, stage_mask, access_mask, true, false, None)
+     }
+ 
+     /// Record an access into hazard history without emitting or clearing any barrier — used when
+@@ -786,7 +811,7 @@
+         stage_mask: u32,
+         access_mask: u32,
+     ) {
+-        let _ = self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, false, true);
++        let _ = self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, false, true, None);
+     }
+ 
+     #[inline]
+@@ -797,7 +822,7 @@
+         stage_mask: u32,
+         access_mask: u32,
+     ) {
+-        let _ = self.record_access_inner(registry, token, stage_mask, access_mask, false, true);
++        let _ = self.record_access_inner(registry, token, stage_mask, access_mask, false, true, None);
+     }
+ 
+     fn record_access_inner(
+@@ -808,6 +833,7 @@
+         access_mask: u32,
+         clear_history: bool,
+         push_access: bool,
++        subrange: Option<(u64, u64)>,
+     ) -> Option<BarrierRequirement> {
+         let mut src_stages = 0u32;
+         let mut flush_gpu_writes = false;
+@@ -840,8 +866,9 @@
+         let cur_reads = (access_mask & (ACCESS_READ | ACCESS_EXEC)) != 0;
+ 
+         // R5 direct-mapped 32-slot RO dedup fast-path (split whole_gen vs heap_gen): O(1) single-slot
+-        // check instead of linear scan.
+-        if !cur_writes && (push_access || !clear_history) {
++        // check instead of linear scan. Bypass on sub-range accesses so whole-token RO hits never
++        // mask a sub-range write or pollute whole-token cache state.
++        if subrange.is_none() && !cur_writes && (push_access || !clear_history) {
+             let (id, g, k, fl, sm, am, cg, dom) = self.ro_cache[Self::ro_slot(token.id, stage_mask)];
+             let expected_gen = if dom == 0 { self.whole_gen } else { self.heap_gen };
+             if id == token.id
+@@ -859,7 +886,41 @@
+         let mut domain_is_heap = false;
+         let mut touches_cross_domain = false;
+ 
+-        match self.lookup_alias_domain(registry, token) {
++        let eff_domain = match (self.lookup_alias_domain(registry, token), subrange) {
++            (AliasDomain::WholeRoot(root), Some((sub_off, sub_sz)))
++                if sub_sz > 0 && token == root =>
++            {
++                // Standalone root buffer sub-range: track in `heap_states[root]` so disjoint
++                // BlitCopyBuffer/BlitFillBuffer spans emit zero false barriers while whole-buffer
++                // accesses (`WholeRoot(root)`) automatically cross-check & clear `heap_states[root]`.
++                touches_cross_domain = true;
++                AliasDomain::HeapRange(crate::resource::HeapSubRange {
++                    heap_token: root,
++                    offset: sub_off,
++                    size: sub_sz,
++                })
++            }
++            (AliasDomain::HeapRange(hr), Some((sub_off, sub_sz))) if sub_sz > 0 && hr.size > 0 => {
++                if let (Some(abs_off), Some(hr_end)) =
++                    (hr.offset.checked_add(sub_off), hr.offset.checked_add(hr.size))
++                {
++                    if abs_off.checked_add(sub_sz).is_some_and(|abs_end| abs_end <= hr_end) {
++                        AliasDomain::HeapRange(crate::resource::HeapSubRange {
++                            heap_token: hr.heap_token,
++                            offset: abs_off,
++                            size: sub_sz,
++                        })
++                    } else {
++                        AliasDomain::HeapRange(hr)
++                    }
++                } else {
++                    AliasDomain::HeapRange(hr)
++                }
++            }
++            (dom, _) => dom,
++        };
++
++        match eff_domain {
+             AliasDomain::WholeRoot(root) => {
+                 let rkey = Self::root_key(root);
+                 if !push_access && !clear_history {
+@@ -1364,7 +1425,7 @@
+                     }
+                 }
+             }
+-        } else if push_access && src_stages == 0 {
++        } else if subrange.is_none() && push_access && src_stages == 0 {
+             let dom: u8 = if domain_is_heap || touches_cross_domain { 1 } else { 0 };
+             let mgen = if dom == 0 { self.whole_gen } else { self.heap_gen };
+             let idx = Self::ro_slot(token.id, stage_mask);
+@@ -1459,5 +1520,144 @@
+     }
+     pub(crate) fn debug_total_written_ranges(&self) -> usize {
+         self.heap_states.values().map(|s| s.written_ranges.len()).sum()
++    }
++}
++
++#[cfg(test)]
++mod blit_range_tests {
++    use super::*;
++    use crate::resource::{HeapSubRange, MemoryLimits, ResourceRegistry};
++    use native_metal_schema::{
++        stage_mask, ImageLayout, NmGpuAddress, NmResourceDescriptor,
++        NmVisibilityContract, ResourceKind,
++    };
++
++    fn make_buf_desc(id: u64, va: u64, size: u64) -> NmResourceDescriptor {
++        NmResourceDescriptor {
++            token: NmResourceToken {
++                id,
++                generation: 1,
++                kind: ResourceKind::Buffer as u16,
++                flags: 0,
++            },
++            gpu_addr: NmGpuAddress {
++                va,
++                size_bytes: size,
++                align_bytes: 256,
++                address_space_generation: 1,
++                flags: 0,
++            },
++            visibility: NmVisibilityContract {
++                coherency_mode: 0,
++                capability_flags: 0,
++                cpu_access_mask: 0,
++                gpu_access_mask: 0,
++            },
++            width: size as u32,
++            height: 1,
++            pixel_format: 0,
++            layout: ImageLayout::Linear as u16,
++            stride_bytes: size as u32,
++        }
+     }
++
++    #[test]
++    fn disjoint_blit_ranges_on_root_buffer_emit_zero_barriers_and_sync_whole_reads() {
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let buf = make_buf_desc(10, 0x1000_0000, 4096);
++        reg.register_resource(buf, None, None).unwrap();
++        let rv = RegistryView::Live(&reg);
++        let mut ht = HazardTracker::default();
++
++        // 4 disjoint 48-byte writes into the same standalone buffer -> 0 barriers
++        assert!(ht.record_buffer_range_access_view(rv, buf.token, 0, 48, stage_mask::BLIT, ACCESS_WRITE).is_none());
++        assert!(ht.record_buffer_range_access_view(rv, buf.token, 64, 48, stage_mask::BLIT, ACCESS_WRITE).is_none());
++        assert!(ht.record_buffer_range_access_view(rv, buf.token, 128, 48, stage_mask::BLIT, ACCESS_WRITE).is_none());
++        assert!(ht.record_buffer_range_access_view(rv, buf.token, 192, 48, stage_mask::BLIT, ACCESS_WRITE).is_none());
++
++        // Overlapping write [32..80) hits both [0..48) and [64..112) -> WAW barrier
++        let waw = ht
++            .record_buffer_range_access_view(rv, buf.token, 32, 48, stage_mask::BLIT, ACCESS_WRITE)
++            .expect("overlapping WAW must emit barrier");
++        assert_eq!(waw.src_stages, stage_mask::BLIT);
++        assert!(waw.flush_gpu_writes);
++
++        // Overlapping read [40..56) hits [32..80) -> RAW barrier
++        let raw = ht
++            .record_buffer_range_access_view(rv, buf.token, 40, 16, stage_mask::BLIT, ACCESS_READ)
++            .expect("overlapping RAW must emit barrier");
++        assert_eq!(raw.src_stages, stage_mask::BLIT);
++        assert!(raw.flush_gpu_writes && raw.invalidate_gpu_reads);
++
++        // Disjoint whole-buffer VERTEX read sees remaining unsynced writes ([128..176), [192..240)) -> RAW barrier
++        let peek = ht
++            .peek_prior_access_view(rv, buf.token, stage_mask::VERTEX, ACCESS_READ)
++            .expect("whole-buffer peek must see subrange writes");
++        assert_eq!(peek.src_stages, stage_mask::BLIT);
++        let vs_raw = ht
++            .record_access_view(rv, buf.token, stage_mask::VERTEX, ACCESS_READ)
++            .expect("whole-buffer read must sync subrange writes");
++        assert_eq!(vs_raw.src_stages, stage_mask::BLIT);
++        assert!(vs_raw.flush_gpu_writes && vs_raw.invalidate_gpu_reads);
++
++        // Repeat whole-buffer read populates ro_cache; no barrier expected
++        assert!(ht.record_access_view(rv, buf.token, stage_mask::VERTEX, ACCESS_READ).is_none());
++
++        // Subsequent subrange BLIT write after whole-buffer VERTEX read -> WAR barrier AND invalidates ro_cache
++        let war = ht
++            .record_buffer_range_access_view(rv, buf.token, 256, 48, stage_mask::BLIT, ACCESS_WRITE)
++            .expect("subrange write after whole read must emit WAR barrier");
++        assert_eq!(war.src_stages, stage_mask::VERTEX);
++
++        // Next whole-buffer VERTEX read MUST NOT hit stale ro_cache -> must emit BLIT->VERTEX RAW barrier
++        let post_raw = ht
++            .record_access_view(rv, buf.token, stage_mask::VERTEX, ACCESS_READ)
++            .expect("whole read after subrange write must miss ro_cache and emit RAW barrier");
++        assert_eq!(post_raw.src_stages, stage_mask::BLIT);
++        assert!(post_raw.flush_gpu_writes && post_raw.invalidate_gpu_reads);
++    }
++
++    #[test]
++    fn disjoint_blit_ranges_on_heap_suballoc_and_unranged_view_conservatism() {
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let mut heap = make_buf_desc(20, 0x2000_0000, 65536);
++        heap.token.kind = ResourceKind::Heap as u16;
++        reg.register_resource(heap, None, None).unwrap();
++
++        let sub_a = make_buf_desc(21, 0x2000_1000, 4096);
++        reg.register_resource(
++            sub_a,
++            Some(heap.token),
++            Some(HeapSubRange { heap_token: heap.token, offset: 0x1000, size: 4096 }),
++        ).unwrap();
++        let sub_b = make_buf_desc(22, 0x2000_2000, 4096);
++        reg.register_resource(
++            sub_b,
++            Some(heap.token),
++            Some(HeapSubRange { heap_token: heap.token, offset: 0x2000, size: 4096 }),
++        ).unwrap();
++
++        let rv = RegistryView::Live(&reg);
++        let mut ht = HazardTracker::default();
++
++        // Disjoint sub-ranges inside sub_a -> 0 barriers
++        assert!(ht.record_buffer_range_access_view(rv, sub_a.token, 0, 80, stage_mask::BLIT, ACCESS_WRITE).is_none());
++        assert!(ht.record_buffer_range_access_view(rv, sub_a.token, 80, 80, stage_mask::BLIT, ACCESS_WRITE).is_none());
++        // Disjoint sibling sub_b read -> 0 barriers
++        assert!(ht.record_access_view(rv, sub_b.token, stage_mask::FRAGMENT, ACCESS_READ).is_none());
++        // Whole sub_a read -> catches BLIT writes
++        let sub_raw = ht
++            .record_access_view(rv, sub_a.token, stage_mask::FRAGMENT, ACCESS_READ)
++            .expect("whole sub_a read must sync narrowed blit writes");
++        assert_eq!(sub_raw.src_stages, stage_mask::BLIT);
++
++        // Unranged view of a standalone root buffer (token != root) stays conservatively whole-root
++        let root_buf = make_buf_desc(30, 0x3000_0000, 4096);
++        reg.register_resource(root_buf, None, None).unwrap();
++        let view_buf = make_buf_desc(31, 0x3000_0100, 1024);
++        reg.register_resource(view_buf, Some(root_buf.token), None).unwrap();
++        let rv2 = RegistryView::Live(&reg);
++        assert!(ht.record_buffer_range_access_view(rv2, view_buf.token, 0, 48, stage_mask::BLIT, ACCESS_WRITE).is_none());
++        assert!(ht.record_buffer_range_access_view(rv2, view_buf.token, 64, 48, stage_mask::BLIT, ACCESS_WRITE).is_some());
++    }
+ }
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -3776,6 +3776,63 @@
+             Ok(idx)
+         };
+ 
++        static DISABLE_BLIT_RANGE_HAZARDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let disable_blit_range_hazards = *DISABLE_BLIT_RANGE_HAZARDS.get_or_init(|| {
++            matches!(
++                std::env::var("NATIVE_METAL_DISABLE_BLIT_RANGE_HAZARDS").as_deref(),
++                Ok(v) if !v.is_empty() && v != "0"
++            )
++        });
++        let push_barrier_for_req = |commands: &mut Vec<NmCommandRecord>,
++                                    pass_id: u32,
++                                    unsplittable: bool,
++                                    tok: NmResourceToken,
++                                    req: crate::sync::BarrierRequirement| {
++            let mut flg = if unsplittable {
++                command_flags::IN_UNSPLITTABLE_PASS
++            } else {
++                command_flags::SAFE_SPLIT_POINT
++            };
++            if req.flush_gpu_writes {
++                flg |= command_flags::REQUIRES_CACHE_FLUSH;
++            }
++            if req.invalidate_gpu_reads {
++                flg |= command_flags::REQUIRES_CACHE_INVALIDATE;
++            }
++            // Tag resource domain hints for PM4 fast-sync barrier slimming:
++            // bit 0 = texture/image/heap (may use TPL1/CCU/UBWC), bit 1 = UBWC4 layout,
++            // bit 2 = standalone buffer-only (coherent inside Adreno 7xx L2 UCHE for CS->CS),
++            // bit 5 = strictly standalone non-heap Texture (never read via CCHE -> skip CP_CCHE_INVALIDATE).
++            let res_hints: u64 = compute_barrier_res_hints(registry, tok);
++            let new_src = u64::from(req.src_stages);
++            let new_dst = u64::from(req.dst_stages);
++            if let Some(prev) = commands.last_mut() {
++                if prev.opcode == CommandOpcode::Barrier as u16
++                    && prev.pass_id == pass_id
++                    && prev.inline_args[0] != 0
++                    && prev.inline_args[1] != 0
++                    && new_src != 0
++                    && new_dst != 0
++                    && can_merge_barrier_stages(prev.inline_args[0], prev.inline_args[1], new_src, new_dst)
++                {
++                    prev.flags |= flg;
++                    prev.inline_args[0] |= new_src;
++                    prev.inline_args[1] |= new_dst;
++                    prev.inline_args[2] = merge_barrier_res_hints(prev.inline_args[2], res_hints);
++                    return;
++                }
++            }
++            commands.push(NmCommandRecord {
++                opcode: CommandOpcode::Barrier as u16,
++                flags: flg,
++                pass_id,
++                resource_start: 0,
++                resource_count: 0,
++                payload_offset: 0,
++                payload_bytes: 0,
++                inline_args: [new_src, new_dst, res_hints, 0, 0],
++            });
++        };
+         let emit_barrier_if_needed = |hazards: &mut HazardTracker,
+                                       commands: &mut Vec<NmCommandRecord>,
+                                       pass_id: u32,
+@@ -3784,52 +3841,27 @@
+                                       stg: u32,
+                                       acc: u32| {
+             if let Some(req) = hazards.record_access_view(registry, tok, stg, acc) {
+-                let mut flg = if unsplittable {
+-                    command_flags::IN_UNSPLITTABLE_PASS
+-                } else {
+-                    command_flags::SAFE_SPLIT_POINT
+-                };
+-                if req.flush_gpu_writes {
+-                    flg |= command_flags::REQUIRES_CACHE_FLUSH;
+-                }
+-                if req.invalidate_gpu_reads {
+-                    flg |= command_flags::REQUIRES_CACHE_INVALIDATE;
+-                }
+-                // Tag resource domain hints for PM4 fast-sync barrier slimming:
+-                // bit 0 = texture/image/heap (may use TPL1/CCU/UBWC), bit 1 = UBWC4 layout,
+-                // bit 2 = standalone buffer-only (coherent inside Adreno 7xx L2 UCHE for CS->CS),
+-                // bit 5 = strictly standalone non-heap Texture (never read via CCHE -> skip CP_CCHE_INVALIDATE).
+-                let res_hints: u64 = compute_barrier_res_hints(registry, tok);
+-                let new_src = u64::from(req.src_stages);
+-                let new_dst = u64::from(req.dst_stages);
+-                if let Some(prev) = commands.last_mut() {
+-                    if prev.opcode == CommandOpcode::Barrier as u16
+-                        && prev.pass_id == pass_id
+-                        && prev.inline_args[0] != 0
+-                        && prev.inline_args[1] != 0
+-                        && new_src != 0
+-                        && new_dst != 0
+-                        && can_merge_barrier_stages(prev.inline_args[0], prev.inline_args[1], new_src, new_dst)
+-                    {
+-                        prev.flags |= flg;
+-                        prev.inline_args[0] |= new_src;
+-                        prev.inline_args[1] |= new_dst;
+-                        prev.inline_args[2] = merge_barrier_res_hints(prev.inline_args[2], res_hints);
+-                        return;
+-                    }
+-                }
+-                commands.push(NmCommandRecord {
+-                    opcode: CommandOpcode::Barrier as u16,
+-                    flags: flg,
+-                    pass_id,
+-                    resource_start: 0,
+-                    resource_count: 0,
+-                    payload_offset: 0,
+-                    payload_bytes: 0,
+-                    inline_args: [new_src, new_dst, res_hints, 0, 0],
+-                });
++                push_barrier_for_req(commands, pass_id, unsplittable, tok, req);
+             }
+         };
++        let emit_barrier_if_needed_range = |hazards: &mut HazardTracker,
++                                            commands: &mut Vec<NmCommandRecord>,
++                                            pass_id: u32,
++                                            unsplittable: bool,
++                                            tok: NmResourceToken,
++                                            byte_offset: u64,
++                                            byte_size: u64,
++                                            stg: u32,
++                                            acc: u32| {
++            let req = if disable_blit_range_hazards || byte_size == 0 {
++                hazards.record_access_view(registry, tok, stg, acc)
++            } else {
++                hazards.record_buffer_range_access_view(registry, tok, byte_offset, byte_size, stg, acc)
++            };
++            if let Some(req) = req {
++                push_barrier_for_req(commands, pass_id, unsplittable, tok, req);
++            }
++        };
+ 
+         // Pre-scan passes for read-only depth / separate-stencil attachments (never cleared,
+         // never written via depth/stencil test, and never shader-written). Sampling a read-only
+@@ -3852,9 +3884,15 @@
+             let disable_ro_ds = *DISABLE_RO_DS_NO_FB.get_or_init(|| {
+                 matches!(std::env::var("NATIVE_METAL_DISABLE_RO_DS_NO_FB").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+             });
+-            let has_any_ds = !self.pass_separate_stencil.is_empty()
+-                || self.arenas.pass_descs.iter().any(|rp| rp.depth_stencil_attachment.is_some());
+-            if !disable_ro_ds && has_any_ds {
++            // A pass with `load_action == Clear` and no separate stencil attachment can never be
++            // read-only DS (`depth_ro = false`, `stencil_ro = false`); skip scanning `self.ops`
++            // completely when no pass in the batch has a non-Clear DS or separate stencil attachment.
++            let has_any_non_clear_ds = !self.pass_separate_stencil.is_empty()
++                || self.arenas.pass_descs.iter().any(|rp| {
++                    rp.depth_stencil_attachment
++                        .is_some_and(|ds| ds.load_action != LoadAction::Clear)
++                });
++            if !disable_ro_ds && has_any_non_clear_ds {
+                 let stencil_word_writes = |word: u32, wrmask: u8| -> bool {
+                     if wrmask == 0 || (word & (1u32 << 16)) == 0 {
+                         return false;
+@@ -8019,21 +8057,25 @@
+                         .va
+                         .checked_add(dst_offset)
+                         .ok_or(EmitStatus::BoundsOverflow)?;
+-                    emit_barrier_if_needed(
++                    emit_barrier_if_needed_range(
+                         hazards,
+                         &mut commands,
+                         cur_pass_id,
+                         cur_pass_unsplittable,
+                         src,
++                        src_offset,
++                        size_bytes,
+                         stage_mask::BLIT,
+                         ACCESS_READ,
+                     );
+-                    emit_barrier_if_needed(
++                    emit_barrier_if_needed_range(
+                         hazards,
+                         &mut commands,
+                         cur_pass_id,
+                         cur_pass_unsplittable,
+                         dst,
++                        dst_offset,
++                        size_bytes,
+                         stage_mask::BLIT,
+                         ACCESS_WRITE,
+                     );

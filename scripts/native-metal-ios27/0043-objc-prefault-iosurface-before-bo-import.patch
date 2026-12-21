@@ -1,0 +1,61 @@
+Subject: [TB710FU] Pre-fault IOSurface pages via userspace pmap before kernel BO_IMPORT
+
+Origin-Commit: 70ff559de2c9111504cebe9fb01552f7ebe53dc3
+Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
+
+When an app or WindowServer imports a newly allocated WriteCombine or
+InhibitCache IOSurface (e.g. Terminal Clear Dark, OPDTouchControl touch
+keyboard, or BootGraphics Apple logo) before userspace has faulted its pages,
+kernel BO_IMPORT wires the lazy pages and demand-zeroes them via the cacheable
+kernel direct map (WB-IS) without running DC CIVAC. Subsequent non-cacheable
+(WriteCombine/InhibitCache) CPU writes bypass the CPU cache to DRAM, and later
+CPU cache evictions of those stale dirty 0x00000000 zero lines overwrite
+64-byte (16x1 BGRA8, x % 16 == 0) strips of DRAM with alpha=0 transparent
+pixels, producing scattered horizontal wallpaper-bleed dashes across
+translucent windows (reproduced deterministically on TB710FU: 6,450..17,578
+exact 16x1 blocks on WriteCombine/InhibitCache -> 0 with pre-fault).
+
+Before calling nm_v2_resource_alloc_ex(NM_RES_EXTERNAL_IOSURFACE, ...) on a
+cache-miss import in _acquireIoSurfaceRootForDevice:, perform a read-only
+1-byte volatile read per 4 KiB page under IOSurfaceLockReadOnly so XNU faults
+each unmaterialized page through the userspace pmap (VM_WIMG_WCOMB /
+VM_WIMG_IO) and cleans/invalidates its zero-fill lines before kernel wiring.
+Opt-out kill switch: NATIVE_METAL_DISABLE_IOSURFACE_PREFAULT=1.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -6837,6 +6837,34 @@
+ 
+     // Perform kernel BO_IMPORT + BO_MAP strictly OUTSIDE `_ioSurfaceRootCond` so deferred-retire
+     // fence waits (`nm_v2_wait_fence`) can never invert lock ordering with `_releaseIoSurfaceRoot:`.
++    static const BOOL sDisableIoSurfacePrefault = []() -> BOOL {
++        const char *e = getenv("NATIVE_METAL_DISABLE_IOSURFACE_PREFAULT");
++        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++    }();
++    // Fault unmaterialized IOSurface pages through the userspace pmap before kernel BO_IMPORT
++    // wires them so WriteCombine/InhibitCache pages do not retain dirty WB-IS zero-fill cache
++    // lines that later evict over non-cacheable CPU writes as 64-byte (16x1) transparent dashes.
++    if (!sDisableIoSurfacePrefault && iosurface && totalPinBytes > 0ULL) {
++        if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
++            const uint8_t *surfBase = (const uint8_t *)IOSurfaceGetBaseAddress(iosurface);
++            const size_t surfAlloc = IOSurfaceGetAllocSize(iosurface);
++            if (surfBase && surfAlloc > 0u) {
++                const uintptr_t surfStart = (uintptr_t)surfBase;
++                const uintptr_t surfEnd = surfStart + surfAlloc;
++                const uintptr_t reqStart = (uintptr_t)pageAlignedBase;
++                const uintptr_t reqEnd = reqStart + (size_t)totalPinBytes;
++                const uintptr_t lo = (reqStart > surfStart) ? reqStart : surfStart;
++                const uintptr_t hi = (reqEnd < surfEnd) ? reqEnd : surfEnd;
++                uint8_t sink = 0u;
++                for (uintptr_t p = lo; p < hi; p += 4096u) {
++                    sink ^= *(const volatile uint8_t *)p;
++                }
++                if (lo < hi) sink ^= *(const volatile uint8_t *)(hi - 1u);
++                (void)sink;
++            }
++            IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
++        }
++    }
+     const uint16_t rootLayout = wantUbwc4 ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
+     NmV2ResourceInfo rootInfo{};
+     uint32_t effGpuAccess = effWantRo ? 1u : 3u;

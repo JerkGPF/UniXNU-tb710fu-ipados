@@ -1,0 +1,128 @@
+Subject: [TB710FU] Reuse TLS PerDrawSdsCtx with O(1)-reset flat hash dedup table
+
+Origin-Commit: 3407bd22257867df96fc458134bbed5467fa0ba9
+Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
+
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1547,9 +1547,22 @@
+                 return per_slot_ubo ? kMaxConstSlotsPerSlot : kMaxConstSlotsLegacy;
+             }
+ 
++            enum : uint32_t {
++                kDedupCap = 8192u,
++                kDedupMask = kDedupCap - 1u,
++            };
++            struct DedupSlot {
++                uint64_t hash;
++                uint32_t off;
++                uint32_t cnt;
++                uint32_t epoch;
++                uint32_t pad;
++            };
+             std::vector<uint32_t> pool;
+             std::vector<BodySdsPatch> patches;
+-            std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> pool_dedup;
++            std::vector<DedupSlot> dedup_table;
++            uint32_t dedup_epoch = 0u;
++            uint32_t dedup_count = 0u;
+             IbWriter scratch_gw{[] {
+                 IbLimits lim{};
+                 lim.max_dwords_per_ib = 512u;
+@@ -1578,6 +1589,22 @@
+             };
+             ConstSlotKey const_slots[kMaxConstSlotsLegacy]{};
+             uint32_t const_slot_count = 0u;
++            void reset(uint32_t pid, uint32_t cid) {
++                pool.clear();
++                patches.clear();
++                if (dedup_table.empty()) {
++                    dedup_table.resize(kDedupCap, DedupSlot{});
++                }
++                if (++dedup_epoch == 0u) {
++                    std::memset(dedup_table.data(), 0, dedup_table.size() * sizeof(DedupSlot));
++                    dedup_epoch = 1u;
++                }
++                dedup_count = 0u;
++                pass_id = pid;
++                chip_id = cid;
++                aborted = false;
++                reset_for_seam();
++            }
+             void reset_for_seam() {
+                 vi_group_active = false;
+                 bl1_group_active = false;
+@@ -1624,19 +1651,32 @@
+                     h ^= static_cast<uint64_t>(w);
+                     h *= 1099511628211ULL;
+                 }
+-                auto it = pool_dedup.find(h);
+-                if (it != pool_dedup.end()) {
+-                    const uint32_t off = it->second.first;
+-                    const uint32_t cnt = it->second.second;
+-                    if (cnt == words.size() &&
+-                        std::memcmp(pool.data() + off, words.data(), cnt * sizeof(uint32_t)) == 0) {
+-                        return off;
++                const uint32_t wcnt = static_cast<uint32_t>(words.size());
++                const uint32_t base_idx = static_cast<uint32_t>((h ^ (h >> 32)) & kDedupMask);
++                uint32_t insert_idx = UINT32_MAX;
++                if (!dedup_table.empty()) {
++                    for (uint32_t p = 0u; p < 8u; ++p) {
++                        const uint32_t idx = (base_idx + p) & kDedupMask;
++                        const DedupSlot &s = dedup_table[idx];
++                        if (s.epoch != dedup_epoch) {
++                            insert_idx = idx;
++                            break;
++                        }
++                        if (s.hash == h && s.cnt == wcnt &&
++                            std::memcmp(pool.data() + s.off, words.data(), wcnt * sizeof(uint32_t)) == 0) {
++                            return s.off;
++                        }
+                     }
+                 }
+                 const uint32_t off = static_cast<uint32_t>(pool.size());
+                 pool.insert(pool.end(), words.begin(), words.end());
+-                if (pool_dedup.size() < 4096u) {
+-                    pool_dedup[h] = {off, static_cast<uint32_t>(words.size())};
++                if (insert_idx != UINT32_MAX && dedup_count < 4096u) {
++                    DedupSlot &s = dedup_table[insert_idx];
++                    s.hash = h;
++                    s.off = off;
++                    s.cnt = wcnt;
++                    s.epoch = dedup_epoch;
++                    ++dedup_count;
+                 }
+                 return off;
+             }
+@@ -4570,7 +4610,8 @@
+                             initial_draw_count <= 4096u &&
+                             !next_is_begin_pass;
+                         std::vector<uint32_t> &body_fb_load_offsets = tls_body_fb_load_offsets;
+-                        PassInnerState::PerDrawSdsCtx body_sds_ctx{};
++                        static thread_local PassInnerState::PerDrawSdsCtx tls_body_sds_ctx{};
++                        PassInnerState::PerDrawSdsCtx &body_sds_ctx = tls_body_sds_ctx;
+                         PassInnerState gmem_pstate{};
+                         bool gmem_hoisted_wait_fence = false;
+                         bool gmem_hoisted_signal_fence = false;
+@@ -4580,9 +4621,7 @@
+                             gmem_hoisted_wait_fence = false;
+                             gmem_hoisted_signal_fence = false;
+                             if (use_sds) {
+-                                body_sds_ctx = PassInnerState::PerDrawSdsCtx{};
+-                                body_sds_ctx.pass_id = pass_id;
+-                                body_sds_ctx.chip_id = limits.chip_id;
++                                body_sds_ctx.reset(pass_id, limits.chip_id);
+                                 body_sds_ctx.pool.reserve(static_cast<size_t>(initial_draw_count) * 24u);
+                                 body_sds_ctx.patches.reserve(static_cast<size_t>(initial_draw_count) * 4u);
+                             } else {
+@@ -6265,9 +6304,7 @@
+                             gmem_budget.use_ib2 &&
+                             gmem_active_tiles >= 4u &&
+                             pass_draw_count >= 16u) {
+-                            body_sds_ctx = PassInnerState::PerDrawSdsCtx{};
+-                            body_sds_ctx.pass_id = pass_id;
+-                            body_sds_ctx.chip_id = limits.chip_id;
++                            body_sds_ctx.reset(pass_id, limits.chip_id);
+                             body_sds_ctx.pool.reserve(body_batch.words.size());
+                             body_sds_ctx.patches.reserve(pass_draw_count * 4u);
+                             IbWriter sds_scratch(scratch_lim, std::move(tls_gmem_sds_body_batch));

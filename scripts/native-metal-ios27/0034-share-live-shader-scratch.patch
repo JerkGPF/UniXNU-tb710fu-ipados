@@ -1,0 +1,30 @@
+Subject: [TB710FU] Let the last pipeline and GPU command release private shader scratch
+
+Origin-Commit: b554c2b2b04614d081afe3c8ff41e4a654835cf9
+Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3179,8 +3179,10 @@
+     NSMutableDictionary<NSString *, id> *_pipelineCache;
+     NSMutableOrderedSet<NSString *> *_pipelineOrder;
+     NSMutableDictionary<NSString *, id> *_stitchedLibCache;
+-    NMV2TransientBO *_wavePvtMemBOs[8];
+-    NMV2TransientBO *_fiberPvtMemBOs[8];
++    // Live PSOs and their in-flight command buffers own the scratch BOs.
++    // A device lookup must not pin 12-192 MiB per bucket after the last use.
++    __weak NMV2TransientBO *_wavePvtMemBOs[8];
++    __weak NMV2TransientBO *_fiberPvtMemBOs[8];
+     NSMutableArray *_timedOutRetained;
+     NSMutableArray<NMV2TransientBO *> *_transientBoPool;
+     uint64_t _transientBoPoolBytes;
+@@ -4241,7 +4243,8 @@
+     }
+     const uint64_t alignedBytes = (totalBytes + 4095ULL) & ~4095ULL;
+     NMV2_LOCK(self) {
+-        NMV2TransientBO *existing = perWave ? _wavePvtMemBOs[bucket] : _fiberPvtMemBOs[bucket];
++        // Take exactly one strong snapshot of the weak cache slot.
++        __strong NMV2TransientBO *existing = perWave ? _wavePvtMemBOs[bucket] : _fiberPvtMemBOs[bucket];
+         if (existing && existing->_res.token_id != 0 && existing->_res.size_bytes >= alignedBytes) {
+             return existing;
+         }

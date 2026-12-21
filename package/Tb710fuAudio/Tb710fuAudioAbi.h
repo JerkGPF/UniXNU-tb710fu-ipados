@@ -172,6 +172,8 @@ int32_t tb710fu_audio_gain_ppm(int32_t db);
 
 /* Applies the service gain to count interleaved 16-bit samples in place. */
 void tb710fu_audio_apply_gain(volatile int16_t *samples, uint32_t count, int32_t db);
+/* Copies count interleaved 16-bit samples while applying gain in a single pass. */
+void tb710fu_audio_copy_gain(volatile int16_t *dst, const volatile int16_t *src, uint32_t count, int32_t db);
 void tb710fu_audio_clear_dma(volatile uint32_t *words, uint32_t count);
 
 #ifdef __cplusplus

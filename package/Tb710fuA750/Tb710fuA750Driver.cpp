@@ -1789,10 +1789,10 @@ void dcvsWorker(void *, wait_result_t)
         const uint64_t busyNs = uint64_t(uint32_t(ticks - prev)) * 625u / 12u;
         prev = ticks;
         prevTime = now;
-        constexpr int kSoftTemp = 840; /* 84.0C: start smooth frequency taper */
-        constexpr int kCoolTemp = 910; /* 91.0C: thermal cool cap (4C below 95C hw trip) */
+        constexpr int kSoftTemp = 850; /* 85.0C: start smooth frequency taper */
+        constexpr int kCoolTemp = 925; /* 92.5C: thermal cool cap (2.5C below 95C hw trip) */
         constexpr int kHardCoolTemp = 935; /* 93.5C: emergency 231 MHz floor */
-        constexpr int kResumeTemp = 860; /* 86.0C: exit thermal cool */
+        constexpr int kResumeTemp = 885; /* 88.5C: exit thermal cool */
         /* Sample all 8 TSENS registers every ~48 ms below 81C, or every tick
          * once approaching thermal taper, cutting 120/144 Hz MMIO polling ~8x. */
         tempAgeNs += ns;
@@ -1873,7 +1873,7 @@ void dcvsWorker(void *, wait_result_t)
         unsigned target = level;
         if (cooling) {
             if (!ok || temp >= kHardCoolTemp) target = 1u;
-            else target = (level > 4u) ? 4u : level;
+            else target = (level > 5u) ? 5u : level;
             quietNs = 0;
         } else if (pct >= 75u) {
             target = (level + 2u <= ceiling) ? level + 2u : ceiling;
