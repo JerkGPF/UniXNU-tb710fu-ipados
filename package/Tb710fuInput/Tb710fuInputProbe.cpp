@@ -40,6 +40,8 @@
 extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *);
 extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats;
 extern "C" unsigned int tb710fu_wake_ready;
+extern "C" void tb710fu_cdc_sleep_suspend(void) __attribute__((weak_import));
+extern "C" void tb710fu_cdc_sleep_resume(void) __attribute__((weak_import));
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -2247,17 +2249,20 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
     if (message == kIOMessageSystemWillSleep) {
         __atomic_store_n(&gSleepTransition, 1u, __ATOMIC_RELEASE);
         (void)tb710fu_backlight_power(false);
+        if (tb710fu_cdc_sleep_suspend) tb710fu_cdc_sleep_suspend();
         TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
                     armcpu_sleep_stats.entries,
                     (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));
     } else if (message == kIOMessageSystemWillNotSleep) {
         __atomic_store_n(&gSleepTransition, 0u, __ATOMIC_RELEASE);
+        if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         TB710FU_LOG("standby: sleep cancelled\n");
     } else if (message == kIOMessageSystemWillPowerOn && root) {
         const char *why = cover ? "TB710FU hall cover"
                                 : (power ? "TB710FU power key" : "TB710FU standby wake");
         root->claimSystemWakeEvent(root, 1u, why);
     } else if (message == kIOMessageSystemHasPoweredOn) {
+        if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         __atomic_store_n(&gSleepTransition, 0u, __ATOMIC_RELEASE);
         const auto &st = armcpu_sleep_stats;
         uint64_t hz = 0;
@@ -2272,7 +2277,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         if ((power || cover || st.last_reason == ArmcpuWakeSource) && !coverClosedNow && root) {
             root->requestUserActive(gKeysDevice, cover ? "HallCover" : "PowerButton");
             __atomic_store_n(&gWakeHidHoldUntilNs, now_ns() + 160000000ull, __ATOMIC_RELEASE);
-            __atomic_store_n(&gWakeRetryAtNs, now_ns() + 700000000ull, __ATOMIC_RELEASE);
+            __atomic_store_n(&gWakeRetryAtNs, now_ns() + 1500000000ull, __ATOMIC_RELEASE);
         }
     }
     return kIOReturnSuccess;
@@ -2375,13 +2380,16 @@ void keys_loop(void)
                     root->requestUserActive(gKeysDevice, "PowerButton");
                 }
                 /* If the OS cannot present a fresh frame (locked/busy compositor), restore
-                 * the backlight here instead of leaving the panel dark forever. */
+                 * the backlight here instead of leaving the panel dark forever. The retry
+                 * deadline is long enough for the normal compositor frame to light the
+                 * panel together with the UI instead of showing the old frame first. */
                 (void)tb710fu_backlight_power(true);
                 TB710FU_LOG("keys: wake retry HID tap (display still off) -> backlight ON\n");
             }
         }
 
         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
+            if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
             pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
             __atomic_store_n(&gWakeHidHoldUntilNs, 0ull, __ATOMIC_RELEASE);
             wakePromoteRetryNs = 0u;
@@ -2410,7 +2418,7 @@ void keys_loop(void)
                     root->requestUserActive(gKeysDevice, reason);
                 }
                 __atomic_store_n(&gWakeHidHoldUntilNs, now + 120000000ull, __ATOMIC_RELEASE);
-                __atomic_store_n(&gWakeRetryAtNs, now + 700000000ull, __ATOMIC_RELEASE);
+                __atomic_store_n(&gWakeRetryAtNs, now + 1500000000ull, __ATOMIC_RELEASE);
                 if (cover) __atomic_add_fetch(&gCoverOpens, 1u, __ATOMIC_RELAXED);
                 else __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
                 /* Retry requestUserActive once after 200 ms in case IOPMrootDomain
@@ -2507,7 +2515,7 @@ void keys_loop(void)
                             root->requestUserActive(gKeysDevice, "PowerButton");
                         }
                         __atomic_store_n(&gWakeHidHoldUntilNs, now + 120000000ull, __ATOMIC_RELEASE);
-                        __atomic_store_n(&gWakeRetryAtNs, now + 700000000ull, __ATOMIC_RELEASE);
+                        __atomic_store_n(&gWakeRetryAtNs, now + 1500000000ull, __ATOMIC_RELEASE);
                         __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
                     }
                 } else {
@@ -2582,7 +2590,7 @@ void keys_loop(void)
                                     root->requestUserActive(gKeysDevice, "HallCover");
                                 }
                                 __atomic_store_n(&gWakeHidHoldUntilNs, now + 120000000ull, __ATOMIC_RELEASE);
-                                __atomic_store_n(&gWakeRetryAtNs, now + 700000000ull, __ATOMIC_RELEASE);
+                                __atomic_store_n(&gWakeRetryAtNs, now + 1500000000ull, __ATOMIC_RELEASE);
                                 __atomic_add_fetch(&gCoverOpens, 1u, __ATOMIC_RELAXED);
                             }
                         }
