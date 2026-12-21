@@ -36,3 +36,4 @@
 0036-tb710fu-ipados27-sleep-without-pcs.patch
 0037-tb710fu-ipados27-wifi-bt-runtime.patch
 0038-tb710fu-ipados27-audio-hal-mount.patch
+0039-tb710fu-ipados27-dyld-pager-source-release.patch
