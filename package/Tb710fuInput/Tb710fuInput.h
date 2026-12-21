@@ -50,6 +50,7 @@ void tb710fu_backlight_auto_lux(uint32_t milli_lux);
 bool tb710fu_backlight_auto_tick(void);
 void tb710fu_backlight_auto_get_info(uint32_t *out_mlux, int32_t *out_trim,
                                      uint32_t *out_goal, uint32_t *out_cur);
+void tb710fu_backlight_auto_stats(uint32_t *out8);
 
 /* Native IOHIDDevice sensor bridges (AppleUSBALSService for CoreBrightness
  * System Settings auto-brightness toggle + 3D Accelerometer HID sensor). */

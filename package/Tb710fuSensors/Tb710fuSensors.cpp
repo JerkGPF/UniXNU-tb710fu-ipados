@@ -941,7 +941,9 @@ extern "C" size_t tb710fu_sensors_report(char *dst, size_t cap)
     const SsrStatus st = gSens.rpcCore ? gSens.rpcCore->status : SsrStatus{};
     uint32_t blMlux = 0, blGoal = 0, blCur = 0;
     int32_t blTrim = 0;
+    uint32_t blAuto[8] = {0};
     tb710fu_backlight_auto_get_info(&blMlux, &blTrim, &blGoal, &blCur);
+    tb710fu_backlight_auto_stats(blAuto);
     int32_t acc[3] = {0, 0, 0}, grav[3] = {0, 0, 0}, gyro[3] = {0, 0, 0};
     (void)tb710fu_accel_get_mms2(acc);
     (void)tb710fu_gravity_get_mms2(grav);
@@ -951,6 +953,7 @@ extern "C" size_t tb710fu_sensors_report(char *dst, size_t cap)
         "rpc: ch=%u stage=%d err=%d frame=%s att=%u init=%u rel=%d calls=%u opens=%u miss=%u reads=%u ref=%u%s%s\n"
         "qrtr: ch=%u hello=%u/%u rem=%u servloc=%u/%u sns=%u(%u:%u) tx=%u resp=%u ind=%u\n"
         "als: suid=%u sub=%u/%u ev=%u mlux=%d raw=0x%08x st=%u hid=%u(%u) kauto=%d goal=%u cur=%u trim=%d\n"
+        "auto: luxcalls=%u goalchg=%u minmlux=%u maxmlux=%u trimupd=%u sets=%u base=%u ema=%u\n"
         "accel: suid=%u sub=%u ev=%u mms2=(%d,%d,%d) hid=%u(%u)\n"
         "gravity: suid=%u sub=%u ev=%u mms2=(%d,%d,%d) orient=%d\n"
         "gyro: suid=%u sub=%u ev=%u mrads=(%d,%d,%d)\n",
@@ -971,6 +974,7 @@ extern "C" size_t tb710fu_sensors_report(char *dst, size_t cap)
         gSens.alsLastRawBits, gSens.alsLastStatus,
         unsigned(tb710fu_hid_als_ready()), gSens.alsHidPushes,
         tb710fu_backlight_auto_get_enabled(), blGoal, blCur, blTrim,
+        blAuto[0], blAuto[1], blAuto[2], blAuto[3], blAuto[4], blAuto[5], blAuto[6], blAuto[7],
         unsigned(gSens.accelSuidFound), unsigned(gSens.accelSubSent), gSens.accelEvents,
         acc[0], acc[1], acc[2], unsigned(tb710fu_hid_accel_ready()), gSens.accelHidPushes,
         unsigned(gSens.gravSuidFound), unsigned(gSens.gravSubSent), gSens.gravEvents,

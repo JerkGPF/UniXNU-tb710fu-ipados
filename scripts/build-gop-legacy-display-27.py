@@ -350,6 +350,148 @@ def patch_display_retire_wedge():
     require(marker in text, 'display retire wedge patch did not apply')
     source.write_text(text)
 
+def patch_display_direct_pipes():
+    """Flip every DPU pipe the boot loader drives, not only VIG0+VIG1.
+
+    tb710fu's 3200x2000 dual-LM panel is scanned by more than two SSPP pipes (macOS
+    reference build-tb710fu-gop-display.py: v36 flipped only the left half while the right
+    half stayed on the UEFI splash). Probe the SSPPs whose source address sits inside the
+    boot framebuffer and the active CTLs at startDirect(), then rewrite flip() to program
+    each pipe with its recorded offset (delta) and flush every active CTL with the union
+    mask. Also flip blank frames to the probed boot framebuffer/stride instead of the
+    0xb8000000/0x2fa0 default, and make the latch wait test all active CTL flush registers.
+    """
+    source = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+    text = source.read_text()
+    marker = 'TB710FU iPadOS 27: flip every active DPU pipe (4-pipe dual-LM scanout)'
+    if marker in text:
+        return
+    fields_old = '    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;\n'
+    require(text.count(fields_old) == 1, 'display kVig anchor missing')
+    fields_new = fields_old + '''    /* TB710FU iPadOS 27: flip every active DPU pipe (4-pipe dual-LM scanout). */
+    struct TbDirectPipe { uint32_t addrOff; uint32_t strideOff; uint32_t delta; uint32_t flushBit; };
+    TbDirectPipe tbDirectPipes[8]={};
+    unsigned tbDirectPipeCount=0;
+    uint32_t tbDirectFlushMask=0x3u;
+    uint32_t tbDirectCtlFlush[4]={0x15018u,0,0,0};
+    unsigned tbDirectCtlCount=1;
+    uint32_t tbDirectBootIova=kBootIova;
+    uint32_t tbDirectBootStride=kBootStride;
+    void tbProbeDirectPipes() {
+        PE_Video video={};
+        uint32_t bootBase=kBootIova, bootEnd=kBootIova+0x2b00000u, bootStride=kBootStride;
+        if(PE_current_console(&video)==0 && video.v_baseAddr && video.v_baseAddr<0x100000000ull) {
+            bootBase=uint32_t(video.v_baseAddr);
+            bootStride=uint32_t(video.v_rowBytes);
+            uint64_t span=uint64_t(video.v_height)*uint64_t(video.v_rowBytes);
+            if(span<0x2b00000ull) span=0x2b00000ull;
+            bootEnd=bootBase+uint32_t(span);
+        }
+        tbDirectBootIova=bootBase; tbDirectBootStride=bootStride;
+        struct SsppInfo { uint32_t off; uint32_t bit; const char *name; };
+        static constexpr SsppInfo kSspps[]={
+            {0x4000u,1u<<0,"VIG0"},{0x6000u,1u<<1,"VIG1"},
+            {0x8000u,1u<<2,"VIG2"},{0xa000u,1u<<18,"VIG3"},
+            {0x24000u,1u<<11,"DMA0"},{0x26000u,1u<<12,"DMA1"},
+            {0x28000u,1u<<24,"DMA2"},{0x2a000u,1u<<25,"DMA3"},
+            {0x2c000u,1u<<13,"DMA4"},{0x2e000u,1u<<14,"DMA5"},
+        };
+        tbDirectPipeCount=0; tbDirectFlushMask=0;
+        for(const auto &s : kSspps) {
+            const uint32_t a0=mdp[(s.off+0x14u)/4u], st0=mdp[(s.off+0x24u)/4u]&0xffffu;
+            if(a0>=bootBase && a0<bootEnd && tbDirectPipeCount<8) {
+                tbDirectPipes[tbDirectPipeCount++]={s.off+0x14u,s.off+0x24u,a0-bootBase,s.bit};
+                tbDirectFlushMask|=s.bit;
+                printf("TB710FU GopDisplay: direct pipe %s rec0 off=%x addr=%08x delta=%x stride=%u bit=%08x\\n",
+                       s.name,s.off,a0,a0-bootBase,st0,s.bit);
+            }
+            const uint32_t a1=mdp[(s.off+0x1cu)/4u], st1=mdp[(s.off+0x28u)/4u]&0xffffu;
+            const uint32_t mr=mdp[(s.off+0x170u)/4u];
+            if(a1>=bootBase && a1<bootEnd && ((mr&1u) || (bootStride && st1==bootStride)) && tbDirectPipeCount<8) {
+                tbDirectPipes[tbDirectPipeCount++]={s.off+0x1cu,s.off+0x28u,a1-bootBase,s.bit};
+                tbDirectFlushMask|=s.bit;
+                printf("TB710FU GopDisplay: direct pipe %s rec1 off=%x addr=%08x delta=%x stride=%u mr=%x bit=%08x\\n",
+                       s.name,s.off,a1,a1-bootBase,st1,mr,s.bit);
+            }
+        }
+        tbDirectCtlCount=0;
+        for(unsigned c=0;c<4;++c) {
+            const uint32_t base=0x15000u+c*0x1000u;
+            const uint32_t intf=mdp[(base+0xf4u)/4u];
+            if(intf && tbDirectCtlCount<4) {
+                tbDirectCtlFlush[tbDirectCtlCount++]=base+0x18u;
+                printf("TB710FU GopDisplay: direct ctl%u active intf=%08x flush_off=%x\\n",c,intf,base+0x18u);
+            }
+        }
+        if(tbDirectCtlCount==0) { tbDirectCtlFlush[0]=kCtlFlush; tbDirectCtlCount=1; }
+        if(tbDirectPipeCount==0) {
+            tbDirectPipes[0]={0x4014u,0x4024u,0,1u<<0};
+            tbDirectPipes[1]={0x6014u,0x6024u,0,1u<<1};
+            tbDirectPipeCount=2; tbDirectFlushMask=0x3u;
+            printf("TB710FU GopDisplay: direct pipe fallback VIG0+VIG1 boot=%08x..%08x\\n",bootBase,bootEnd);
+        }
+    }
+    bool tbDirectLatchBusy() const {
+        if(!mdp)return false;
+        for(unsigned c=0;c<tbDirectCtlCount;++c)
+            if(mdp[tbDirectCtlFlush[c]/4u]&tbDirectFlushMask)return true;
+        return false;
+    }
+'''
+    text = text.replace(fields_old, fields_new, 1)
+
+    start_old = ('        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n'
+                 '        directOn=true;gDirectDisplay=this;\n')
+    require(text.count(start_old) == 1, 'display startDirect anchor missing')
+    start_new = ('        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n'
+                 '        tbProbeDirectPipes();\n'
+                 '        printf("TB710FU GopDisplay: direct live pipes=%u mask=%08x ctls=%u boot=%08x/%u\\n",\n'
+                 '               tbDirectPipeCount,tbDirectFlushMask,tbDirectCtlCount,tbDirectBootIova,tbDirectBootStride);\n'
+                 '        directOn=true;gDirectDisplay=this;\n')
+    text = text.replace(start_old, start_new, 1)
+
+    flip_old = '''    void flip(uint32_t iova,uint32_t stride) {
+        shownStride=stride;
+        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}
+        __asm__ volatile("dsb sy" ::: "memory");
+        mdp[kCtlFlush/4]=0x3;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }'''
+    require(text.count(flip_old) == 1, 'display flip anchor missing')
+    flip_new = '''    void flip(uint32_t iova,uint32_t stride) {
+        shownStride=stride;
+        if(tbDirectPipeCount) {
+            for(unsigned i=0;i<tbDirectPipeCount;++i) {
+                const TbDirectPipe &p=tbDirectPipes[i];
+                mdp[p.addrOff/4u]=iova+p.delta;
+                mdp[p.strideOff/4u]=(mdp[p.strideOff/4u]&0xffff0000u)|(stride&0xffffu);
+            }
+        } else {
+            for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+        if(tbDirectCtlCount) {
+            for(unsigned c=0;c<tbDirectCtlCount;++c) mdp[tbDirectCtlFlush[c]/4u]=tbDirectFlushMask;
+        } else {
+            mdp[kCtlFlush/4]=0x3;
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+    }'''
+    text = text.replace(flip_old, flip_new, 1)
+
+    latch_old = '        if((mdp[kCtlFlush/4]&0x3) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}\n'
+    require(text.count(latch_old) == 1, 'display latchTick anchor missing')
+    latch_new = '        if(tbDirectLatchBusy() && ns<50000000ull){latchTimer->setTimeoutUS(150);return;}\n'
+    text = text.replace(latch_old, latch_new, 1)
+
+    boot_old = '        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;\n'
+    require(text.count(boot_old) == 1, 'display directToBoot anchor missing')
+    boot_new = '        flip(tbDirectBootIova,tbDirectBootStride);directBoot=true;shownSlot=-1;\n'
+    text = text.replace(boot_old, boot_new, 1)
+
+    require(marker in text, 'display direct pipes patch did not apply')
+    source.write_text(text)
+
 def patch_display_direct_panel_wake():
     """Let DPU direct scanout restore the panel after a compositor blank.
 
@@ -378,6 +520,7 @@ if not MACOS:
     patch_display_fence_wait()
     patch_display_scanout_pacing()
     patch_display_direct_panel_wake()
+    patch_display_direct_pipes()
     if 'protectionBits' in abi['methods']:
         patch_display_protection_bits()
     patch_display_retire_wedge()

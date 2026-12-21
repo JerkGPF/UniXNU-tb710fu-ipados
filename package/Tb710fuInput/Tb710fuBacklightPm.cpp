@@ -404,6 +404,13 @@ uint32_t gAutoBaseLevel = 0u;
 uint32_t gAutoGoalLevel = 0u;
 int32_t gAutoTrim = 0;
 uint32_t gAutoSets = 0u;
+/* user87 diagnostics: why did auto brightness not move? Count lux feeds, goal changes,
+ * trim overwrites and the lux range the sensor actually reported. */
+uint32_t gAutoLuxCalls = 0u;
+uint32_t gAutoGoalChanges = 0u;
+uint32_t gAutoTrimUpdates = 0u;
+uint32_t gAutoMinMlux = 0xFFFFFFFFu;
+uint32_t gAutoMaxMlux = 0u;
 
 static uint32_t clamp_auto_level(int32_t v)
 {
@@ -415,11 +422,16 @@ static uint32_t clamp_auto_level(int32_t v)
 static void record_manual_trim_locked(uint32_t level)
 {
     if (!gAutoEnabled || !gAutoHasLux || !gAutoBaseLevel) return;
+    /* user87: CoreBrightness echoes its own nits value on wake/republish; when it writes back
+     * the level the auto loop already chose, that must not be treated as a manual change or
+     * the auto target freezes at CoreBrightness's model value. */
+    if (gAutoGoalLevel && level + 60u >= gAutoGoalLevel && level <= gAutoGoalLevel + 60u) return;
     int32_t delta = (int32_t)level - (int32_t)gAutoBaseLevel;
     if (delta < -2800) delta = -2800;
     if (delta > 2800) delta = 2800;
     gAutoTrim = delta;
     gAutoGoalLevel = clamp_auto_level((int32_t)gAutoBaseLevel + gAutoTrim);
+    ++gAutoTrimUpdates;
 }
 
 EngineState gEngines[2] = {
@@ -925,6 +937,9 @@ extern "C" void tb710fu_backlight_auto_lux(uint32_t milli_lux)
     if (!lock) return;
     IOLockLock(lock);
     gAutoLastMlux = milli_lux;
+    ++gAutoLuxCalls;
+    if (milli_lux < gAutoMinMlux) gAutoMinMlux = milli_lux;
+    if (milli_lux > gAutoMaxMlux) gAutoMaxMlux = milli_lux;
     if (!gAutoHasLux || gAutoJumpNext) {
         gAutoEmaMlux = milli_lux;
     } else {
@@ -939,6 +954,7 @@ extern "C" void tb710fu_backlight_auto_lux(uint32_t milli_lux)
     const uint32_t diff = (goal > cur) ? (goal - cur) : (cur - goal);
     // Deadband of 40 levels (~1%) unless jumping immediately on wake or large swing
     if (gAutoJumpNext || !gAutoBaseLevel || diff >= 40u) {
+        if (gAutoGoalLevel != goal) ++gAutoGoalChanges;
         gAutoBaseLevel = base;
         gAutoGoalLevel = goal;
     }
@@ -997,6 +1013,23 @@ extern "C" void tb710fu_backlight_auto_get_info(uint32_t *out_mlux, int32_t *out
     if (out_trim) *out_trim = gAutoTrim;
     if (out_goal) *out_goal = gAutoGoalLevel;
     if (out_cur)  *out_cur  = gEngines[0].savedLevel;
+    IOLockUnlock(lock);
+}
+
+extern "C" void tb710fu_backlight_auto_stats(uint32_t *out)
+{
+    if (!out) return;
+    IOLock *lock = ensure_bl_lock();
+    if (!lock) return;
+    IOLockLock(lock);
+    out[0] = gAutoLuxCalls;
+    out[1] = gAutoGoalChanges;
+    out[2] = (gAutoMinMlux == 0xFFFFFFFFu) ? 0u : gAutoMinMlux;
+    out[3] = gAutoMaxMlux;
+    out[4] = gAutoTrimUpdates;
+    out[5] = gAutoSets;
+    out[6] = gAutoBaseLevel;
+    out[7] = gAutoEmaMlux;
     IOLockUnlock(lock);
 }
 

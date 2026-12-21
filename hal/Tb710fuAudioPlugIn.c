@@ -339,6 +339,14 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_
     (void)d; (void)pid;
     if (!addr) return false;
     traceCall(kTraceHasProperty);
+    /* i525: the audio server's device manager reads these introspection lists for every new
+     * device and drops a device whose answer is an unknown-property error (sheng HAL answers
+     * them empty). Our device was refusing 'taps' 92 times in one session. */
+    if ((addr->mSelector == kAudioObjectPropertyCustomPropertyInfoList ||
+         ((addr->mSelector == kAudioPlugInPropertyBoxList || addr->mSelector == kAudioPlugInPropertyClockDeviceList) && obj == kObjPlugIn) ||
+         (addr->mSelector == 'taps' && (obj == kObjOutStream || obj == kObjInStream)))) {
+        return true;
+    }
     switch (obj) {
     case kObjPlugIn:
         switch (addr->mSelector) {
@@ -495,6 +503,14 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o
 static OSStatus propertySizeFor(AudioObjectID obj, const AudioObjectPropertyAddress *addr, UInt32 *outSize)
 {
     if (!addr || !outSize) return kAudioHardwareIllegalOperationError;
+    /* i525: empty introspection lists (custom property info, plug-in boxes/clock devices,
+     * stream 'taps') — answer size 0 instead of unknown-property error. */
+    if (addr->mSelector == kAudioObjectPropertyCustomPropertyInfoList ||
+        ((addr->mSelector == kAudioPlugInPropertyBoxList || addr->mSelector == kAudioPlugInPropertyClockDeviceList) && obj == kObjPlugIn) ||
+        (addr->mSelector == 'taps' && (obj == kObjOutStream || obj == kObjInStream))) {
+        *outSize = 0;
+        return kAudioHardwareNoError;
+    }
     switch (obj) {
     case kObjPlugIn:
         switch (addr->mSelector) {
@@ -643,6 +659,13 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
         OSStatus sized = propertySizeFor(obj, addr, &need); /* also records a refused selector */
         if (sized != kAudioHardwareNoError) return sized;
         if (inSize < need) return kAudioHardwareBadPropertySizeError;
+    }
+    /* i525: empty introspection lists answer size 0 (see propertySizeFor). */
+    if (addr->mSelector == kAudioObjectPropertyCustomPropertyInfoList ||
+        ((addr->mSelector == kAudioPlugInPropertyBoxList || addr->mSelector == kAudioPlugInPropertyClockDeviceList) && obj == kObjPlugIn) ||
+        (addr->mSelector == 'taps' && (obj == kObjOutStream || obj == kObjInStream))) {
+        *outSize = 0;
+        return kAudioHardwareNoError;
     }
     switch (obj) {
     case kObjPlugIn:
@@ -932,8 +955,23 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
      * state in that case and apply it when StartIO establishes the connection. */
     int applied = !gShared || applyOutputStateLocked();
     if (!applied) gMuted = 1;
+    const int changedVolume = (obj == kObjVolume || obj == kObjInVolume);
+    const int changedMute = (obj == kObjMute);
     pthread_mutex_unlock(&gLock);
     OSStatus saved = saveOutputState();
+    /* Tell the audio server the control moved, so Control Center and the Settings slider stay
+     * in sync (the sheng HAL sends the same notifications on iPadOS). */
+    if (gHost) {
+        if (changedVolume) {
+            AudioObjectPropertyAddress changed[2] = {
+                {kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+                {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}};
+            gHost->PropertiesChanged(gHost, obj, 2, changed);
+        } else if (changedMute) {
+            AudioObjectPropertyAddress changed = {kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+            gHost->PropertiesChanged(gHost, obj, 1, &changed);
+        }
+    }
     return applied ? saved : kAudioHardwareUnspecifiedError;
 }
 
