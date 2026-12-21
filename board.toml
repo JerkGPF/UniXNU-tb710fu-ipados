@@ -220,6 +220,7 @@ kernel_args = [
   "gpu-addon=1",
   "fb-bgra=1",
   "dpu-scanout=2",
+  "tb710fu-dpu-scanout=1",
   "owner-staged-apps=1",
   "exec-env=iconservicesagent:CI_ENABLE_MPS=0",
   "tb710fu-touch=3",
