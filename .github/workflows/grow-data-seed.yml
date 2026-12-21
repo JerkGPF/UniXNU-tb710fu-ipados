@@ -48,7 +48,7 @@ jobs:
           DATA_GIB: ${{ inputs.data_gib }}
         run: |
           set -euo pipefail
-          mkdir -p out
+          mkdir -p out .work/UniXNU/build
           test -f tools/seed/scratch-data-64gib.dbr
           python3 .work/UniXNU/scripts/seed-data-grow.py \
             --gib "${DATA_GIB}" \
