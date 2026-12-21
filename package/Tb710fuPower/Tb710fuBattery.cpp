@@ -25,6 +25,7 @@
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
@@ -129,7 +130,7 @@ class Tb710fuBattery : public IOPMPowerSource {
     struct {uint32_t length; uint8_t data[kMessage];} ring[kRing];
     uint32_t ringHead = 0, ringCount = 0;
     volatile uint32_t channelUp = 0, channelChanged = 0, channelLost = 0;
-    bool wasUp = false, published = false;
+    bool wasUp = false, published = false, serialPublished = false;
     uint32_t refreshes = 0;
     Tb710fuBattmgr bm;
     QcomUcsi ucsi = {};
@@ -256,6 +257,12 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (symbol) setPSProperty(symbol, value ? kOSBooleanTrue : kOSBooleanFalse);
         OSSafeReleaseNULL(symbol);
     }
+    void string(const char *key, const char *value) {
+        const OSSymbol *symbol = OSSymbol::withCString(key);
+        OSString *str = OSString::withCString(value);
+        if (symbol && str) setPSProperty(symbol, str);
+        OSSafeReleaseNULL(str); OSSafeReleaseNULL(symbol);
+    }
     void recordRaw() {
         static const int fields[7] = {BmCapacity, BmGauge1Remaining, BmGauge1Full, BmGauge2Remaining, BmGauge2Full, BmTemperature, BmCurrent};
         for (unsigned i = 0; i < 7; ++i) native_battery_raw[i] = (bm.valid >> fields[i]) & 1 ? bm.value[fields[i]] : -999999;
@@ -300,8 +307,12 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (s.external_known) {
             setExternalConnected(s.external);
             setExternalChargeCapable(s.external);
+            /* powerd uses AppleRawExternalConnected to allow the displayed capacity to rise while charging;
+             * without it the battery percentage stays frozen during a charge (sheng battery field check). */
+            flag("AppleRawExternalConnected", s.external);
         }
         if (s.external_known && s.status_known) setIsCharging(s.charging);
+        setAtWarnLevel(s.present && s.external_known && !s.external && s.percent <= 20);
         setAtCriticalLevel(s.critical);
         setCurrentCapacity((unsigned)s.percent);
         setMaxCapacity(100);
@@ -311,6 +322,15 @@ class Tb710fuBattery : public IOPMPowerSource {
         setTimeRemaining(s.charging ? (s.time_to_full_min >= 0 ? s.time_to_full_min : 0xffff)
                                     : (s.time_to_empty_min >= 0 ? s.time_to_empty_min : 0xffff));
         if (s.external_known && s.status_known) flag("FullyCharged", s.fully_charged);
+        if (!serialPublished) {
+            if (const OSSymbol *ser = OSSymbol::withCString("TB710FU-BAT-0001")) {
+                setSerial(const_cast<OSSymbol *>(ser));
+                ser->release();
+                serialPublished = true;
+            }
+        }
+        string(kIOPMPSBatteryHealthKey, "Good");
+        number("PermanentFailureStatus", 0);
         number("InstantAmperage", s.current_ma);
         setProperty("Tb710fuUsbInputVoltageMv", static_cast<uint32_t>(s.adapter_mv), 32);
         setProperty("Tb710fuUsbInputCurrentMa", static_cast<uint32_t>(s.adapter_ma), 32);
@@ -320,10 +340,52 @@ class Tb710fuBattery : public IOPMPowerSource {
         setProperty("Tb710fuUsbPdVerified", static_cast<uint32_t>(s.pd_verified), 32);
         setProperty("Tb710fuUsbInputSuspended", static_cast<uint32_t>(s.input_suspended), 32);
         if (s.temperature_valid) number("Temperature", s.temperature);
-        if (s.raw_mah > 0) number("AppleRawCurrentCapacity", s.raw_mah);
-        if (s.full_mah > 0) {number("AppleRawMaxCapacity", s.full_mah); number("NominalChargeCapacity", s.full_mah);}
+        /* Fall back to design/full capacity when the board fuel-gauge FAC fields do not answer, so the
+         * raw capacities (what iPadOS powerd animates while charging) still track percent. */
+        int fullMah = s.full_mah > 0 ? s.full_mah : (s.design_mah > 0 ? s.design_mah : 0);
+        int rawMah = s.raw_mah > 0 ? s.raw_mah : (fullMah > 0 ? (fullMah * s.percent + 50) / 100 : 0);
+        if (rawMah > 0) number("AppleRawCurrentCapacity", rawMah);
+        if (fullMah > 0) {number("AppleRawMaxCapacity", fullMah); number("NominalChargeCapacity", fullMah);}
         if (s.design_mah > 0) number("DesignCapacity", s.design_mah);
+        if (fullMah > 0 && s.design_mah > 0) {
+            unsigned pct = (unsigned)(((int64_t)fullMah * 100 + s.design_mah / 2) / s.design_mah);
+            number("MaximumCapacityPercent", pct > 100 ? 100 : pct);
+        }
         if (s.ctrl_limit_ua > 0) number("ChargeControlLimit", s.ctrl_limit_ua / 1000);
+        if (OSDictionary *bdata = OSDictionary::withCapacity(8)) {
+            const auto putNum = [&](const char *k, int64_t v) {
+                OSNumber *n = OSNumber::withNumber((unsigned long long)v, 32);
+                if (n) {bdata->setObject(k, n); n->release();}
+            };
+            if (s.design_mah > 0) putNum("DesignCapacity", s.design_mah);
+            if (fullMah > 0) {
+                putNum("NominalChargeCapacity", fullMah);
+                putNum("FullChargeCapacity", fullMah);
+            }
+            putNum("CycleCount", s.cycles > 0 ? s.cycles : 0);
+            putNum("PermanentFailureStatus", 0);
+            putNum("StateOfCharge", s.percent);
+            const OSSymbol *key = OSSymbol::withCString("BatteryData");
+            if (key) setPSProperty(key, bdata);
+            OSSafeReleaseNULL(key);
+            bdata->release();
+        }
+        if (OSDictionary *cdata = OSDictionary::withCapacity(4)) {
+            const auto putNum = [&](const char *k, uint32_t v) {
+                OSNumber *n = OSNumber::withNumber((unsigned long long)v, 32);
+                if (n) {cdata->setObject(k, n); n->release();}
+            };
+            const uint32_t notCharging = (!s.external || s.charging) ? 0u
+                                       : (s.input_suspended == 1 ? 0x400000u : 0x1u);
+            putNum("IsCharging", s.charging ? 1u : 0u);
+            putNum("NotChargingReason", notCharging);
+            putNum("SlowChargingReason", 0u);
+            const OSSymbol *key = OSSymbol::withCString("ChargerData");
+            if (key) setPSProperty(key, cdata);
+            OSSafeReleaseNULL(key);
+            cdata->release();
+        }
+        setAdapterInfo(s.external_known && s.external ? (s.adapter_watts > 0 ? s.adapter_watts : 1) : 0);
         OSDictionary *adapter = OSDictionary::withCapacity(5);
         if (adapter) {
             // The same family mapping sheng verified: the USB family's error space, 0xe0004000 + n.
