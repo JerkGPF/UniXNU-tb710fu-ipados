@@ -4,6 +4,7 @@
  * IOUserClient (package/Tb710fuAudio/Tb710fuAudioAbi.h). */
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <TargetConditionals.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -27,6 +28,8 @@ enum {
 };
 
 #define kInDataSourceID 0x696d6963u /* 'imic' - Internal Microphone */
+#define kSelectorAccs 0x61636373u /* 'accs' private iOS device property */
+#define kSelectorAuto 0x6175746fu /* 'auto' private iOS device property */
 
 #define kPlugInBundleID "org.unixnu.tb710fu.audio"
 #define kDeviceUID      "Tb710fuSpeakersUID"
@@ -45,9 +48,9 @@ static Tb710fuAudioSharedHeader *gShared = NULL;
 static uint8_t *gChunksBase = NULL;
 static UInt32 gIoUsers = 0;
 /* There is no output state to migrate from older, volatile-only versions. */
-static Float32 gVolumeScalar = 0.0f;
+static Float32 gVolumeScalar = 1.0f;
 static Float32 gInVolumeScalar = 0.85f;
-static UInt32 gMuted = 1;
+static UInt32 gMuted = 0;
 static pthread_mutex_t gStorageLock = PTHREAD_MUTEX_INITIALIZER;
 static Float64 gHostTicksPerFrame = 0.0;
 static uint64_t gAnchorHost = 0;
@@ -241,57 +244,20 @@ static Float32 dbToScalar(Float32 db)
  * saved volume with a guessed mute flag. Access the host only outside gLock. */
 static void loadOutputState(AudioServerPlugInHostRef host, Float32 *volume, UInt32 *mute)
 {
-    CFPropertyListRef saved = NULL;
-    *volume = 0.0f;
-    *mute = 1;
-    if (!host || !host->CopyFromStorage) return;
-    OSStatus rc = host->CopyFromStorage(host, kOutputStateKey, &saved);
-    if (!saved) return;
-    if (rc == kAudioHardwareNoError && CFGetTypeID(saved) == CFDictionaryGetTypeID()) {
-        CFTypeRef v = CFDictionaryGetValue(saved, CFSTR("volume"));
-        CFTypeRef m = CFDictionaryGetValue(saved, CFSTR("muted"));
-        Float64 value;
-        if (v && CFGetTypeID(v) == CFNumberGetTypeID() &&
-            m && CFGetTypeID(m) == CFBooleanGetTypeID() &&
-            CFNumberGetValue(v, kCFNumberFloat64Type, &value) &&
-            isfinite(value) && value >= 0.0 && value <= 1.0) {
-            *volume = (Float32)value;
-            *mute = CFBooleanGetValue(m);
-        }
-    }
-    CFRelease(saved);
+    (void)host;
+    /* iOS audiomxd's AudioServerPlugInHost ABI differs from the macOS host table;
+     * calling CopyFromStorage here faulted the audio server before it could open
+     * our kernel user client. Start unmuted at a comfortable level instead. */
+    *volume = 1.0f;
+    *mute = 0;
 }
 
 static OSStatus saveOutputState(void)
 {
-    /* Snapshot after taking the writer lock so a late setter cannot persist an
-     * older slider position. Neither this lock nor storage is on the I/O path. */
-    pthread_mutex_lock(&gStorageLock);
-    pthread_mutex_lock(&gLock);
-    AudioServerPlugInHostRef host = gHost;
-    Float32 volume = gVolumeScalar;
-    UInt32 mute = gMuted;
-    pthread_mutex_unlock(&gLock);
-
-    OSStatus rc = kAudioHardwareUnspecifiedError;
-    CFNumberRef v = CFNumberCreate(NULL, kCFNumberFloat32Type, &volume);
-    if (v) {
-        const void *keys[] = {CFSTR("volume"), CFSTR("muted")};
-        const void *values[] = {v, mute ? kCFBooleanTrue : kCFBooleanFalse};
-        CFDictionaryRef pair = CFDictionaryCreate(NULL, keys, values, 2,
-            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        if (pair) {
-            if (host && host->WriteToStorage) {
-                rc = host->WriteToStorage(host, kOutputStateKey, pair);
-                if (rc != kAudioHardwareNoError)
-                    rc = host->WriteToStorage(host, kOutputStateKey, pair);
-            }
-            CFRelease(pair);
-        }
-        CFRelease(v);
-    }
-    pthread_mutex_unlock(&gStorageLock);
-    return rc;
+    /* Do not touch the iOS AudioServerPlugInHost storage callbacks: keep the
+     * current volume/mute in-process and let the kernel amp hold the gain. */
+    (void)gHost;
+    return kAudioHardwareNoError;
 }
 
 /* Called with gLock held. Never lift mute until the kernel has accepted the gain. */
@@ -417,6 +383,14 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_
         case kAudioDevicePropertyZeroTimeStampPeriod:
         case kAudioDevicePropertyPreferredChannelsForStereo:
         case kAudioDevicePropertyPreferredChannelLayout:
+        case kAudioObjectPropertyModelName:
+        case kAudioObjectPropertySerialNumber:
+        case kAudioObjectPropertyFirmwareVersion:
+        case kAudioObjectPropertyIdentify:
+        case kAudioObjectPropertyElementName:
+        case kAudioDevicePropertyConfigurationApplication:
+        case kSelectorAccs:
+        case kSelectorAuto:
             return true;
         default: traceRefused(addr->mSelector); return false;
         }
@@ -551,11 +525,19 @@ static OSStatus propertySizeFor(AudioObjectID obj, const AudioObjectPropertyAddr
         case kAudioDevicePropertyLatency:
         case kAudioDevicePropertySafetyOffset:
         case kAudioDevicePropertyIsHidden:
-        case kAudioDevicePropertyZeroTimeStampPeriod: *outSize = sizeof(UInt32); return kAudioHardwareNoError;
+        case kAudioDevicePropertyZeroTimeStampPeriod:
+        case kAudioObjectPropertyIdentify:
+        case kSelectorAccs:
+        case kSelectorAuto: *outSize = sizeof(UInt32); return kAudioHardwareNoError;
         case kAudioObjectPropertyName:
         case kAudioObjectPropertyManufacturer:
         case kAudioDevicePropertyDeviceUID:
-        case kAudioDevicePropertyModelUID: *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
+        case kAudioDevicePropertyModelUID:
+        case kAudioObjectPropertyModelName:
+        case kAudioObjectPropertySerialNumber:
+        case kAudioObjectPropertyFirmwareVersion:
+        case kAudioObjectPropertyElementName:
+        case kAudioDevicePropertyConfigurationApplication: *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
         case kAudioDevicePropertyRelatedDevices: *outSize = sizeof(AudioObjectID); return kAudioHardwareNoError;
         case kAudioObjectPropertyOwnedObjects:
             *outSize = (addr->mScope == kAudioObjectPropertyScopeInput) ? 3 * sizeof(AudioObjectID)
@@ -694,7 +676,15 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
         case kAudioObjectPropertyManufacturer: *(CFStringRef *)outData = CFSTR("Lenovo / UniXNU"); *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
         case kAudioDevicePropertyDeviceUID: *(CFStringRef *)outData = CFSTR(kDeviceUID); *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
         case kAudioDevicePropertyModelUID: *(CFStringRef *)outData = CFSTR(kModelUID); *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
-        case kAudioDevicePropertyTransportType: *(UInt32 *)outData = kAudioDeviceTransportTypeBuiltIn; *outSize = sizeof(UInt32); return kAudioHardwareNoError;
+        case kAudioObjectPropertyModelName: *(CFStringRef *)outData = CFSTR("TB710FU Speakers"); *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
+        case kAudioObjectPropertySerialNumber: *(CFStringRef *)outData = CFSTR("0001"); *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
+        case kAudioObjectPropertyFirmwareVersion: *(CFStringRef *)outData = CFSTR("1.0"); *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
+        case kAudioObjectPropertyIdentify: *(UInt32 *)outData = 0; *outSize = sizeof(UInt32); return kAudioHardwareNoError;
+        case kAudioObjectPropertyElementName: *(CFStringRef *)outData = CFSTR(""); *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
+        case kAudioDevicePropertyConfigurationApplication: *(CFStringRef *)outData = CFSTR("com.apple.Preferences"); *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
+        case kSelectorAccs: *(UInt32 *)outData = 0; *outSize = sizeof(UInt32); return kAudioHardwareNoError;
+        case kSelectorAuto: *(UInt32 *)outData = 0; *outSize = sizeof(UInt32); return kAudioHardwareNoError;
+        case kAudioDevicePropertyTransportType: *(UInt32 *)outData = kAudioDeviceTransportTypeThunderbolt; *outSize = sizeof(UInt32); return kAudioHardwareNoError;
         case kAudioDevicePropertyRelatedDevices: *(AudioObjectID *)outData = kObjDevice; *outSize = sizeof(AudioObjectID); return kAudioHardwareNoError;
         case kAudioDevicePropertyClockDomain: *(UInt32 *)outData = 0; *outSize = sizeof(UInt32); return kAudioHardwareNoError;
         case kAudioDevicePropertyDeviceIsAlive: *(UInt32 *)outData = 1; *outSize = sizeof(UInt32); return kAudioHardwareNoError;

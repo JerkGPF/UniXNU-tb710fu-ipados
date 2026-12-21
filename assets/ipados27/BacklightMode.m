@@ -74,7 +74,10 @@ static void hook_power_off(id self, SEL command) {
     (void)self;
     (void)command;
     set_marker(0x4101);
-    if (originalPowerOff) originalPowerOff(self, command);
+    /* Keep CoreBrightness's brightness model lit across compositor blanks on this
+     * port: the panel is blanked by our kernel backlight power path, and no matching
+     * power-on notification reaches CoreBrightness after boot/lock. Calling the
+     * original power-off drops its model to 0 and leaves the slider stuck there. */
     set_marker(0x4102);
 }
 

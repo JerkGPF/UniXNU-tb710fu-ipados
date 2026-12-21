@@ -191,15 +191,23 @@ public:
             goal = raw < 0 ? 0u : (uint32_t)raw > kMaxLevel ? kMaxLevel : (uint32_t)raw;
             source = "brightness";
         } else {
-            if (gRequests < 128u) {
+            OSNumber *slider = OSDynamicCast(OSNumber, dictionary->getObject("DisplayBrightnessSliderPosition"));
+            OSNumber *fade = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
+            OSNumber *cap = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits-cap"));
+            OSNumber *display = OSDynamicCast(OSNumber, dictionary->getObject("DisplayBrightness"));
+            if (fade) {
+                printf("TB710FU BacklightSvc: marker fade=%d slider=%d cap=%d display=%d pub=%u\n",
+                       (int)fade->unsigned32BitValue(),
+                       slider ? (int)slider->unsigned32BitValue() : -1,
+                       cap ? (int)cap->unsigned32BitValue() : -1,
+                       display ? (int)display->unsigned32BitValue() : -1,
+                       gLastPublished);
+            } else if (gRequests < 128u) {
                 ++gRequests;
-                OSNumber *slider = OSDynamicCast(OSNumber, dictionary->getObject("DisplayBrightnessSliderPosition"));
-                OSNumber *fade = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
-                OSNumber *cap = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits-cap"));
-                printf("TB710FU BacklightSvc: setProperties keys=%u slider=%d fade=%d cap=%d\n",
+                printf("TB710FU BacklightSvc: setProperties keys=%u slider=%d display=%d cap=%d\n",
                        dictionary->getCount(),
                        slider ? (int)slider->unsigned32BitValue() : -1,
-                       fade ? (int)fade->unsigned32BitValue() : -1,
+                       display ? (int)display->unsigned32BitValue() : -1,
                        cap ? (int)cap->unsigned32BitValue() : -1);
             }
             return kIOReturnSuccess;
@@ -210,6 +218,19 @@ public:
         }
         gLastRaw = raw;
         gLastGoal = goal;
+        /* A blank/dim request (brightness-nits 0) must not overwrite the displayed
+         * IODisplayParameters/brightness-nits values with 0: CoreBrightness keeps
+         * its logical brightness model at 0 otherwise and ignores the slider until a
+         * display power-on notification that this port never emits. The panel is
+         * blanked by the separate power path, which restores the saved hardware level. */
+        if (isNits && raw <= 0) {
+            if (gRequests < 128u) {
+                ++gRequests;
+                printf("TB710FU BacklightSvc: brightness-nits raw=0x%x zero: panel path, keep published %u\n",
+                       (unsigned)raw, gLastPublished);
+            }
+            return kIOReturnSuccess;
+        }
         if (gRequests < 128u) {
             ++gRequests;
             printf("TB710FU BacklightSvc: %s raw=0x%x -> level %u (set#%u nits#%u zero#%u)\n",

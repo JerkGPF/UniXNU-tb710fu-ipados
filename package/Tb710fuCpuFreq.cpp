@@ -551,17 +551,19 @@ void governorThread(void *, wait_result_t) {
             if (native_adreno_fences(&now, &retNow)) {
                 if (!screenOff) delta = now - submits;
                 submits = now;
-                if (delta != 0u) {
+                const bool burst = submitWindow.update(ns, delta);
+                // Keep the frame floor only for real multi-submit/high-rate frames;
+                // a single 60 Hz SpringBoard submission must not hold framing forever.
+                if (!screenOff && delta != 0u && (delta >= 2u || burst)) {
                     const uint64_t hold = mode == TbPower::Saver && frameAbs > interactionAbs
                                               ? interactionAbs : frameAbs;
                     frameEnd = t + hold;
                 }
-            }
-            if (submitWindow.update(ns, delta)) {
-                // Two quick submissions or four within 250 ms (continuous UI drag,
-                // mouse/trackpad movement, scrolling, video, or 3D): hold SM8650 low-voltage
-                // efficiency-knee CPU + L3 + DDR floors so WindowServer never stalls at ~600 MHz.
-                highFpsEnd = t + interactionAbs;
+                if (burst) {
+                    // High-rate UI/game (>80 fps) or multiple queued frames: hold the
+                    // low-voltage efficiency-knee CPU + L3 + DDR floors.
+                    highFpsEnd = t + interactionAbs;
+                }
             }
         }
         const uint64_t lastTouch = tb710fu_touch_last_mach();

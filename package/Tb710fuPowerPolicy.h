@@ -54,21 +54,26 @@ struct SubmitWindow {
 
     bool update(uint64_t elapsedNs, uint32_t delta) {
         constexpr uint64_t window = 250000000ull;
-        for (unsigned i = 0; i < count; ++i) {
-            if (elapsedNs >= window - ageNs[i]) {
-                count = i;
-                break;
+        for (unsigned i = 0; i < count; ) {
+            if (elapsedNs >= window || elapsedNs >= window - ageNs[i]) {
+                ageNs[i] = ageNs[count - 1];
+                --count;
+            } else {
+                ageNs[i] += elapsedNs;
+                ++i;
             }
-            ageNs[i] += elapsedNs;
         }
         if (!delta) return false;
-        if (delta >= 2 || count == 3 || (count && ageNs[0] <= 24000000ull)) {
-            reset();
+        // Two submissions in one poll (or two within 12 ms) mean >80 fps. A
+        // single 60 Hz compositor frame must not pin the CPU at the frame floor
+        // for the rest of the session (SpringBoard submits at 60 Hz forever).
+        if (delta >= 2u || (count && ageNs[0] <= 12000000ull)) {
+            count = 0;
             return true;
         }
-        for (unsigned i = count; i; --i) ageNs[i] = ageNs[i - 1];
+        if (count < 3u) ++count;
+        for (unsigned i = count; i > 1u; --i) ageNs[i - 1] = ageNs[i - 2];
         ageNs[0] = 0;
-        ++count;
         return false;
     }
 };
