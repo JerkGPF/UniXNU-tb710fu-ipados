@@ -95,7 +95,7 @@ def main():
                     help="refuse a seed larger than this (0 = no limit); the payload FAT "
                          "has only about 9.4 MiB spare in the current baseline")
     ap.add_argument("--volume-uuid",
-                    default="A7B710F0-8650-4D27-9A01-24A446000001" if PROFILE.startswith("ipados-") else "A7B710F0-8650-4D27-9A01-26C5035F0001",
+                    default="547160A0-D02C-4DBE-A52E-8533A76FE214" if PROFILE.startswith("ipados-") else "A7B710F0-8650-4D27-9A01-26C5035F0001",
                     help="fixed APFS Data volume UUID matching CONFIG_XNU_OWNER_DATA_VOLUME_UUID")
     args = ap.parse_args()
     source = args.source.resolve()
