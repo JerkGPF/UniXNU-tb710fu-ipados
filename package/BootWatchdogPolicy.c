@@ -26,6 +26,21 @@ static const char policy_head[] =
     "<plist version=\"1.0\"><dict>";
 static const char policy_watchdogd[] = "<key>com.apple.watchdogd</key><true/>";
 static const char policy_tail[] = "</dict></plist>\n";
+/* lite=1 (ported from UniXNU-sheng BootWatchdogPolicy.c, their proven iPadOS 27 policy):
+ * jobs that only reach for network/iCloud/photo analysis, crash-loop or burn CPU with
+ * nothing to do on this tablet. Disabling them cuts the fairplayd.A2/fskitd/seputil
+ * respawn loop, coreduetd's >50% core and PerfPowerServices' power-database burn, which
+ * frees CPU during boot (faster Apple logo -> SpringBoard), cuts locked power and lets
+ * powerd reach idle sleep. com.apple.cameracaptured stays in the boot-arg disable-jobs. */
+static const char lite_jobs[] =
+    "com.apple.identityservicesd,com.apple.locationd,com.apple.CommCenter,"
+    "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
+    "com.apple.findmy.findmybeaconingd,com.apple.financed,com.apple.softwareupdateservicesd,"
+    "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.amsengagementd,com.apple.adid,com.apple.eyereliefd,"
+    "com.apple.fairplayd.A2,com.apple.fskitd,com.apple.seputil,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
+    "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
+    "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
+    "com.apple.ReportMemoryException";
 
 volatile int tb710fu_watchdog_policy_status = -1;
 extern void tb710fu_cdc_notify_root_ready(void) __attribute__((weak_import));
@@ -86,15 +101,17 @@ int
 native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
 {
     unsigned enabled = 0;
+    unsigned lite = 0;
     char jobs[256] = { 0 };
     PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled));
+    PE_parse_boot_argn("lite", &lite, sizeof(lite));
     PE_parse_boot_arg_str("disable-jobs", jobs, sizeof(jobs));
 
     /* Non-fatal P0-5 diagnostic: verify Preboot & Cryptexes/OS visibility before launchd. */
     probe_path(p, scratch, "/System/Volumes/Preboot/Cryptexes/OS");
     probe_path(p, scratch, "/System/Volumes/Preboot/84581E99-85BE-4957-AC53-2947E887B3E4");
 
-    if (!enabled && !jobs[0]) {
+    if (!enabled && !jobs[0] && !lite) {
         tb710fu_watchdog_policy_status = 0;
         if (tb710fu_cdc_notify_root_ready) {
             tb710fu_cdc_notify_root_ready();
@@ -102,13 +119,22 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
         return 0;
     }
 
-    char policy[2048];
+    static char policy[6144];
     policy[0] = '\0';
     strlcat(policy, policy_head, sizeof(policy));
     if (enabled) {
         strlcat(policy, policy_watchdogd, sizeof(policy));
     }
     int error = 0;
+    if (lite) {
+        for (const char *c = lite_jobs; *c;) {
+            if ((error = append_job(policy, sizeof(policy), &c)) != 0) {
+                tb710fu_watchdog_policy_status = error;
+                printf("TB710FU boot-policy: invalid lite jobs (%d)\n", error);
+                return error;
+            }
+        }
+    }
     for (const char *c = jobs; *c;) {
         if ((error = append_job(policy, sizeof(policy), &c)) != 0) {
             tb710fu_watchdog_policy_status = error;
@@ -207,7 +233,7 @@ done:
         }
     }
     tb710fu_watchdog_policy_status = error;
-    printf("TB710FU boot-policy: disable-watchdogd=%u status=%d\n", enabled, error);
+    printf("TB710FU boot-policy: disable-watchdogd=%u lite=%u status=%d\n", enabled, lite, error);
     if (!error && enabled == 1u) {
         /* The plist only gates launchd's job import; pl45b showed the job still ran
          * (exec pid 84/239 watchdogd) and its brk #1 exit panicked the kernel. The

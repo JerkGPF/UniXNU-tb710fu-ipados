@@ -89,6 +89,7 @@ volatile uint32_t native_power_ucsi_status_valid, native_power_ucsi_rdo, native_
 volatile uint32_t native_power_ucsi_errors, native_power_ucsi_polling, native_power_ucsi_pending;
 volatile int32_t native_power_limit_result = -999999;
 volatile uint32_t native_power_limit_tries, native_power_limit_sets, native_power_limit_in_flight;
+volatile int32_t native_power_real_type = -1;
 
 bool hasSampleFields(uint32_t valid, uint32_t fields)
 {
@@ -265,6 +266,8 @@ class Tb710fuBattery : public IOPMPowerSource {
         __atomic_store_n(&native_power_limit_tries, bm.limit_tries, __ATOMIC_RELAXED);
         __atomic_store_n(&native_power_limit_sets, bm.limit_sets, __ATOMIC_RELAXED);
         __atomic_store_n(&native_power_limit_in_flight, bm.limit_in_flight, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_power_real_type,
+                         ((bm.valid >> BmRealType) & 1) ? bm.value[BmRealType] : -1, __ATOMIC_RELAXED);
     }
     void publish() {
         Tb710fuBatterySnapshot s = {};
@@ -572,11 +575,12 @@ extern "C" void tb710fu_battery_report(void)
            (unsigned)__atomic_load_n(&native_power_ucsi_errors, __ATOMIC_RELAXED),
            (unsigned)__atomic_load_n(&native_power_ucsi_polling, __ATOMIC_RELAXED),
            (unsigned)__atomic_load_n(&native_power_ucsi_pending, __ATOMIC_RELAXED));
-    printf("TB710FU power: sdp_limit result=%d tries=%u sets=%u in_flight=%u adapter_mv=%d adapter_ma=%d adapter_w=%d charge_limit_ua=%d\n",
+    printf("TB710FU power: sdp_limit result=%d tries=%u sets=%u in_flight=%u real_type=%d adapter_mv=%d adapter_ma=%d adapter_w=%d charge_limit_ua=%d\n",
            (int)__atomic_load_n(&native_power_limit_result, __ATOMIC_RELAXED),
            (unsigned)__atomic_load_n(&native_power_limit_tries, __ATOMIC_RELAXED),
            (unsigned)__atomic_load_n(&native_power_limit_sets, __ATOMIC_RELAXED),
            (unsigned)__atomic_load_n(&native_power_limit_in_flight, __ATOMIC_RELAXED),
+           (int)__atomic_load_n(&native_power_real_type, __ATOMIC_RELAXED),
            s.adapter_mv, s.adapter_ma, s.adapter_watts, s.ctrl_limit_ua);
     if (shown) {
         printf("TB710FU powerlog: last %u of %u samples\n", shown, historyCount);

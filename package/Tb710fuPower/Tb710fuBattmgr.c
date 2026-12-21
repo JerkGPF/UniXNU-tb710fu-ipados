@@ -135,8 +135,14 @@ static uint32_t wanted_limit(const Tb710fuBattmgr *b, int port)
 static void check_limit(Tb710fuBattmgr *b)
 {
     if (!b->sdp_limit_ua) return;
-    const int port = (b->valid & (1u << BmUsbOnline)) && b->value[BmUsbOnline] &&
-        (b->valid & (1u << BmUsbAdapter)) ? b->value[BmUsbAdapter] : 0;
+    const int adap = (b->valid >> BmUsbAdapter) & 1 ? b->value[BmUsbAdapter] : 0;
+    /* Ported from UniXNU-sheng ShengBattmgr.c (SharkyWoA bm_evaluate_sdp_cdp_icl):
+     * never touch the input limit on a PD/PD_DRP/PD_PPS contract; otherwise prefer the
+     * charger-detected RealType over the USB adapter/type fields for SDP/CDP limits. */
+    if (adap == 6 || adap == 7 || adap == 8) return;
+    const int real_type = (b->valid >> BmRealType) & 1 ? b->value[BmRealType] : 0;
+    const int port = real_type > 0 ? real_type :
+        (adap > 0 ? adap : ((b->valid >> BmUsbType) & 1 ? b->value[BmUsbType] : 0));
     if (port != b->limit_port) {b->limit_port = port; b->limit_tries = 0;}
     const uint32_t want = wanted_limit(b, port);
     if (!want || b->limit_tries >= 3) return;
