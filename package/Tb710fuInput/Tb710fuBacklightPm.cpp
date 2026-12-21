@@ -18,6 +18,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/task.h>
+#include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <sys/errno.h>
 #include <libkern/libkern.h>
@@ -36,6 +37,7 @@ extern "C" uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value);
 extern "C" void tb710fu_gop_blank_now(void);
 extern "C" void tb710fu_backlight_service_sync(void) __attribute__((weak_import));
 extern "C" void tb710fu_backlight_service_report(void) __attribute__((weak_import));
+extern "C" void tb710fu_interaction_started(uint64_t now) __attribute__((weak_import));
 
 #define BL_LOG(fmt, ...) IOLog("TB710FU Backlight: " fmt, ##__VA_ARGS__)
 
@@ -831,6 +833,8 @@ extern "C" bool tb710fu_backlight_power(bool on)
     const bool ok = (gBlLastResult == 0);
     IOLockUnlock(lock);
     if (ok && on && &tb710fu_backlight_service_sync) tb710fu_backlight_service_sync();
+    // Wake the dark-panel CPU/GPU governor waits before the first UI frame.
+    if (ok && on && &tb710fu_interaction_started) tb710fu_interaction_started(mach_absolute_time());
     return ok;
 }
 
@@ -848,6 +852,7 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
         IOLockUnlock(lock);
         return -19;
     }
+    const bool waking = level && tb710fu_backlight_is_off();
     gBlLastResult = run_backlight_op(kOpSetLevel, level);
     if (gBlLastResult == 0) {
         ++gBlSets;
@@ -855,6 +860,7 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
     }
     const int rc = gBlLastResult;
     IOLockUnlock(lock);
+    if (!rc && waking && &tb710fu_interaction_started) tb710fu_interaction_started(mach_absolute_time());
     return rc;
 }
 

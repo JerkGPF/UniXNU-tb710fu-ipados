@@ -16,13 +16,33 @@ struct Policy {
 };
 
 constexpr Policy policies[] = {
-    {{1459200, 1920000, 2169600, 1920000}, 1344000, 6, 240, 16, 16},
+    {{1459200, 1920000, 2169600, 1920000}, 1344000, 6, 300, 16, 16},
     {{ 998400, 1344000, 1555200, 1344000},  960000, 4, 120, 40, 16},
     {{1459200, 2112000, 2419200, 2112000}, 1536000, 7, 400,  8,  8},
 };
 constexpr unsigned saverCapKHz[] = {1689600, 2112000, 2419200, 2112000};
 
 constexpr bool valid(int mode) { return mode >= Balanced && mode <= Performance; }
+
+// Only the leading edge of a confirmed interaction can start a warm-up.
+// A continuous animation must not keep the performance floor indefinitely.
+struct FrameStartup {
+    uint64_t remainingNs;
+    bool active;
+
+    bool update(int mode, bool screenOn, bool interacting, uint64_t elapsedNs) {
+        if (!screenOn || mode != Balanced) {
+            remainingNs = 0;
+            active = false;
+            return false;
+        }
+        remainingNs = elapsedNs >= remainingNs ? 0 : remainingNs - elapsedNs;
+        if (interacting && !active && !remainingNs)
+            remainingNs = policies[Performance].interactionMs * 1000000ull;
+        active = interacting;
+        return remainingNs != 0;
+    }
+};
 
 // Newest first. Consume each burst once so steady traffic keeps the same
 // renewal cadence. Ages include polls where the fence query was unavailable.

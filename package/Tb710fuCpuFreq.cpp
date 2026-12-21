@@ -139,6 +139,7 @@ struct BcmInfo {
 struct CpuDdrVoter {
     IOMemoryMap *rscMap;
     uintptr_t rscVa;
+    QcomRscLayout layout;
     BcmInfo sh0;
     BcmInfo mc0;
     BcmInfo acv;
@@ -192,6 +193,10 @@ volatile uint32_t gCurBusyPm[kDomains];
 
 inline uint32_t rd32(uintptr_t base, uint32_t reg) {
     return *reinterpret_cast<volatile uint32_t *>(base + reg);
+}
+
+inline void wr32Relaxed(uintptr_t base, uint32_t reg, uint32_t value) {
+    *reinterpret_cast<volatile uint32_t *>(base + reg) = value;
 }
 
 inline void wr32(uintptr_t base, uint32_t reg, uint32_t value) {
@@ -309,6 +314,7 @@ bool initCpuDdrVoter() {
     gDdr.ready = (gDdr.rscVa != 0);
     gDdr.curLevel = 0;
     if (gDdr.ready) {
+        gDdr.layout = qcom_rsc_layout(rd32(gDdr.rscVa, 0u));
         printf("TB710FU cpufreq: DDR BCM voter ready (SH0=%#x MC0=%#x ACV=%#x cnt=%u)\n",
                gDdr.sh0.addr, gDdr.mc0.addr, gDdr.acv.addr, gDdr.count);
     }
@@ -321,7 +327,7 @@ bool sendCpuDdrVote(unsigned level) {
     if (!lock) { ++gDdr.votesFail; return false; }
     IOLockLock(lock);
 
-    const QcomRscLayout layout = qcom_rsc_layout(rd32(gDdr.rscVa, 0u));
+    const QcomRscLayout &layout = gDdr.layout;
     const uint32_t bit = 1u << kOwnedTcs;
     const uint32_t own = kRscTcs + kOwnedTcs * layout.tcs_stride;
     QcomRpmhWrite ops[32];
@@ -341,19 +347,20 @@ bool sendCpuDdrVote(unsigned level) {
         IOLockUnlock(lock);
         return false;
     }
-    for (unsigned i = 0; i < n; ++i) wr32(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
+    for (unsigned i = 0; i + 1u < n; ++i) wr32Relaxed(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
+    wr32(gDdr.rscVa, kRscTcs + ops[n - 1u].offset, ops[n - 1u].value);
     bool done = false;
-    for (unsigned i = 0; i < 3000u; ++i) {
+    for (unsigned i = 0; i < 3020u; ++i) {
         if ((rd32(gDdr.rscVa, kRscTcs + layout.irq_status) & bit) &&
             rd32(gDdr.rscVa, own + layout.status) == 1u) {
             done = true;
             break;
         }
-        IODelay(10);
+        IODelay(i < 25u ? 2u : 10u);
     }
-    wr32(gDdr.rscVa, own + layout.control, 1u << 16);
+    wr32Relaxed(gDdr.rscVa, own + layout.control, 1u << 16);
     n = qcom_rpmh_finish(&layout, kOwnedTcs, ops, 32u);
-    for (unsigned i = 0; i < n; ++i) wr32(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
+    for (unsigned i = 0; i < n; ++i) wr32Relaxed(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
     wr32(gDdr.rscVa, own + layout.wait_for_cmpl, 0u);
     // Always clear our TCS IRQ enable bit after polling finishes so we never
     // leave TCS 2 armed on the shared APPS RSC GIC SPI 5 line.
@@ -421,14 +428,13 @@ void buildLevels(Window &w, Levels &l, bool filterTurbo) {
 void setDomainLevel(unsigned d, unsigned at) {
     Window &w = gDomain[d];
     const uint32_t level = gLevels[d].index[at];
-    wr32(w.va, kRegPerfState, level);
-    const uint32_t dcvs = rd32(w.va, kRegDcvsCtrl);
-    w.dcvsCtrl = dcvs;
-    if (dcvs & 1) {
+    wr32Relaxed(w.va, kRegPerfState, level);
+    if (w.dcvsCtrl & 1) {
         for (unsigned c = 1; c < kDomainHwSlots[d]; ++c) {
-            wr32(w.va, kRegPerfState + c * 4, level);
+            wr32Relaxed(w.va, kRegPerfState + c * 4, level);
         }
     }
+    __asm__ volatile("dsb sy" ::: "memory");
     w.voted = static_cast<int>(level);
     w.votedKHz = gLevels[d].khz[at];
 }
@@ -485,6 +491,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t frameAbs = 0, frameEnd = 0, interactionAbs = 0, highFpsEnd = 0;
     int mode = -1;
     TbPower::SubmitWindow submitWindow = {};
+    TbPower::FrameStartup startup = {};
     nanoseconds_to_absolutetime(static_cast<uint64_t>(gFrameMs) * 1000000ull, &frameAbs);
     uint32_t submits = 0, retired = 0;
     native_adreno_fences(&submits, &retired);
@@ -522,7 +529,7 @@ void governorThread(void *, wait_result_t) {
         // Sample inside a 144 Hz frame during interaction. Leave static screens
         // on the normal cadence and use the slow tier only with the panel dark.
         const bool quietPanel = deepIdle && !fastPoll && tb710fu_backlight_is_off();
-        tb710fu_governor_wait(quietPanel ? 64u : (fastPoll ? 6u : policy.idleCpuMs), lastT);
+        tb710fu_governor_wait(quietPanel ? 250u : (fastPoll ? 6u : policy.idleCpuMs), lastT);
         const bool screenOff = tb710fu_backlight_is_off();
         const uint64_t t = mach_absolute_time();
         const uint64_t dt = t - lastT;
@@ -559,7 +566,10 @@ void governorThread(void *, wait_result_t) {
         }
         const uint64_t lastTouch = tb710fu_touch_last_mach();
         const bool touchBoost = !screenOff && (lastTouch != 0 && t >= lastTouch && (t - lastTouch) < interactionAbs);
-        const bool highFps = (t < highFpsEnd) || touchBoost;
+        const bool interacting = (t < highFpsEnd) || touchBoost;
+        const bool warming = startup.update(mode, !screenOff, interacting, ns);
+        const auto &framePolicy = warming ? TbPower::policies[TbPower::Performance] : policy;
+        const bool highFps = interacting || warming;
         const bool framing = (t < frameEnd) || highFps;
         if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
 
@@ -587,12 +597,12 @@ void governorThread(void *, wait_result_t) {
         };
         const uint32_t *thermalCapKHz = (gpuTemp >= 920) ? kHotCapKHz
                                                          : ((gpuTemp >= 880) ? kWarmCapKHz : nullptr);
-        const unsigned downHold = fastPoll ? 7u : 3u;
+        const unsigned downHold = (mode == TbPower::Performance && fastPoll) ? 12u : (fastPoll ? 7u : 3u);
         IOLockLock(gLock);
         for (unsigned d = 0; d < kDomains; ++d) {
             gCurBusyPm[d] = static_cast<uint32_t>(busy[d]);
             Window &w = gDomain[d];
-            if (!w.va || !(rd32(w.va, kRegEnable) & 1)) continue;
+            if (!w.va || (!ready[d] && !(rd32(w.va, kRegEnable) & 1))) continue;
             Levels &l = gLevels[d];
             if (!ready[d]) {
                 if (!w.usableRows) {
@@ -611,7 +621,7 @@ void governorThread(void *, wait_result_t) {
             mhzNs[d] += static_cast<uint64_t>(l.khz[cur[d]] / 1000u) * ns;
             busyNs[d] += busy[d] * ns;
             unsigned want = l.count - 1;
-            const uint64_t topBusy = highFps ? 650u : 720u;
+            const uint64_t topBusy = (mode == TbPower::Performance && highFps) ? 580u : (highFps ? 650u : 720u);
             if (busy[d] < topBusy) {
                 const uint64_t utilMul = highFps ? 145u : 135u;
                 const uint64_t need = static_cast<uint64_t>(l.khz[cur[d]]) * busy[d] * utilMul / 100000;
@@ -619,7 +629,7 @@ void governorThread(void *, wait_result_t) {
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
             if (highFps) {
-                while (want + 1 < l.count && l.khz[want] < policy.cpuFloorKHz[d]) {
+                while (want + 1 < l.count && l.khz[want] < framePolicy.cpuFloorKHz[d]) {
                     ++want;
                 }
             } else if (framing && busy[d] >= 40) {
@@ -686,7 +696,7 @@ void governorThread(void *, wait_result_t) {
 
         fastPoll = highFps || framing || maxPBusy >= 350;
 
-        if (gL3.va && (rd32(gL3.va, kRegEnable) & 1)) {
+        if (gL3.va && (l3Ready || (rd32(gL3.va, kRegEnable) & 1))) {
             if (!l3Ready) {
                 if (!gL3.usableRows) buildLevels(gL3, gL3Levels, false);
                 if (gL3Levels.count) {
@@ -707,7 +717,7 @@ void governorThread(void *, wait_result_t) {
                 if (maxPBusy < 650) {
                     wantL3 = static_cast<unsigned>(maxPBusy * (gL3Levels.count - 1) / 650);
                     if (highFps) {
-                        while (wantL3 + 1 < gL3Levels.count && gL3Levels.khz[wantL3] < policy.l3FloorKHz) {
+                        while (wantL3 + 1 < gL3Levels.count && gL3Levels.khz[wantL3] < framePolicy.l3FloorKHz) {
                             ++wantL3;
                         }
                     } else if (framing) {
@@ -780,8 +790,9 @@ void governorThread(void *, wait_result_t) {
                     wantDdr = 2u;
                 }
                 if (highFps) {
-                    const unsigned floorDdr = mode == TbPower::Performance ? 6u :
-                                              (maxPBusy >= 120u ? kTopCeilDdr : 4u);
+                    const unsigned floorDdr = (mode == TbPower::Performance && maxPBusy >= 350u) ? 7u :
+                                              ((warming || mode == TbPower::Performance) ? 6u :
+                                               (maxPBusy >= 120u ? kTopCeilDdr : 4u));
                     if (wantDdr < floorDdr) wantDdr = floorDdr;
                 }
                 if (mode == TbPower::Saver && wantDdr > 6u) wantDdr = 6u;

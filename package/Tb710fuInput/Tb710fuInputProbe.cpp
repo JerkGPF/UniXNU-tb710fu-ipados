@@ -1721,7 +1721,7 @@ void touch_loop(void)
                 dtwDown = false;
                 dtwHaveFirst = false;
                 waitForLift = false;
-                IOSleep(100);
+                IOSleep(250);
                 continue;
             }
             struct tb710fu_nvt_point dtwPts[TB710FU_NVT_MAX_CONTACTS];
@@ -1789,7 +1789,7 @@ void touch_loop(void)
                     dtwHaveFirst = false;
                 }
             }
-            IOSleep(25);
+            IOSleep((dtwDown || dtwHaveFirst) ? 20 : 45);
             continue;
         }
         dtwDown = false;
