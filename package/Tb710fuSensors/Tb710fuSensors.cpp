@@ -887,10 +887,11 @@ extern "C" void tb710fu_sensors_start(void)
     gSens.rpcLink  = tb710fu_power_link_acquire(SSR_CHANNEL, 512u, 16u, &kRpcClient, nullptr);
     gSens.qrtrLink = tb710fu_power_link_acquire("IPCRTR", 1200u, 16u, &kQrtrClient, nullptr);
 
-    // Leave kernel-side auto-brightness disabled by default so macOS CoreBrightness
-    // (via AppleUSBALSService + System Settings -> Displays toggle) owns auto-brightness.
-    // Users can still opt into the kernel loop via sysctl kern.tb710fu_auto_brightness=1.
-    tb710fu_backlight_auto_enable(0);
+    // iPadOS 27's CoreBrightness does not consume the ALS HID events on this port (the
+    // Settings auto-brightness switch has no effect), so the kernel loop owns auto-brightness:
+    // STK6B9X ALS -> tb710fu_backlight_auto_lux/tick with the user's manual slider delta kept
+    // as a trim. sysctl kern.tb710fu_auto_brightness=0 turns it off.
+    tb710fu_backlight_auto_enable(1);
 
     thread_t t1 = nullptr, t2 = nullptr;
     if (kernel_thread_start(rpcWorker, nullptr, &t1) == KERN_SUCCESS) thread_deallocate(t1);

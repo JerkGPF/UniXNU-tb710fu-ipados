@@ -356,11 +356,16 @@ void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const 
 }
 // Time of the pixel copy into the scanout buffer (counter ticks): swaps completed, last/maximum/sum, for the banner.
 volatile uint64_t native_legacy_copy_n,native_legacy_copy_last,native_legacy_copy_max,native_legacy_copy_sum,native_legacy_copy_bytes_last,native_legacy_copy_bytes_sum;
-void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
+/* A frame reached the panel: after a compositor blank the backlight comes back on. Called from the CPU copy's
+ * timing hook and from the DPU direct-scanout path (dpu-scanout=2), which never copies. */
+extern "C" void native_legacy_panel_frame_observed(void) {
     const uint32_t wasBlanked = __atomic_exchange_n(&native_legacy_panel_blanked, 0u, __ATOMIC_ACQ_REL);
     if ((wasBlanked || (tb710fu_backlight_is_off && tb710fu_backlight_is_off())) && tb710fu_backlight_power) {
         (void)tb710fu_backlight_power(true);
     }
+}
+void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
+    native_legacy_panel_frame_observed();
     native_legacy_copy_bytes_last=bytes;native_legacy_copy_bytes_sum=native_legacy_copy_bytes_sum+bytes;
     native_legacy_copy_n=native_legacy_copy_n+1;native_legacy_copy_last=ticks;native_legacy_copy_sum=native_legacy_copy_sum+ticks;
     if(ticks>native_legacy_copy_max)native_legacy_copy_max=ticks;

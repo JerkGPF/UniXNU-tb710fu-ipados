@@ -24,7 +24,7 @@ typedef kern_return_t (*SetCFPropertyFn)(io_registry_entry_t, CFStringRef, CFTyp
 
 static BOOL (*originalInit)(id, SEL, long long);
 static id (*originalInitProxy)(id, SEL, id);
-static void (*originalPowerOn)(id, SEL);
+static void *originalPowerOn;
 static SetCFPropertyFn gSetCFProperty;
 static void *gProxy;
 static volatile io_service_t gMarkerService;
@@ -87,38 +87,6 @@ static void diag_format(const char *format, ...) {
     vsnprintf(line, sizeof line, format, args);
     va_end(args);
     diag_text(line);
-}
-
-static void dump_class_methods(const char *name) {
-    Class cls = objc_getClass(name);
-    if (!cls) {
-        diag_format("class %s missing", name);
-        return;
-    }
-    unsigned count = 0;
-    Method *methods = class_copyMethodList(cls, &count);
-    diag_format("class %s methods=%u", name, count);
-    char line[150];
-    const int prefix = snprintf(line, sizeof line, "%s:", name);
-    size_t length = prefix > 0 ? (size_t)prefix : 0;
-    if (length >= sizeof line) length = sizeof line - 1;
-    unsigned shown = 0;
-    for (unsigned i = 0; methods && i < count && shown < 96; ++i) {
-        const char *sel = sel_getName(method_getName(methods[i]));
-        const size_t need = strlen(sel) + 2;
-        if (length + need >= 130) {
-            diag_text(line);
-            const int reset = snprintf(line, sizeof line, "%s:", name);
-            length = reset > 0 ? (size_t)reset : 0;
-            if (length >= sizeof line) length = sizeof line - 1;
-        }
-        const int written = snprintf(line + length, sizeof line - length, " %s", sel);
-        if (written > 0) length += (size_t)written;
-        if (length >= sizeof line) length = sizeof line - 1;
-        ++shown;
-    }
-    if (shown) diag_text(line);
-    free(methods);
 }
 
 static int contains_nocase(const char *text, const char *needle) {
@@ -194,15 +162,15 @@ static void restore_display_power(int marker) {
     }
 }
 
-static void hook_power_on(id self, SEL command) {
-    (void)self;
-    (void)command;
+static long long hook_power_on(id self, SEL command) {
     set_marker(0x4001);
-    if (originalPowerOn) originalPowerOn(self, command);
+    long long result = 0;
+    if (originalPowerOn) result = ((long long (*)(id, SEL))originalPowerOn)(self, command);
     set_marker(0x4002);
+    return result;
 }
 
-static void hook_power_off(id self, SEL command) {
+static long long hook_power_off(id self, SEL command) {
     (void)self;
     (void)command;
     set_marker(0x4101);
@@ -211,6 +179,7 @@ static void hook_power_off(id self, SEL command) {
      * power-on notification reaches CoreBrightness after boot/lock. Calling the
      * original power-off drops its model to 0 and leaves the slider stuck there. */
     set_marker(0x4102);
+    return 0;
 }
 
 static id hook_init_proxy(id self, SEL command, id display) {
@@ -219,13 +188,76 @@ static id hook_init_proxy(id self, SEL command, id display) {
     return result;
 }
 
+/* CoreBrightness's display brightness entry points on iPadOS 27 (BCAppleBacklightBrtControl does not
+ * exist there). Each setter is logged (first 64 calls) and a zero request is dropped: the kernel
+ * blanks the panel itself through the compositor blank swap, and CoreBrightness's model dropping to
+ * 0 on a display-off request is what leaves the slider dead after wake. */
+static struct {void *original; SEL sel;} gBrightnessSlots[4];
+static int gBrightnessSlotCount;
+static int gBrightnessHookLogs;
+
+static void *brightness_original(SEL cmd) {
+    for (int i = 0; i < gBrightnessSlotCount; ++i) {
+        if (gBrightnessSlots[i].sel == cmd) return gBrightnessSlots[i].original;
+    }
+    return NULL;
+}
+
+static long long hook_brightness_float(id self, SEL cmd, float value) {
+    if (gBrightnessHookLogs < 64) { ++gBrightnessHookLogs; diag_format("Brt %s %.4f", sel_getName(cmd), value); }
+    if (value <= 0.0f) return 0;
+    void *original = brightness_original(cmd);
+    return original ? ((long long (*)(id, SEL, float))original)(self, cmd, value) : 0;
+}
+
+static long long hook_brightness_double(id self, SEL cmd, double value) {
+    if (gBrightnessHookLogs < 64) { ++gBrightnessHookLogs; diag_format("Brt %s %.4f", sel_getName(cmd), value); }
+    if (value <= 0.0) return 0;
+    void *original = brightness_original(cmd);
+    return original ? ((long long (*)(id, SEL, double))original)(self, cmd, value) : 0;
+}
+
+static long long hook_brightness_int(id self, SEL cmd, long long value) {
+    if (gBrightnessHookLogs < 64) { ++gBrightnessHookLogs; diag_format("Brt %s %lld", sel_getName(cmd), value); }
+    if (value <= 0) return 0;
+    void *original = brightness_original(cmd);
+    return original ? ((long long (*)(id, SEL, long long))original)(self, cmd, value) : 0;
+}
+
+static void swizzle_brightness_method(const char *className, const char *selector) {
+    Class cls = objc_getClass(className);
+    if (!cls) { diag_format("class %s missing", className); return; }
+    Method method = class_getInstanceMethod(cls, sel_registerName(selector));
+    if (!method) { diag_format("%s no %s", className, selector); return; }
+    if (method_getNumberOfArguments(method) != 3) {
+        diag_format("%s %s args=%u skip", className, selector, method_getNumberOfArguments(method));
+        return;
+    }
+    char type[8] = "";
+    method_getArgumentType(method, 2, type, sizeof type);
+    IMP hook = NULL;
+    if (type[0] == 'f') hook = (IMP)hook_brightness_float;
+    else if (type[0] == 'd') hook = (IMP)hook_brightness_double;
+    else if (strchr("qQlLiI", type[0])) hook = (IMP)hook_brightness_int;
+    if (!hook || gBrightnessSlotCount >= 4) {
+        diag_format("%s %s arg=%s skip", className, selector, type);
+        return;
+    }
+    void *original = (void *)method_setImplementation(method, hook);
+    if (!original) { diag_format("%s %s no original", className, selector); return; }
+    gBrightnessSlots[gBrightnessSlotCount].original = original;
+    gBrightnessSlots[gBrightnessSlotCount].sel = method_getName(method);
+    ++gBrightnessSlotCount;
+    diag_format("hooked %s %s %s", className, selector, type);
+}
+
 static int gProxySwizzle[3];
 static char gProxyTypes[3][48];
 
 static void swizzle_proxy(Class cls) {
     if (!cls) return;
     Method off = class_getInstanceMethod(cls, sel_registerName("brightnessNotificationPowerOff"));
-    if (off && method_getNumberOfArguments(off) == 2 && method_getTypeEncoding(off)[0] == 'v') {
+    if (off && method_getNumberOfArguments(off) == 2) {
         (void)method_setImplementation(off, (IMP)hook_power_off);
         gProxySwizzle[0] = 2;
     } else {
@@ -233,7 +265,7 @@ static void swizzle_proxy(Class cls) {
         if (off) snprintf(gProxyTypes[0], sizeof gProxyTypes[0], "%s", method_getTypeEncoding(off));
     }
     Method on = class_getInstanceMethod(cls, sel_registerName("brightnessNotificationPowerOn"));
-    if (on && method_getNumberOfArguments(on) == 2 && method_getTypeEncoding(on)[0] == 'v') {
+    if (on && method_getNumberOfArguments(on) == 2) {
         originalPowerOn = (void *)method_setImplementation(on, (IMP)hook_power_on);
         gProxySwizzle[1] = 2;
     } else {
@@ -269,24 +301,22 @@ static void *brightness_watch(void *unused) {
         }
         if (!service) return NULL;
         gMarkerService = service;
-        diag_format("proxy swizzle off=%d on=%d init=%d t=%s|%s|%s", gProxySwizzle[0], gProxySwizzle[1], gProxySwizzle[2],
-                    gProxyTypes[0], gProxyTypes[1], gProxyTypes[2]);
-        dump_class_methods("BCAppleBacklightBrtControl");
-        dump_class_methods("CBBrightnessProxyCA");
-        dump_class_methods("BrightnessSystemInternal");
-        dump_class_methods("CBDisplayModuleiOS");
-        dump_class_methods("CBDisplayContaineriOS");
-        dump_class_methods("CBBacklightNode");
+        diag_format("proxy swizzle off=%d on=%d init=%d t=%s|%s", gProxySwizzle[0], gProxySwizzle[1], gProxySwizzle[2],
+                    gProxyTypes[0], gProxyTypes[1]);
+        swizzle_brightness_method("CBDisplayContaineriOS", "setBrightnessTo:");
+        swizzle_brightness_method("CBDisplayModuleiOS", "handleDisplayBrightnessUpdate:");
         swizzle_backlight_control();
         long long last = read_nits(service);
         long long lastWake = read_number(service, CFSTR("tb710fu-wake-seq"));
+        if (lastWake < 0) lastWake = 0;
         if (last >= 0) set_marker(0x1000 | (int)(last == 0 ? 0 : 1));
         for (;;) {
             usleep(200000);
             const long long nits = read_nits(service);
             const long long wake = read_number(service, CFSTR("tb710fu-wake-seq"));
-            if (wake >= 0 && lastWake >= 0 && wake != lastWake) {
-                /* Kernel bumped the wake sequence after republishing the saved level. */
+            if (wake > 0 && wake != lastWake) {
+                /* Kernel bumped the wake sequence after republishing the saved level (the first wake
+                 * sets the property from 0 to 1, so a missing property counts as sequence zero). */
                 restore_display_power(0x5001);
                 usleep(1000000);
                 const long long after = read_nits(service);

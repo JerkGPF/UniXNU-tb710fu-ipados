@@ -350,9 +350,34 @@ def patch_display_retire_wedge():
     require(marker in text, 'display retire wedge patch did not apply')
     source.write_text(text)
 
+def patch_display_direct_panel_wake():
+    """Let DPU direct scanout restore the panel after a compositor blank.
+
+    The CPU-copy paths call native_legacy_copy_timing_observed(), which clears the blanked state and
+    powers the backlight on the first frame after a blank. The direct-scanout branch (dpu-scanout=2)
+    flips the DPU to the surface's own IOVA and never reaches the copy, so the backlight would stay
+    off after a display wake. Call the same panel-wake hook from the direct flip.
+    """
+    source = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+    text = source.read_text()
+    marker = 'TB710FU iPadOS 27: direct scanout restores the panel after a blank'
+    if marker in text:
+        return
+    decl = 'extern "C" bool native_legacy_pace_scanout(void);'
+    require(text.count(decl) == 1, 'display pace declaration missing')
+    text = text.replace(decl, decl + '\nextern "C" void native_legacy_panel_frame_observed(void);', 1)
+    anchor = '                flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;'
+    require(text.count(anchor) == 1, 'display direct flip anchor missing')
+    text = text.replace(anchor, anchor + '\n'
+        '                /* TB710FU iPadOS 27: direct scanout restores the panel after a blank. */\n'
+        '                native_legacy_panel_frame_observed();', 1)
+    require(marker in text, 'display direct panel wake patch did not apply')
+    source.write_text(text)
+
 if not MACOS:
     patch_display_fence_wait()
     patch_display_scanout_pacing()
+    patch_display_direct_panel_wake()
     if 'protectionBits' in abi['methods']:
         patch_display_protection_bits()
     patch_display_retire_wedge()
