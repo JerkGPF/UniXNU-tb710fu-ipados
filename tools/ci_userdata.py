@@ -33,10 +33,11 @@ BOARD = tomllib.loads((ROOT / "board.toml").read_text())
 DEFCONFIG = BOARD["kernel"]["defconfig"]
 CONFIG_NAME = DEFCONFIG.removesuffix("_defconfig")
 
-# TB710FU LUN0 GPT: the 8 GiB Android userdata stays at 5105064..7202215 and the
-# SHNGROOT root image lives in the 87.54 GiB unixnu partition 7202216..30150650.
-PARTITION_FIRST_LBA = 7202216
-PARTITION_LAST_LBA = 30150650
+# TB710FU LUN0 GPT (Plan B): Android partitions are gone; the SHNGROOT root image
+# lives in the 114.98 GiB unixnu partition 9608..30150618. The last 32 sectors
+# (30150619..30150650) hold vbmeta_system_a/b for the AVB chain, then the backup GPT.
+PARTITION_FIRST_LBA = 9608
+PARTITION_LAST_LBA = 30150618
 PARTITION_SECTOR = 4096
 # The iPadOS 27 (24A446) root image: OS 9,613,344,768 + SystemOS 6,016,729,088 +
 # alignment and SHNGROOT header = 15,631,122,432 bytes (boot log window sizes).

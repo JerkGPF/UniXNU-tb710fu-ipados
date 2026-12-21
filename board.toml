@@ -131,14 +131,14 @@ MEMORY_PROTECTION = "TRUE"
 SHIP_MODE = "FALSE"
 BUILDID_STRING = "tb710fu-clean-development"
 
-# [userdata] GPT geometry measured on this 128 GB unit in TWRP/9008
-# (4096-byte logical sectors). userdata is partition 14, the last one; the
-# table has no free sectors. These numbers are the CAPACITY ceiling
-# userdata.build checks, not the size of the produced image.
-#   start 5105064, end 30150650 -> 25045587 sectors * 4096 = 95.54 GiB
+# [userdata] GPT geometry of the unixnu partition after Plan B (128 GB unit,
+# 4096-byte logical sectors): 9608..30150618 -> 30141011 sectors * 4096 =
+# 114.98 GiB. The last 32 sectors (30150619..30150650) keep vbmeta_system_a/b
+# for the locked-ABL AVB chain, followed by the backup GPT. These numbers are
+# the CAPACITY ceiling userdata.build checks, not the size of the produced image.
 [userdata]
-first_lba = 5105064
-last_lba = 30150650
+first_lba = 9608
+last_lba = 30150618
 lba_bytes = 4096
 
 # Hardware DTS used by scripts/unixnu/devicetree.py to build the payload ADT.

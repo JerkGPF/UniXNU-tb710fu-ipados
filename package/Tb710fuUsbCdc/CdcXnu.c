@@ -192,6 +192,29 @@ static void cdc_log(const char *format, ...)
     tb710fu_cdc_log_tap_append(text, count);
 }
 
+/* Reports assembled in one buffer (sensors) exceed cdc_log's 192-byte staging line and
+ * were cut off mid-line; emit them in <=180 byte pieces, keeping the report's newlines. */
+static void cdc_log_text(const char *text)
+{
+    if (!text) return;
+    char line[192];
+    size_t length = 0;
+    for (const char *at = text;; ++at) {
+        const char c = *at;
+        if (c == '\0' || c == '\n' || length >= 180u) {
+            if (length > 0 || c == '\n') {
+                if (c == '\n' && length < sizeof(line) - 1u) line[length++] = '\n';
+                line[length] = '\0';
+                cdc_log("%s", line);
+            }
+            length = 0;
+            if (c == '\0') return;
+            if (c == '\n') continue;
+        }
+        if (length < sizeof(line) - 1u) line[length++] = c;
+    }
+}
+
 static void cdc_mark(const char *stage)
 {
     gStage = stage;
@@ -1040,7 +1063,7 @@ static void cdc_exec_pending_cmd(void)
             static char text[1024];
             text[0] = '\0';
             (void)tb710fu_sensors_report(text, sizeof(text));
-            cdc_log("%s", text);
+            cdc_log_text(text);
         } else cdc_log("TB710FU SHELL: sensors unavailable\n");
         return;
     } else if (cmd >= 7u && cmd <= 10u) {

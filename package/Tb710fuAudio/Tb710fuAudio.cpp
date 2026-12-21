@@ -1339,6 +1339,9 @@ bool Tb710fuAudioDevice::setup()
         ? "speaker TDM secondary; diagnostic TX3 capture graph"
         : "speaker TDM secondary");
     if (format) { setProperty("tb710fu-audio-format", format); format->release(); }
+    // audiomxd loads our CoreAudio HAL plugin and opens Tb710fuAudioUserClient; the AMFI
+    // iokit_check_open policy otherwise denies that connection (failed MACF in audiomxd).
+    setProperty("NativeSandboxGrantProcess", "audiomxd,coreaudiod,mediaserverd");
     tb710fu_audio_note("stage %u up\n", stage);
     return true;
 }

@@ -22,6 +22,7 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSymbol.h>
+#include <libkern/c++/OSString.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
@@ -52,6 +53,25 @@ uint32_t gLastGoal;
 uint32_t gLastPublished;
 uint32_t gStarted;
 uint32_t gWakeSeq;
+unsigned gKeyLogs;
+unsigned gDiagLogs;
+
+// Diagnostic dump of one unknown-key setProperties call: CoreBrightness sends slider keys
+// (DisplayBrightnessSliderPosition and a second key) when its brightness model is dark.
+bool logKeyValue(void *, const OSSymbol *key, OSObject *object)
+{
+    const char *name = key ? key->getCStringNoCopy() : "?";
+    if (OSNumber *number = OSDynamicCast(OSNumber, object)) {
+        const unsigned long long value = number->unsigned64BitValue();
+        printf("TB710FU BacklightSvc:   key %s num=%llu raw=0x%llx\n", name, value, value);
+    } else if (OSData *data = OSDynamicCast(OSData, object)) {
+        printf("TB710FU BacklightSvc:   key %s data len=%u\n", name, (unsigned)data->getLength());
+    } else {
+        const OSMetaClass *meta = object ? object->getMetaClass() : nullptr;
+        printf("TB710FU BacklightSvc:   key %s class=%s\n", name, meta ? meta->getClassName() : "null");
+    }
+    return true;
+}
 }
 
 class Tb710fuBacklightService;
@@ -185,6 +205,15 @@ public:
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
         if (!dictionary) return kIOReturnBadArgument;
+        // Diagnostic text channel for the backboardd hook (BacklightMode.m): bounded prints.
+        if (OSString *diag = OSDynamicCast(OSString, dictionary->getObject("tb710fu-diag"))) {
+            const char *text = diag->getCStringNoCopy();
+            if (text && gDiagLogs < 1024u) {
+                ++gDiagLogs;
+                printf("TB710FU BacklightDiag: %s\n", text);
+            }
+            return kIOReturnSuccess;
+        }
         ++gSetCalls;
         uint32_t goal = 0;
         int32_t raw = 0;
@@ -218,6 +247,12 @@ public:
                        slider ? (int)slider->unsigned32BitValue() : -1,
                        display ? (int)display->unsigned32BitValue() : -1,
                        cap ? (int)cap->unsigned32BitValue() : -1);
+            }
+            if (gKeyLogs < 64u) {
+                ++gKeyLogs;
+                printf("TB710FU BacklightSvc: keys#%u count=%u set#%u\n",
+                       gKeyLogs, (unsigned)dictionary->getCount(), gSetCalls);
+                dictionary->iterateObjects(this, logKeyValue);
             }
             return kIOReturnSuccess;
         }
@@ -355,7 +390,8 @@ extern "C" void tb710fu_backlight_service_sync(void)
 extern "C" void tb710fu_backlight_service_report(void)
 {
     printf("TB710FU BacklightSvc: setCalls=%u nitsCalls=%u zeroCalls=%u lastRaw=0x%x lastGoal=%u "
-           "pubCalls=%u lastPub=%u pubFail=%u logged=%u/%u\n",
+           "pubCalls=%u lastPub=%u pubFail=%u logged=%u/%u k=%u d=%u\n",
            gSetCalls, gNitsCalls, gZeroCalls, (unsigned)gLastRaw, gLastGoal,
-           gPublishCalls, gLastPublished, gPublishFail, gRequests, gPublished);
+           gPublishCalls, gLastPublished, gPublishFail, gRequests, gPublished,
+           gKeyLogs, gDiagLogs);
 }
