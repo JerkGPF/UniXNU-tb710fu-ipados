@@ -33,11 +33,11 @@ static const char policy_tail[] = "</dict></plist>\n";
  * frees CPU during boot (faster Apple logo -> SpringBoard), cuts locked power and lets
  * powerd reach idle sleep. com.apple.cameracaptured stays in the boot-arg disable-jobs. */
 static const char lite_jobs[] =
-    "com.apple.identityservicesd,com.apple.locationd,com.apple.CommCenter,"
+    "com.apple.locationd,com.apple.CommCenter,"
     "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
-    "com.apple.findmy.findmybeaconingd,com.apple.financed,com.apple.softwareupdateservicesd,"
-    "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.amsengagementd,com.apple.adid,com.apple.eyereliefd,"
-    "com.apple.fairplayd.A2,com.apple.filesystems.fskitd,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
+    "com.apple.findmy.findmybeaconingd,com.apple.softwareupdateservicesd,"
+    "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.adid,com.apple.eyereliefd,"
+    "com.apple.fairplayd.A2,com.apple.filesystems.fskitd,com.apple.mobile.obliteration,com.apple.coreduetd,"
     "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
     "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
     "com.apple.aonsensed,com.apple.ReportMemoryException";

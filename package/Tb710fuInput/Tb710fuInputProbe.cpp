@@ -2614,6 +2614,66 @@ void keys_loop(void)
     thread_terminate(current_thread());
 }
 
+/* Restore the wall clock once from the PMK8550 RTC (SID 0 / PPID 0x061, control
+ * 0x46, counter 0x48 four bytes, SDAM2 offset cell 0xbc) using the same
+ * carry-safe counter read as rtc-pm8xxx. The kernel previously had no RTC, so
+ * timestamps and the Settings date page depended on whatever timed had guessed.
+ * Reads only; the offset cell is used only when both reads agree and the sum is
+ * a plausible 2023..2106 epoch, otherwise the free-running counter alone must
+ * already be plausible or the clock is left untouched. */
+static void rtc_restore_system_time(void)
+{
+    int rtc_apid = -1;
+    if (tb710fu_spmi_find_apid(&gSpmi, 0x061u, &rtc_apid) != 0 || rtc_apid < 0) {
+        TB710FU_LOG("rtc: PMK8550 RTC apid not found\n");
+        return;
+    }
+    uint8_t control = 0u;
+    if (tb710fu_spmi_read8(&gSpmi, rtc_apid, 0x46u, &control) != 0 || (control & 0x80u) == 0u) {
+        TB710FU_LOG("rtc: not running (ctrl=0x%02x)\n", control);
+        return;
+    }
+    uint32_t counter = 0u;
+    bool stable = false;
+    for (unsigned attempt = 0u; attempt < 4u && !stable; ++attempt) {
+        uint32_t value = 0u, lsb = 0u;
+        if (tb710fu_spmi_read_bytes(&gSpmi, rtc_apid, 0x48u, 4u, &value) != 0 ||
+            tb710fu_spmi_read_bytes(&gSpmi, rtc_apid, 0x48u, 1u, &lsb) != 0)
+            break;
+        if ((lsb & 0xffu) >= (value & 0xffu)) {
+            counter = value;
+            stable = true;
+        }
+    }
+    if (!stable) {
+        TB710FU_LOG("rtc: counter read unstable\n");
+        return;
+    }
+    uint32_t offset = 0u;
+    int sdam_apid = -1;
+    if (tb710fu_spmi_find_apid(&gSpmi, 0x071u, &sdam_apid) == 0 && sdam_apid >= 0) {
+        uint32_t first = 0u, second = 0u;
+        if (tb710fu_spmi_read_bytes(&gSpmi, sdam_apid, 0xbcu, 4u, &first) == 0 &&
+            tb710fu_spmi_read_bytes(&gSpmi, sdam_apid, 0xbcu, 4u, &second) == 0 &&
+            first == second)
+            offset = first;
+    }
+    uint64_t seconds = (uint64_t)counter + (uint64_t)offset;
+    const uint64_t earliest = 1672531200ull; /* 2023-01-01 UTC */
+    if (seconds < earliest || seconds > 0xffffffffull) {
+        if (counter >= earliest) {
+            offset = 0u;
+            seconds = counter;
+        } else {
+            TB710FU_LOG("rtc: implausible counter=%u offset=%u\n", counter, offset);
+            return;
+        }
+    }
+    clock_set_calendar_microtime((clock_sec_t)seconds, 0u);
+    TB710FU_LOG("rtc: time restored counter=%u offset=%u epoch=%llu\n",
+                counter, offset, (unsigned long long)seconds);
+}
+
 void keys_start(void)
 {
     if (!map_region(TB710FU_SPMI_CORE_BASE, TB710FU_SPMI_CORE_BYTES, gSpmiCore) ||
@@ -2640,6 +2700,7 @@ void keys_start(void)
         }
     }
     TB710FU_LOG("keys: PON apid=%d PM8550-GPIO6 apid=%d\n", gKeys.pon_apid, gKeys.gpio_apid);
+    rtc_restore_system_time();
 
     /* Flip-cover Hall sensor: TLMM GPIO66 (ACTIVE_LOW | PULL_UP) */
     if (map_region(TB710FU_TLMM_BASE + (uint64_t)TB710FU_GPIO_COVER_HALL * TB710FU_TLMM_GPIO_STRIDE,

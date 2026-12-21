@@ -17,9 +17,11 @@
 #include <stdint.h>
 
 struct Tb710fuBtVscShim {
-    uint8_t txBuf[1056];
+    uint8_t txBuf[2048];
     size_t txHave;
     size_t txNeed;
+    size_t txStreamRemain;
+    bool txStreamChunk;
     bool txReady;
 
     uint8_t rxBuf[1024];
@@ -74,6 +76,8 @@ struct Tb710fuBtVscShim {
     void reset() {
         txHave = 0;
         txNeed = 0;
+        txStreamRemain = 0;
+        txStreamChunk = false;
         txReady = false;
         rxHead = 0;
         rxLen = 0;
@@ -107,11 +111,7 @@ struct Tb710fuBtVscShim {
                    plen > 2 ? params[2] : 0u, plen > 3 ? params[3] : 0u,
                    plen > 4 ? params[4] : 0u, plen > 5 ? params[5] : 0u);
         }
-        if (opcode == 0x0c03u) {
-            hasRandomAddress = false;
-        } else if (opcode == 0x2005u && plen == 6u) {
-            hasRandomAddress = true;
-        } else if (opcode == 0x200bu && plen == 7u) {
+        if (opcode == 0x200bu && plen == 7u) {
             const uint8_t origOat = params[5];
             if (!hasRandomAddress && (origOat == 0x01u || origOat == 0x03u)) {
                 params[5] = uint8_t(origOat & ~0x01u);
@@ -205,11 +205,12 @@ struct Tb710fuBtVscShim {
             const uint16_t origWin = uint16_t(params[2]) | (uint16_t(params[3]) << 8);
             /* macOS bluetoothd sets low-duty 0x0800/0x0012 (0.88%) and relies on Apple Broadcom
              * VSCs for fast Classic HID reconnect. On WCN7850 those VSCs are intercepted while LE
-             * scan competes on 2.4 GHz, so widen Page Scan to 160 ms / 22.5 ms (14% duty). */
+             * scan competes on 2.4 GHz, so widen Page Scan to 320 ms / 15 ms (~4.7% duty) with
+             * Interlaced Page Scan (0x0c47) to keep reconnect fast at ~3x lower idle RF power. */
             uint16_t newInt = origInt;
             uint16_t newWin = origWin;
-            if (newInt > 0x0100u) newInt = 0x0100u;
-            if (newWin < 0x0024u) newWin = 0x0024u;
+            if (newInt > 0x0200u) newInt = 0x0200u;
+            if (newWin < 0x0018u) newWin = 0x0018u;
             if (newWin > newInt) newWin = newInt;
             params[0] = uint8_t(newInt & 0xffu);
             params[1] = uint8_t((newInt >> 8) & 0xffu);
@@ -235,6 +236,13 @@ struct Tb710fuBtVscShim {
     void noteEvent(const uint8_t *ev, size_t len) {
         if (len < 4u) return;
         const uint8_t event = ev[1];
+        if (event == 0x0eu && len >= 7u && ev[6] == 0u) {
+            /* Only a successful LE Set Random Address (0x2005) completion establishes
+             * the scanner address; 0x2035 only changes an advertising set. */
+            const uint16_t op = uint16_t(ev[4]) | (uint16_t(ev[5]) << 8);
+            if (op == 0x2005u) hasRandomAddress = true;
+            if (op == 0x0c03u) hasRandomAddress = false;
+        }
         if ((event == 0x05u || event == 0x07u || event == 0x09u || event == 0x0au ||
              event == 0x0bu || event == 0x0cu || event == 0x0du || event == 0x16u ||
              event == 0x22u || event == 0x2bu || event == 0x2cu || event == 0x2fu ||
@@ -552,6 +560,19 @@ struct Tb710fuBtVscShim {
 
     int pullFrame(uint32_t (*take)(uint8_t *, uint32_t)) {
         if (txReady) return 1;
+        /* A short TTY read can leave the first chunk partially assembled. Do not
+         * overwrite it with continuation bytes. */
+        if (txStreamRemain > 0 && txHave == 0) {
+            const size_t want = txStreamRemain < sizeof(txBuf) ? txStreamRemain : sizeof(txBuf);
+            const size_t got = take(txBuf, uint32_t(want));
+            if (!got) return 0;
+            txHave = got;
+            txNeed = got;
+            txStreamRemain -= got;
+            txStreamChunk = true;
+            txReady = true;
+            return 1;
+        }
         for (unsigned iter = 0; iter < 4; ++iter) {
             if (txHave == 0) {
                 uint8_t type = 0;
@@ -561,12 +582,14 @@ struct Tb710fuBtVscShim {
                     txBuf[0] = type;
                     txHave = 1;
                     txNeed = 1;
+                    txStreamChunk = false;
                     txReady = true;
                     return 1;
                 }
                 txBuf[0] = type;
                 txHave = 1;
                 txNeed = hdr;
+                txStreamChunk = false;
             }
             const size_t hdr = headerSize(txBuf[0]);
             if (txHave < hdr) {
@@ -574,9 +597,15 @@ struct Tb710fuBtVscShim {
                 txHave += got;
                 if (txHave < hdr) return 0;
                 txNeed = frameTotal(txBuf);
-                if (!txNeed || txNeed > sizeof(txBuf)) {
+                if (!txNeed) {
                     txReady = true;
                     return 1;
+                }
+                if (txNeed > sizeof(txBuf)) {
+                    /* Stream oversized ACL/ISO frames in bounded chunks so the H4 framing stays
+                     * synchronized instead of leaving payload bytes to be parsed as headers. */
+                    txStreamRemain = txNeed - sizeof(txBuf);
+                    txNeed = sizeof(txBuf);
                 }
             }
             if (txHave < txNeed) {
@@ -584,7 +613,7 @@ struct Tb710fuBtVscShim {
                 txHave += got;
                 if (txHave < txNeed) return 0;
             }
-            if (txBuf[0] == 0x01 && txNeed >= 4) {
+            if (txStreamRemain == 0 && txBuf[0] == 0x01 && txNeed >= 4) {
                 const uint16_t opcode = uint16_t(txBuf[1]) | (uint16_t(txBuf[2]) << 8);
                 if ((opcode >> 10) == 0x3fu || opcode == 0x0c5au || opcode == 0x0c5bu) {
                     // Real and synthesized events share a stream. Finish any partial real frame first.
@@ -607,6 +636,7 @@ struct Tb710fuBtVscShim {
     void consumeForwarded() {
         txHave = 0;
         txNeed = 0;
+        txStreamChunk = false;
         txReady = false;
     }
 };

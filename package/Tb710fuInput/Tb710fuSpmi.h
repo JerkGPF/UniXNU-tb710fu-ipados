@@ -60,4 +60,10 @@ int tb710fu_spmi_find_apid(const struct tb710fu_spmi *spmi, uint32_t ppid, int *
  * error, 4 invalid arguments. `*value` is preserved on failure. */
 int tb710fu_spmi_read8(const struct tb710fu_spmi *spmi, int apid, uint8_t reg, uint8_t *value);
 
+/* Read 1..4 consecutive register bytes (little-endian) through one observer
+ * EXT_READL command. Same result codes as tb710fu_spmi_read8; `*value` is
+ * preserved on failure. */
+int tb710fu_spmi_read_bytes(const struct tb710fu_spmi *spmi, int apid, uint8_t reg,
+                            unsigned bytes, uint32_t *value);
+
 #endif /* TB710FU_SPMI_H */

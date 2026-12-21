@@ -1118,11 +1118,28 @@ void btWorker(void *, wait_result_t)
         }
     }
 
+    static uint64_t gBtIdleEvent = 0;
+    auto btIdleWait = [](uint64_t ticket, uint32_t ms) {
+        if (!ms) return;
+        const wait_result_t asserted =
+            assert_wait_timeout((event_t)&gBtIdleEvent, THREAD_UNINT, ms, kMillisecondScale);
+        if (asserted != THREAD_WAITING) return;
+        if (__atomic_load_n(&gBtIdleEvent, __ATOMIC_ACQUIRE) != ticket) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            return;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    };
     static const struct qbt_transport_ops kTtyOps = {
         nullptr,
-        [](void *) {},
+        [](void *) {
+            __atomic_fetch_add(&gBtIdleEvent, 1ull, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)&gBtIdleEvent);
+        },
         [](void *, bool on) -> int {
             qbt_transport_power_result(on, 0, gBuildLabel, gGeni.baud);
+            __atomic_fetch_add(&gBtIdleEvent, 1ull, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)&gBtIdleEvent);
             return 0;
         }
     };
@@ -1291,13 +1308,11 @@ void btWorker(void *, wait_result_t)
      * 100 ms or more at zero latency cost. It is not done here because it changes who may touch this
      * loop's state (a second thread waking a sleeping worker) and cannot be validated without the
      * hardware; see scratch/reports/bt-idle.md. */
-    static constexpr uint32_t kIdleFastTicks    = 40u;   /* < this many ticks: 1 ms */
-    static constexpr uint32_t kIdleSlowTicks    = 400u;  /* >= this many ticks: 20 ms */
-    static constexpr uint32_t kIdleFastSleepMs  = 1u;
-    static constexpr uint32_t kIdleMidSleepMs   = 4u;    /* unchanged from the old steady state */
-    static constexpr uint32_t kIdleSlowSleepMs  = 20u;
     uint32_t idleTicks = 0;
     for (;;) {
+        /* Sample before inspecting queues: a tty write/close or power event during the
+         * poll increments gBtIdleEvent, so the wait below cannot miss the wakeup. */
+        const uint64_t ticket = __atomic_load_n(&gBtIdleEvent, __ATOMIC_ACQUIRE);
         bool busy = false;
         const bool active = qbt_transport_active();
         if (active != wasActive) {
@@ -1326,7 +1341,7 @@ void btWorker(void *, wait_result_t)
                 if (action == 1) {
                     if (!ibsEnsureAwake()) break;
                     const int wrc = tb_bt_geni_write(&gGeni, gVscShim.txBuf, (uint32_t)gVscShim.txHave);
-                    if (gVscShim.txBuf[0] == 0x01 && gVscShim.txHave >= 4) {
+                    if (!gVscShim.txStreamChunk && gVscShim.txBuf[0] == 0x01 && gVscShim.txHave >= 4) {
                         const uint16_t op = uint16_t(gVscShim.txBuf[1]) | (uint16_t(gVscShim.txBuf[2]) << 8);
                         if (Tb710fuBtVscShim::isConnectionCommand(op))
                             btprintf("hci connect opcode=0x%04x uart_result=%d\n", op, wrc);
@@ -1350,7 +1365,7 @@ void btWorker(void *, wait_result_t)
         if (busy) {
             idleTicks = 0;
         } else {
-            ++idleTicks;
+            if (idleTicks < 400u) ++idleTicks;
             /* bluetoothd keeps /dev/cu.BLTH open for the whole uptime, so the end-of-session summary
              * never fires on its own. Repeat it on a slow timer instead: the first line after boot is
              * the one that says whether a reconnect was attempted at all. */
@@ -1358,12 +1373,11 @@ void btWorker(void *, wait_result_t)
                 summaryDueNs = nowNs() + 60000000000ull; /* 60 s */
                 gVscShim.printSummary();
             }
-            /* Graded idle sleep; see the tier table above. busy resets idleTicks, so the first idle
-             * iteration after any traffic still sleeps 1 ms and latency is unchanged there. */
-            const uint32_t sleepMs = idleTicks < kIdleFastTicks ? kIdleFastSleepMs
-                                   : idleTicks < kIdleSlowTicks ? kIdleMidSleepMs
-                                                                : kIdleSlowSleepMs;
-            IOSleep(sleepMs);
+            /* TTY events wake us, but GENI RX has no interrupt. Bound quiet-link input
+             * latency while keeping the closed port on its low-power tier. */
+            const uint32_t sleepMs = !active ? 100u : idleTicks < 40u ? 1u :
+                                      idleTicks < 400u ? 4u : 16u;
+            btIdleWait(ticket, sleepMs);
         }
     }
 }
