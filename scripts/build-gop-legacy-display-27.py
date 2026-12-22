@@ -1045,9 +1045,9 @@ extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
 ''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
-# The keystore state service (AppleKeyStoreState) and its probe, unchanged from iPadOS 17.
+# The keystore state service (AppleKeyStoreState, with the software keybag) and its probe.
 keystore_source = ROOT / 'kits/tb710fu/KeyStoreProbe.cpp'
-compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o')
+compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o', ('-I', str(ROOT / 'drivers/AppleKeyStoreState')))
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeKeyStoreEvents'], text=True), end='')
 keyevents = ROOT / 'build/apple-key-store-state'
 keyevents_late = keyevents / 'NativeKeyStoreEvents.late.o'
@@ -1143,6 +1143,12 @@ candidate_sources = [
     ROOT / 'scripts' / ABI_PATH.name,
     keystore_source,
     ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+    ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreKeybagFile.h',
+    ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreIdentityFile.h',
+    ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreKeybag.h',
+    ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreCrypto.h',
+    ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreRefKey.h',
+    ROOT / 'drivers/AppleKeyStoreState/NativeKeyStorePasscodePolicy.h',
     ROOT / 'kits/tb710fu/NetworkStackProbe.cpp',
 ]
 if not MACOS:

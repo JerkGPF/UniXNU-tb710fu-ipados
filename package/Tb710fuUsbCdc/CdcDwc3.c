@@ -605,8 +605,10 @@ static int control_complete(struct tb710fu_dwc3 *d, unsigned ep, unsigned bytes,
         d->phase = TB710FU_DWC3_WAIT_STATUS3;
         return 1;
     }
-    if (d->phase != TB710FU_DWC3_STATUS_PHASE || bytes != 0 || trb_status != 0)
+    if (d->phase != TB710FU_DWC3_STATUS_PHASE || bytes != 0 || trb_status != 0) {
+        if (!d->busy[0] && !d->busy[1]) return stall_setup(d);
         return fail(d, "invalid control STATUS completion");
+    }
     if (d->pending_configuration_valid) {
         d->configured = d->pending_configuration;
         write_reg(d, DALEPENA, d->configured ? ENABLED_ENDPOINTS : 3u);

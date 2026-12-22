@@ -59,7 +59,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: UniXNU/NativeMetal
-          ref: db624fa171b0a414a6fd400b20a479749941d123
+          ref: 7b8620c
           path: NativeMetal
           persist-credentials: false
 

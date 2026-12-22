@@ -114,6 +114,9 @@ public:
     bool start(IOService *provider) override {
         if (!IOService::start(provider)) return false;
         setProperty("IOUserClientClass", "AppleVideoToolboxParavirtualizationUserClient");
+        /* The sandbox profiles never name this class: without the grant every VideoToolbox
+         * client (Preferences, VTDecoderXPCService, mediaserverd, apps) was refused by MACF. */
+        setProperty("NativeSandboxGrantProcess", "*");
         // Synchronously: a process that writes kern.vt_paravirt finds the service as soon as the write returns.
         registerService(kIOServiceSynchronous);
         return true;

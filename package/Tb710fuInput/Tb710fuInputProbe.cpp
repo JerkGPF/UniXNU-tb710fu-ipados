@@ -1718,6 +1718,22 @@ void touch_loop(void)
                 touch_submit(nullptr, 0);
             }
             lastContact = 0;
+            if (__atomic_load_n(&gSleepTransition, __ATOMIC_ACQUIRE) != 0u) {
+                /* Hand the GENI bus to the ArmCpu standby tick, which polls NT36532
+                 * for double-tap while the platform is parked. */
+                dtwDown = false;
+                dtwHaveFirst = false;
+                waitForLift = false;
+                __atomic_store_n(&gTouchParked, 1u, __ATOMIC_RELEASE);
+                while (__atomic_load_n(&gSleepTransition, __ATOMIC_ACQUIRE) != 0u && !gStop) {
+                    IOSleep(20);
+                }
+                __atomic_store_n(&gTouchParked, 0u, __ATOMIC_RELEASE);
+                dtwDown = false;
+                dtwHaveFirst = false;
+                waitForLift = true;
+                continue;
+            }
             if (!__atomic_load_n(&gDtwEnabled, __ATOMIC_RELAXED) ||
                 tb710fu_cover_is_closed() == 1) {
                 dtwDown = false;
@@ -2195,6 +2211,10 @@ Tb710fuWakeFilter gWakeFilter;
 uint32_t gKeyResume;
 /* Set from kIOMessageSystemWillSleep until the sleep either completes (ArmCpu restore) or is cancelled. */
 volatile uint32_t gSleepTransition;
+/* Touch thread parks inside its display-off loop while PM owns the machine, so the
+ * standby tick can poll the touch controller itself for a double-tap wake. */
+volatile uint32_t gTouchParked;
+volatile uint32_t gWakeByTouch;
 uint32_t gWakeByPower;
 uint32_t gWakeByCover;
 bool gStandbyCoverClosed;
@@ -2205,6 +2225,7 @@ void prepareStandby()
     gWakeFilter = {};
     __atomic_store_n(&gWakeByPower, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gWakeByCover, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWakeByTouch, 0u, __ATOMIC_RELEASE);
     gStandbyCoverOpenCnt = 0u;
     gStandbyCoverClosed = (gCoverPin.va != 0u) &&
                           ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
@@ -2212,7 +2233,7 @@ void prepareStandby()
 
 int checkStandbyPower(uint32_t intid)
 {
-    if (intid != 27u) return 0; // ArmCpu virtual timer PPI
+    if (intid != 27u) return 0; // ArmCpu virtual timer PPI (20 ms ticks)
     if (gStandbyCoverClosed && gCoverPin.va != 0u) {
         if ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) != 0u) {
             if (++gStandbyCoverOpenCnt >= 2u) {
@@ -2221,6 +2242,69 @@ int checkStandbyPower(uint32_t intid)
             }
         } else {
             gStandbyCoverOpenCnt = 0u;
+        }
+    }
+    /* Double-tap wake while the platform is parked: the touch thread has handed the
+     * GENI controller over (gTouchParked), so poll NT36532 here on the same 20 ms
+     * cadence its own display-off gesture detector uses. Only busy waits inside. */
+    if (__atomic_load_n(&gTouchParked, __ATOMIC_ACQUIRE) != 0u &&
+        __atomic_load_n(&gDtwEnabled, __ATOMIC_RELAXED) != 0u &&
+        !gStandbyCoverClosed) {
+        static unsigned pollTick;
+        static bool sDown, sHaveFirst;
+        static uint64_t sDownTick, sFirstUpTick;
+        static uint16_t sDownX, sDownY, sFirstX, sFirstY;
+        const uint64_t tick = ++pollTick;
+        if (!sDown && !sHaveFirst && (tick & 1u) == 0u) {
+            /* idle: sample at 40 ms so a tap still lands on 2-3 ticks */
+        } else {
+            uint8_t report[TB710FU_NVT_POINT_REPORT_BYTES];
+            struct tb710fu_nvt_point pts[TB710FU_NVT_MAX_CONTACTS];
+            const int readRc = tb710fu_nvt_read(&gChip, gChip.event_buf, report, sizeof(report));
+            if (readRc != TB710FU_NVT_OK) {
+                if (!gUseGpioSpi) (void)tb710fu_geni_recover(&gGeni);
+                sDown = false; sHaveFirst = false;
+            } else {
+                const int count = tb710fu_nvt_decode_points(report, sizeof(report),
+                                                            TB710FU_PANEL_WIDTH, TB710FU_PANEL_HEIGHT,
+                                                            pts, TB710FU_NVT_MAX_CONTACTS);
+                if (count == 1) {
+                    if (!sDown) {
+                        sDown = true; sDownTick = tick;
+                        sDownX = pts[0].x; sDownY = pts[0].y;
+                    } else if (sDownTick != 0u) {
+                        const uint32_t dx = pts[0].x > sDownX ? (pts[0].x - sDownX) : (sDownX - pts[0].x);
+                        const uint32_t dy = pts[0].y > sDownY ? (pts[0].y - sDownY) : (sDownY - pts[0].y);
+                        if (dx > 160u || dy > 160u) sDownTick = 0u;
+                    }
+                } else if (count > 1) {
+                    sDown = false; sDownTick = 0u; sHaveFirst = false;
+                } else if (count == 0) {
+                    if (sDown) {
+                        sDown = false;
+                        /* 14 ticks ~= 280 ms held, 22 ticks ~= 440 ms between taps. */
+                        if (sDownTick != 0u && tick >= sDownTick && tick - sDownTick <= 14u) {
+                            bool second = false;
+                            if (sHaveFirst && tick >= sFirstUpTick && tick - sFirstUpTick <= 22u) {
+                                const uint32_t dx = sDownX > sFirstX ? (sDownX - sFirstX) : (sFirstX - sDownX);
+                                const uint32_t dy = sDownY > sFirstY ? (sDownY - sFirstY) : (sFirstY - sDownY);
+                                second = dx <= 240u && dy <= 240u;
+                            }
+                            if (second) {
+                                sHaveFirst = false;
+                                __atomic_store_n(&gWakeByTouch, 1u, __ATOMIC_RELEASE);
+                                return 1;
+                            }
+                            sHaveFirst = true;
+                            sFirstUpTick = tick; sFirstX = sDownX; sFirstY = sDownY;
+                        } else {
+                            sHaveFirst = false;
+                        }
+                    } else if (sHaveFirst && tick >= sFirstUpTick && tick - sFirstUpTick > 22u) {
+                        sHaveFirst = false;
+                    }
+                }
+            }
         }
     }
     uint8_t value = 0;
@@ -2246,20 +2330,28 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
     auto *root = ::IOService::getPMRootDomain();
     const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE);
     const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE);
+    const bool touch = __atomic_load_n(&gWakeByTouch, __ATOMIC_ACQUIRE);
     if (message == kIOMessageSystemWillSleep) {
         __atomic_store_n(&gSleepTransition, 1u, __ATOMIC_RELEASE);
         (void)tb710fu_backlight_power(false);
         if (tb710fu_cdc_sleep_suspend) tb710fu_cdc_sleep_suspend();
-        TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
+        /* Wait for the touch thread to park so the standby tick owns the GENI bus. */
+        if (__atomic_load_n(&gDtwEnabled, __ATOMIC_RELAXED) != 0u) {
+            for (unsigned i = 0; i < 50u && __atomic_load_n(&gTouchParked, __ATOMIC_ACQUIRE) == 0u; ++i)
+                IOSleep(2);
+        }
+        TB710FU_LOG("standby: system will sleep (entries=%u cover=%d touch_parked=%u)\n",
                     armcpu_sleep_stats.entries,
-                    (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));
+                    (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED),
+                    __atomic_load_n(&gTouchParked, __ATOMIC_ACQUIRE));
     } else if (message == kIOMessageSystemWillNotSleep) {
         __atomic_store_n(&gSleepTransition, 0u, __ATOMIC_RELEASE);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         TB710FU_LOG("standby: sleep cancelled\n");
     } else if (message == kIOMessageSystemWillPowerOn && root) {
         const char *why = cover ? "TB710FU hall cover"
-                                : (power ? "TB710FU power key" : "TB710FU standby wake");
+                                : (touch ? "TB710FU double tap"
+                                         : (power ? "TB710FU power key" : "TB710FU standby wake"));
         root->claimSystemWakeEvent(root, 1u, why);
     } else if (message == kIOMessageSystemHasPoweredOn) {
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
@@ -2268,16 +2360,21 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         uint64_t hz = 0;
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
         const uint64_t asleepMs = hz ? ((st.asleep_ticks * 1000ull) / hz) : 0ull;
-        TB710FU_LOG("resume entries=%u reason=%u intid=%u power=%u cover=%u ticks=%u asleep_ms=%llu spurious=%u masked=%u cpu_off_failures=%u\n",
+        TB710FU_LOG("resume entries=%u reason=%u intid=%u power=%u cover=%u touch=%u ticks=%u asleep_ms=%llu spurious=%u masked=%u cpu_off_failures=%u\n",
                     st.entries, st.last_reason, st.last_intid, power ? 1u : 0u, cover ? 1u : 0u,
+                    touch ? 1u : 0u,
                     st.ticks, (unsigned long long)asleepMs, st.spurious, st.masked,
                     st.cpu_off_failures);
         const bool coverClosedNow = (gCoverPin.va != 0u) &&
                                     ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
-        if ((power || cover || st.last_reason == ArmcpuWakeSource) && !coverClosedNow && root) {
-            root->requestUserActive(gKeysDevice, cover ? "HallCover" : "PowerButton");
+        if ((power || cover || touch || st.last_reason == ArmcpuWakeSource) && !coverClosedNow && root) {
+            root->requestUserActive(gKeysDevice, cover ? "HallCover" : (touch ? "DoubleTap" : "PowerButton"));
             __atomic_store_n(&gWakeHidHoldUntilNs, now_ns() + 160000000ull, __ATOMIC_RELEASE);
             __atomic_store_n(&gWakeRetryAtNs, now_ns() + 1500000000ull, __ATOMIC_RELEASE);
+            if (touch) {
+                /* Synthetic POWER tap so keys_loop runs the same display-off wake path. */
+                __atomic_store_n(&gWakeKeyHoldUntilNs, now_ns() + 200000000ull, __ATOMIC_RELEASE);
+            }
         }
     }
     return kIOReturnSuccess;

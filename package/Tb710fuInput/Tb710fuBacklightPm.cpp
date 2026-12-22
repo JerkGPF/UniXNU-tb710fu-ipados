@@ -464,7 +464,10 @@ static void record_manual_trim_locked(uint32_t level)
         return;
     }
     const uint64_t nowNs = auto_now_ns();
-    if (!auto_recent_touch(1500000000ull)) {
+    /* A finger that has just left the panel (tapping a Settings switch) must not make the
+     * CoreBrightness fade/restore writes that follow look like a slider drag. Only a touch
+     * that is still on the panel counts, and writes right after an auto publish are echoes. */
+    if (!auto_recent_touch(400000000ull)) {
         /* no finger on screen: CoreBrightness echo, never a manual trim */
         if (level) gAutoBootEchoLevel = level;
         return;
@@ -477,10 +480,10 @@ static void record_manual_trim_locked(uint32_t level)
     /* A republish lands back as a property change within a few hundred ms; never treat
      * that fast return as a finger on the slider. */
     if (gAutoLastPublishNs != 0u && nowNs >= gAutoLastPublishNs &&
-        nowNs - gAutoLastPublishNs < 200000000ull) return;
+        nowNs - gAutoLastPublishNs < 700000000ull) return;
     int32_t delta = (int32_t)level - (int32_t)gAutoBaseLevel;
-    if (delta < -2800) delta = -2800;
-    if (delta > 2800) delta = 2800;
+    if (delta < -2400) delta = -2400;
+    if (delta > 2400) delta = 2400;
     gAutoTrim = delta;
     gAutoGoalLevel = clamp_auto_level((int32_t)gAutoBaseLevel + gAutoTrim);
     gAutoBootEchoLevel = 0u;
@@ -488,7 +491,7 @@ static void record_manual_trim_locked(uint32_t level)
     gAutoLastPublishNs = nowNs;
     /* Pause ambient tracking only while the drag is in progress; a five-minute freeze
      * made every touch look like auto-brightness had stopped working. */
-    gAutoHoldUntilNs = nowNs + 1000000000ull;
+    gAutoHoldUntilNs = nowNs + 400000000ull;
     ++gAutoTrimUpdates;
 }
 
@@ -815,7 +818,7 @@ void apply_native_brightness(thread_call_param_t, thread_call_param_t)
          * the ALS loop; genuine slider drags arrive while the touch timestamp is recent. */
         bool staleEcho = false;
         if (gAutoEnabled && gAutoHasLux && gAutoGoalLevel &&
-            !auto_recent_touch(1500000000ull)) {
+            !auto_recent_touch(400000000ull)) {
             const int32_t target = (int32_t)level;
             const int32_t goal = (int32_t)gAutoGoalLevel;
             staleEcho = target < goal - 40 || target > goal + 40;
@@ -1014,7 +1017,9 @@ extern "C" void tb710fu_backlight_auto_lux(uint32_t milli_lux)
         /* sheng ALS model: brighten at alpha 1/4, dim gently at alpha 1/16 */
         gAutoEmaMlux += (milli_lux - gAutoEmaMlux + 3u) / 4u;
     } else if (milli_lux < gAutoEmaMlux) {
-        gAutoEmaMlux -= (gAutoEmaMlux - milli_lux + 15u) / 16u;
+        /* Dimming is slower than brightening, but 1/16 took too long to show any reaction
+         * when the light was covered; 1/8 settles within a few samples. */
+        gAutoEmaMlux -= (gAutoEmaMlux - milli_lux + 7u) / 8u;
     }
     gAutoHasLux = true;
     const uint64_t nowNs = auto_now_ns();
@@ -1025,18 +1030,18 @@ extern "C" void tb710fu_backlight_auto_lux(uint32_t milli_lux)
          * top of it, so a manual slider choice never freezes ambient tracking. */
         gAutoBaseLevel = base;
         const int32_t want = (int32_t)clamp_auto_level((int32_t)base + gAutoTrim);
-        /* Emission hysteresis from the sheng ALS controller: +15% / -20% (with a 64-level
-         * floor) before the goal moves, so sensor noise does not flap the panel. */
+        /* Emission hysteresis from the sheng ALS controller, tightened so ordinary ambient
+         * changes move the panel instead of waiting for a 15-20% swing. */
         bool emit = gAutoJumpNext || !gAutoGoalLevel;
         if (!emit && want > (int32_t)gAutoGoalLevel) {
             const uint32_t diff = (uint32_t)want - gAutoGoalLevel;
-            uint32_t thresh = (gAutoGoalLevel * 15u) / 100u;
-            if (thresh < 64u) thresh = 64u;
+            uint32_t thresh = (gAutoGoalLevel * 8u) / 100u;
+            if (thresh < 40u) thresh = 40u;
             emit = diff >= thresh;
         } else if (!emit && want < (int32_t)gAutoGoalLevel) {
             const uint32_t diff = gAutoGoalLevel - (uint32_t)want;
-            uint32_t thresh = (gAutoGoalLevel * 20u) / 100u;
-            if (thresh < 64u) thresh = 64u;
+            uint32_t thresh = (gAutoGoalLevel * 10u) / 100u;
+            if (thresh < 40u) thresh = 40u;
             emit = diff >= thresh;
         }
         if (emit) {
@@ -1049,7 +1054,7 @@ extern "C" void tb710fu_backlight_auto_lux(uint32_t milli_lux)
     /* Apply large ambient swings (flashlight, cover) immediately instead of waiting for the
      * ramp tick; the tick alone left the flashlight test looking unresponsive. */
     const uint32_t goalDiff = (gAutoGoalLevel > cur) ? (gAutoGoalLevel - cur) : (cur - gAutoGoalLevel);
-    const bool bigSwing = goalDiff >= 240u;
+    const bool bigSwing = goalDiff >= 120u;
     uint32_t applied = 0u;
     bool publish = false;
     if (gAutoEnabled && !hold && gAutoGoalLevel && (gAutoJumpNext || bigSwing) &&
@@ -1161,7 +1166,7 @@ extern "C" bool tb710fu_backlight_auto_override(uint32_t requested, uint32_t *ou
         const int32_t pub = (int32_t)gAutoLastPublishLevel;
         const bool nearGoal = req >= goal - 40 && req <= goal + 40;
         const bool nearPub = pub > 0 && req >= pub - 40 && req <= pub + 40;
-        if (nearGoal || nearPub || !auto_recent_touch(1500000000ull)) {
+        if (nearGoal || nearPub || !auto_recent_touch(400000000ull)) {
             override = true;
             level = gAutoGoalLevel;
         } else {

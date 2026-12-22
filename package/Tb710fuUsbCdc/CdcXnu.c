@@ -1949,12 +1949,12 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
         gDisplayProgress = gCdc.controller.events + gCdc.controller.setup_requests;
         unsigned previous = 0;
         int bus_seen = 0, setup_seen = 0, yield_marked = 0;
-        unsigned rounds = 0, beats = 0;
+        unsigned rounds = 0, beats = 0, recovery_attempts = 0;
         // Mask only link state (21:18) and speed (2:0), NOT SOFFN (16:3),
         // which ticks every 125 us and previously flooded the 64 KiB log ring.
         uint32_t last_dsts_link = cdc_read(gCdc.dwc, 0xc70c) & ((0xfu << 18) | 7u);
         uint64_t last_events = 0;
-        while (gCdc.controller.running && !gCdc.controller.failed) {
+        while (gCdc.controller.running) {
             if (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE) ||
                 __atomic_load_n(&gCdcSleepPause, __ATOMIC_ACQUIRE)) {
                 const int for_sleep = !__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE);
@@ -1973,6 +1973,11 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
                 }
                 while (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE) ||
                        __atomic_load_n(&gCdcSleepPause, __ATOMIC_ACQUIRE)) {
+                    if (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE) &&
+                        !__atomic_load_n(&gCdcHostPaused, __ATOMIC_ACQUIRE)) {
+                        __atomic_store_n(&gCdcHostPaused, 1u, __ATOMIC_RELEASE);
+                        thread_wakeup((event_t)&gCdcHostPaused);
+                    }
                     uint64_t dl;
                     clock_interval_to_deadline(50u, NSEC_PER_MSEC, &dl);
                     (void)assert_wait_deadline((event_t)&gCdcHostYield, THREAD_UNINT, dl);
@@ -1998,12 +2003,41 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
                 previous = rounds = beats = 0;
                 bus_seen = setup_seen = 0;
                 last_events = 0;
+                recovery_attempts = 0;
                 IOLog("TB710FU CDC: reclaimed (%s) reset=%u dsts=%08x\n",
                       for_sleep ? "wake" : "host",
                       (unsigned)gCdc.controller.reset_stage, cdc_read(gCdc.dwc, 0xc70c));
                 continue;
             }
             tb710fu_dwc3_poll(&gCdc.controller);
+            if (gCdc.controller.failed && recovery_attempts < 8u &&
+                !__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE)) {
+                ++recovery_attempts;
+                struct tb710fu_dwc3_ops saved_ops = gCdc.controller.ops;
+                IOLog("TB710FU CDC: recovering from failure '%s' (attempt %u/8, last=%08x)\n",
+                      gCdc.controller.failure ? gCdc.controller.failure : "unknown",
+                      recovery_attempts, gCdc.controller.last_event);
+                uint64_t dl;
+                clock_interval_to_deadline(100u, NSEC_PER_MSEC, &dl);
+                (void)assert_wait_deadline((event_t)&gSleepChannel, THREAD_UNINT, dl);
+                thread_block(THREAD_CONTINUE_NULL);
+                gCdc.controller.failed = 0;
+                gCdc.controller.running = 0;
+                gCdc.controller.yielded = 1;
+                cdc_write(gCdc.qscratch, 0x10,
+                          cdc_read(gCdc.qscratch, 0x10) | (1u << 20) | (1u << 28));
+                if (tb710fu_dwc3_start(&gCdc.controller, &saved_ops, (uint8_t *)gCdc.dma,
+                                       gReport.dma_physical, 0x1209, 0x0001, "TB710FUCDC001")) {
+                    previous = rounds = beats = 0;
+                    bus_seen = setup_seen = 0;
+                    last_events = 0;
+                    IOLog("TB710FU CDC: recovered reset=%u dsts=%08x\n",
+                          (unsigned)gCdc.controller.reset_stage, cdc_read(gCdc.dwc, 0xc70c));
+                    continue;
+                }
+                break;
+            }
+            if (gCdc.controller.configured) recovery_attempts = 0;
             if (gPendingCmd) cdc_exec_pending_cmd();
             /* Queues the display thread only when the host gate above allows it. */
             cdc_display_gate();

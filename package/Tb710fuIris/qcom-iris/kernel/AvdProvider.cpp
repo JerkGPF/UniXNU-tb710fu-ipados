@@ -73,6 +73,7 @@ bool Tb710fuIrisAVD::start(IOService *provider) {
     const bool ready = setProperty("IrisBackend", "TB710FU SM8650 Iris33") &&
                        setProperty("IrisParserABI", parser().deviceType, 32) &&
                        setProperty("IOUserClientClass", "Tb710fuIrisAVDClient") &&
+                       setProperty("NativeSandboxGrantProcess", "*") &&
                        setProperty("AVCSupported", uint64_t(1), 64) &&
                        setProperty("HEVCSupported", true) &&
                        publishCapabilities(this, "IOAVDH264DecodeCapabilities", avd26::Codec::AVC) &&

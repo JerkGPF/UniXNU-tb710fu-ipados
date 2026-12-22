@@ -8,9 +8,33 @@
 #include "nw_events.h"
 
 #define UI_BSS_MAX 128
+/* When each held network was last heard, in ms of the clock that counts sleep: its age is taken from this at the read.
+ * cfg80211 stamps a frame with jiffies, which stand still while the system sleeps. The lead of the sleep-counting clock
+ * over jiffies is kept for the last few wakes, so a frame from before a sleep is as old as that sleep and more.
+ * cfg80211 keeps every network it has heard, the oldest first; one not heard for HELD_MS when a scan ends is not held,
+ * so the networks in range find a place among the UI_BSS_MAX. */
+#define HELD_MS 120000
+#define WAKES_MAX 8
+#define WAKE_LEAD_MS 1000 /* the two clocks are read one after the other; less than this is not a sleep */
 static spinlock_t boundary_lock;
 static struct nw_wifi_status status;
 static struct nw_bss_info *bsses;
+static u64 bss_heard[UI_BSS_MAX];
+static struct { u64 since; s64 lead; } wakes[WAKES_MAX];
+static unsigned wake_count;
+static s64 lead_before; /* the lead before wakes[0] */
+static s64 clock_lead(u64 now) { return (s64)(lx_boottime_ns() / 1000000ULL) - (s64)now; }
+static void note_wake(void) {
+  u64 now = lx_now_ms(); s64 lead = clock_lead(now);
+  if (lead - (wake_count ? wakes[wake_count - 1].lead : lead_before) < WAKE_LEAD_MS) return;
+  if (wake_count == WAKES_MAX) { lead_before = wakes[0].lead; memmove(wakes, wakes + 1, (--wake_count) * sizeof(wakes[0])); }
+  wakes[wake_count].since = now; wakes[wake_count++].lead = lead;
+}
+static u64 heard_at(unsigned long stamp) {
+  s64 lead = lead_before;
+  for (unsigned i = 0; i < wake_count && wakes[i].since <= stamp; i++) lead = wakes[i].lead;
+  return (u64)((s64)stamp + lead);
+}
 static unsigned bss_count, rx_drops;
 struct ui_request { unsigned operation, frequency; u8 ssid[32], ssid_length, bssid[6], has_bssid; char password[64]; u8 password_length, enabled; };
 static struct ui_request ui;
@@ -19,11 +43,6 @@ static u64 scan_deadline;
 static bool scan_waiting;
 static u64 join_deadline;
 static bool join_waiting;
-/* An association that misses its deadline is usually the firmware scan losing
- * arbitration, not a bad key. wpa_supplicant owns its own retry timer, so the
- * deadline may only re-arm a bounded number of times before we give up. */
-#define JOIN_ATTEMPT_MAX 3
-static unsigned join_attempts;
 struct tx_packet { struct tx_packet *next; unsigned length, epoch; void *context; nw_packet_reader reader; void (*release)(void *); u8 bytes[]; };
 static struct tx_packet *tx_head, *tx_tail;
 static unsigned tx_count, tx_bytes, epoch;
@@ -48,18 +67,24 @@ static int status_result(int result) {
 static void scan_snapshot(struct net_device *dev) {
   struct cfg80211_registered_device *rdev = wiphy_to_rdev(dev->ieee80211_ptr->wiphy);
   struct cfg80211_internal_bss *entry;
-  rcu_read_lock(); spin_lock_bh(&rdev->bss_lock); lx_shared_spin_lock(&boundary_lock);
+  rcu_read_lock(); spin_lock_bh(&rdev->bss_lock);
+  cfg80211_bss_expire(rdev);
+  lx_shared_spin_lock(&boundary_lock);
   bss_count = 0;
+  u64 now = lx_boottime_ns() / 1000000ULL;
   list_for_each_entry(entry, &rdev->bss_list, list) {
-    if (bss_count == UI_BSS_MAX) break;
     const struct cfg80211_bss_ies *ies = rcu_dereference(entry->pub.ies);
     if (!ies || !entry->pub.channel) continue;
-    struct nw_bss_info *out = &bsses[bss_count++]; memset(out, 0, sizeof(*out));
+    /* The joined network always has a place: the last one when the list is full. */
+    bool joined = status.state >= NW_STA_AUTH && ether_addr_equal(entry->pub.bssid, status.bssid);
+    u64 heard = heard_at(entry->ts);
+    if (!joined && (bss_count == UI_BSS_MAX || (now > heard && now - heard > HELD_MS))) continue;
+    unsigned place = bss_count == UI_BSS_MAX ? UI_BSS_MAX - 1 : bss_count++;
+    struct nw_bss_info *out = &bsses[place]; memset(out, 0, sizeof(*out)); bss_heard[place] = heard;
     memcpy(out->bssid, entry->pub.bssid, ETH_ALEN);
     out->freq_mhz = entry->pub.channel->center_freq;
     out->signal_dbm = rdev->wiphy.signal_type == CFG80211_SIGNAL_TYPE_MBM ? entry->pub.signal / 100 : entry->pub.signal;
     out->caps = entry->pub.capability; out->beacon_int = entry->pub.beacon_interval;
-    out->age_ms = jiffies_to_msecs(jiffies - entry->ts);
     out->ie_len = min_t(size_t, ies->len, sizeof(out->ie)); memcpy(out->ie, ies->data, out->ie_len);
     const struct element *ssid = cfg80211_find_elem(WLAN_EID_SSID, ies->data, ies->len);
     if (ssid && ssid->datalen <= 32) { out->ssid_len = ssid->datalen; memcpy(out->ssid, ssid->data, ssid->datalen); }
@@ -111,7 +136,11 @@ static void event(unsigned operation, int result, const struct nw_control_view *
     nw_wifi_stats.scans++; if (nw_events.scan_done) nw_events.scan_done(); return;
   }
   lx_shared_spin_lock(&boundary_lock);
-  if (radio.pending || ui.operation == NW_CONTROL_JOIN_REQUEST || ui.operation == NW_CONTROL_DISCONNECT_REQUEST) {
+  if (radio.pending) { lx_shared_spin_unlock(&boundary_lock); return; }
+  /* A pending disconnect must not swallow the station's own completion events; a
+   * pending join request is cleared by the worker once it is handed to userspace. */
+  if ((ui.operation == NW_CONTROL_JOIN_REQUEST || ui.operation == NW_CONTROL_DISCONNECT_REQUEST) &&
+      !(operation == NW_CONTROL_SET_PORT && result)) {
     lx_shared_spin_unlock(&boundary_lock); return;
   }
   switch (operation) {
@@ -123,7 +152,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
   }
   case NW_CONTROL_ASSOC_RESULT: {
     if (nw_control_get_u32(view, NW_CONTROL_ATTR_STATUS_CODE, &value) || value) {
-      join_waiting = false; join_attempts = 0;
+      join_waiting = false;
       clear_connection(NW_STA_IDLE); status.result = NW_RES_REJECTED;
       lx_shared_spin_unlock(&boundary_lock); if (nw_events.connect_done) nw_events.connect_done(NW_RES_REJECTED); return;
     }
@@ -138,7 +167,8 @@ static void event(unsigned operation, int result, const struct nw_control_view *
   }
   case NW_CONTROL_SET_PORT:
     if (result && status.state != NW_STA_UP) {
-      join_waiting = false; join_attempts = 0;
+      join_waiting = false;
+      if (ui.operation == NW_CONTROL_JOIN_REQUEST) memzero_explicit(&ui, sizeof(ui));
       status.state = NW_STA_UP; status.result = NW_RES_OK;
       lx_shared_spin_unlock(&boundary_lock); if (nw_events.connect_done) nw_events.connect_done(NW_RES_OK); return;
     }
@@ -159,7 +189,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
     break;
   case NW_CONTROL_DISCONNECTED: {
     bool notify = status.state == NW_STA_UP;
-    bool failed_join = join_waiting; join_waiting = false; join_attempts = 0;
+    bool failed_join = join_waiting; join_waiting = false;
     clear_connection(status.state == NW_STA_OFF ? NW_STA_OFF : NW_STA_IDLE); epoch++;
     lx_shared_spin_unlock(&boundary_lock);
     if (notify && nw_events.link_lost) {
@@ -174,7 +204,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
       lx_shared_spin_unlock(&boundary_lock); if (nw_events.scan_done) nw_events.scan_done(); return;
     }
     if (result) {
-      join_waiting = false; join_attempts = 0;
+      join_waiting = false;
       clear_connection(NW_STA_IDLE); status.result = status_result(result);
       int completion = status.result; lx_shared_spin_unlock(&boundary_lock);
       if (nw_events.connect_done) nw_events.connect_done(completion); return;
@@ -192,7 +222,7 @@ int nw_mainline_init(void) {
    * the radio power read "off" until a join happens, and macOS then writes power
    * zero back and never associates. */
   status.state = NW_STA_IDLE;
-  join_waiting = false; join_deadline = 0; join_attempts = 0;
+  join_waiting = false; join_deadline = 0; wake_count = 0; lead_before = clock_lead(lx_now_ms());
   INIT_WORK(&transmit_work, transmit_run);
   /* Keep the UI snapshot outside the kernel collection's fixed data gap. */
   bsses = kcalloc(UI_BSS_MAX, sizeof(*bsses), GFP_KERNEL);
@@ -232,12 +262,12 @@ int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char
   }
   if (password) { ui.password_length = password_length; memcpy(ui.password, password, password_length); }
   clear_connection(NW_STA_AUTH); status.ssid_len = length; memcpy(status.ssid, ssid, length); epoch++;
-  join_waiting = true; join_deadline = lx_now_ms() + 30000; join_attempts = 0;
+  join_waiting = true; join_deadline = lx_now_ms() + 30000;
   lx_shared_spin_unlock(&boundary_lock); return 0;
 }
 void nw_wifi_disconnect(void) {
   lx_shared_spin_lock(&boundary_lock); memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_DISCONNECT_REQUEST;
-  join_waiting = false; join_attempts = 0;
+  join_waiting = false;
   if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
   clear_connection(radio.enabled ? NW_STA_IDLE : NW_STA_OFF); epoch++; lx_shared_spin_unlock(&boundary_lock);
 }
@@ -250,7 +280,7 @@ void nw_wifi_power(int enabled) {
   const bool changed = radio.enabled != !!enabled;
   if (changed) {
     memzero_explicit(&ui, sizeof(ui));
-    join_waiting = false; join_attempts = 0;
+    join_waiting = false;
     if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
     clear_connection(enabled ? NW_STA_IDLE : NW_STA_OFF);
     epoch++;
@@ -262,7 +292,14 @@ int nw_wifi_bss_count(void) { lx_shared_spin_lock(&boundary_lock); unsigned coun
 int nw_wifi_bss_get(int index, struct nw_bss_info *out) {
   if (!out) return -EINVAL; lx_shared_spin_lock(&boundary_lock);
   int result = index < 0 || (unsigned)index >= bss_count ? -ENOENT : 0;
-  if (!result) *out = bsses[index]; lx_shared_spin_unlock(&boundary_lock); return result;
+  if (!result) {
+    *out = bsses[index];
+    /* The joined network is heard for as long as the link is up: mac80211 ends the link when its beacons stop. */
+    bool joined = status.state >= NW_STA_AUTH && ether_addr_equal(out->bssid, status.bssid);
+    u64 now = lx_boottime_ns() / 1000000ULL, age = joined || now < bss_heard[index] ? 0 : now - bss_heard[index];
+    out->age_ms = min_t(u64, age, 0xffffffffULL);
+  }
+  lx_shared_spin_unlock(&boundary_lock); return result;
 }
 void nw_wifi_status_get(struct nw_wifi_status *out) { lx_shared_spin_lock(&boundary_lock); *out = status; lx_shared_spin_unlock(&boundary_lock); }
 void nw_mainline_rate_update(const u8 *bssid, unsigned rate) {
@@ -333,28 +370,15 @@ static void transmit(void) {
   }
 }
 void nw_mainline_run(void) {
-  bool timed_out = false, rearmed = false; unsigned attempt = 0;
+  bool timed_out = false;
   lx_shared_spin_lock(&boundary_lock);
+  note_wake();
   if (join_waiting && lx_now_ms() >= join_deadline) {
-    if (status.state == NW_STA_UP) {
-      /* The link came up before the deadline was noticed; stop waiting. */
-      join_waiting = false; join_attempts = 0;
-    } else if (++join_attempts < JOIN_ATTEMPT_MAX) {
-      /* A deadline that expires while the SME is still trying is recoverable:
-       * re-arm it a bounded number of times instead of tearing the association
-       * down and leaving the interface idle until the user selects a network.
-       * wpa_supplicant keeps its own retry timer running across these. */
-      join_deadline = lx_now_ms() + 30000;
-      rearmed = true; attempt = join_attempts;
-    } else {
-      join_waiting = false; timed_out = true;
-      memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_DISCONNECT_REQUEST;
-      clear_connection(NW_STA_IDLE); status.result = NW_RES_TIMEOUT; epoch++;
-    }
+    join_waiting = false; timed_out = true;
+    memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_DISCONNECT_REQUEST;
+    clear_connection(NW_STA_IDLE); status.result = NW_RES_TIMEOUT; epoch++;
   }
   lx_shared_spin_unlock(&boundary_lock);
-  /* Logging is kept outside the lock: lx_log may sleep. */
-  if (rearmed) lx_log(6, "wifi: join still pending, attempt %u", attempt);
   if (timed_out && nw_events.connect_done) nw_events.connect_done(NW_RES_TIMEOUT);
   bool power_pending, power_enabled; unsigned power_revision;
   lx_shared_spin_lock(&boundary_lock); power_pending = radio.pending; power_enabled = radio.enabled; power_revision = radio.revision; lx_shared_spin_unlock(&boundary_lock);
@@ -403,7 +427,9 @@ void nw_mainline_run(void) {
       result = nw_control_put(&b, NW_CONTROL_ATTR_SSID, pending.ssid, pending.ssid_length);
     }
     if (!result) result = nw_cfg80211_event_send(&b);
-    if (!result) {
+    bool clear_ui = !result ||
+                    (pending.operation == NW_CONTROL_DISCONNECT_REQUEST && (result == -ENOTCONN || result == -ERFKILL));
+    if (clear_ui) {
       lx_shared_spin_lock(&boundary_lock);
       if (!memcmp(&ui, &pending, sizeof(ui))) {
         memzero_explicit(&ui, sizeof(ui));
@@ -422,7 +448,7 @@ void nw_mainline_poll(void) {
   if (nw_mainline_pending() && !stopping) queue_work(system_bh_wq, &transmit_work);
 }
 void nw_mainline_shutdown(void) {
-  lx_shared_spin_lock(&boundary_lock); stopping = true; join_waiting = false; join_attempts = 0; memzero_explicit(&ui, sizeof(ui)); clear_connection(NW_STA_OFF); epoch++;
+  lx_shared_spin_lock(&boundary_lock); stopping = true; join_waiting = false; memzero_explicit(&ui, sizeof(ui)); clear_connection(NW_STA_OFF); epoch++;
   lx_shared_spin_unlock(&boundary_lock);
   cancel_work_sync(&transmit_work);
   while (nw_mainline_pending()) transmit();
