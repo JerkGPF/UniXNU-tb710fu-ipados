@@ -919,7 +919,7 @@ index 1ea6563..f6c82ff 100644
      test_auto_segmentation_and_state_restore(split_rd);
      test_unsplittable_pass_strict_error();
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index a2e0ced..7520744 100644
+index a2e0ced..0045615 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -994,6 +994,22 @@ static inline uint32_t nm_v2_map_blend_op(MTLBlendOperation op) {
@@ -1934,7 +1934,27 @@ index a2e0ced..7520744 100644
          !nm_v2_disable_bindless_skip() && _pipeline->_fsUsesDescSet1 &&
          _pipeline->_vsHasBindingReflection && _pipeline->_vsHasReflectedSlotMask &&
          !_pipeline->_vsUsesArgbufSlots && !_pipeline->_vsUsesBufferVaTable &&
-@@ -36900,6 +37275,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -36850,9 +37225,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         _pipeline->_fsInlineSamplerCount == 0u && _pipeline->_fsArgbufTpPtrCount == 0u &&
+         _pipeline->_fsFbFetchMask == 0u;
+     const BOOL needVsBindless = !vsZeroBindless &&
+-        (nm_v2_disable_bindless_skip() || _vsBindlessDirty || !_hasEmittedVsBindless || ((_vsDirtyBufMask & vsReflBufMask) != 0u));
++        (nm_v2_disable_bindless_skip() || _vsBindlessDirty || !_hasEmittedVsBindless ||
++         ((_vsDirtyBufMask & vsReflBufMask) != 0u) ||
++         ((_vsDirtyTexMaskLo & vsReflTexLo) != 0ULL) ||
++         ((_vsDirtyTexMaskHi & vsReflTexHi) != 0ULL) ||
++         ((_vsDirtySampMask & vsReflSampMask) != 0u));
+     const BOOL needFsBindless = !fsZeroBindless &&
+-        (nm_v2_disable_bindless_skip() || _fsBindlessDirty || !_hasEmittedFsBindless || ((_fsDirtyBufMask & fsReflBufMask) != 0u));
++        (nm_v2_disable_bindless_skip() || _fsBindlessDirty || !_hasEmittedFsBindless ||
++         ((_fsDirtyBufMask & fsReflBufMask) != 0u) ||
++         ((_fsDirtyTexMaskLo & fsReflTexLo) != 0ULL) ||
++         ((_fsDirtyTexMaskHi & fsReflTexHi) != 0ULL) ||
++         ((_fsDirtySampMask & fsReflSampMask) != 0u));
+     BOOL preparedVsBindless = NO;
+     BOOL preparedFsBindless = NO;
+     if (needVsBindless || needFsBindless) {
+@@ -36900,6 +37283,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              // whatever the arena packed next (usually the next draw's descriptors). Cover every slot the
              // shader's reflection names, bound or not, so an unbound one reads the zeroed slice instead.
              uint32_t maxSlot = reflectedMaxSlot;
@@ -1944,7 +1964,7 @@ index a2e0ced..7520744 100644
              const BOOL gfxUseDirectBufFilter = (hasRefl && !usesArgbuf && !nm_v2_disable_bindless_skip());
              const uint32_t packBufMaskForMax = gfxUseDirectBufFilter ? (activeBufMask & directBindlessBufMask) : activeBufMask;
              if (packBufMaskForMax != 0u) {
-@@ -37110,6 +37488,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -37110,6 +37496,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                          chosenResVal = chosenTbuf->_res;
                          va = chosenTbuf->_res.gpu_va + chosenOff;
                      }
@@ -1952,7 +1972,7 @@ index a2e0ced..7520744 100644
                      const BOOL packBufSlot =
                          !gfxUseDirectBufFilter ||
                          (((directBindlessBufMask >> slot) & 1u) != 0u);
-@@ -37142,6 +37521,20 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -37142,6 +37529,20 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                      }
                  }
              }
@@ -1973,7 +1993,7 @@ index a2e0ced..7520744 100644
              if (usesBufferVaTable) {
                  for (uint32_t slot = 0u; slot < 31u; ++slot) {
                      if (slotVAs[slot] != 0ULL) continue;
-@@ -37701,6 +38094,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -37701,6 +38102,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
      const BOOL needVertexBuffers =
          (_vertexBuffersDirty || ((_vsDirtyVbSlotMask & _pipeline->_vertexBindingSlotMask) != 0u));
      if (needVertexBuffers && _pipeline->_vertexAttrCount > 0 && _pipeline->_vertexBindingCount > 0) {
@@ -1981,7 +2001,7 @@ index a2e0ced..7520744 100644
          for (uint32_t i = 0; i < _pipeline->_vertexBindingCount; ++i) {
              const uint32_t slot = _pipeline->_vertexBindingSlotMap[i];
              __unsafe_unretained NMV2Buffer *buf = (slot < kNMV2MaxComputeBufferSlots) ? _slots->vertexBuffers[slot] : nil;
-@@ -37736,11 +38130,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -37736,11 +38138,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                  continue;
              }
              if (buf && buf->_physRange.byteExtent != 0ULL) {
@@ -1993,7 +2013,7 @@ index a2e0ced..7520744 100644
              }
              vbBindings[i].token_id = res->token_id;
              vbBindings[i].token_generation = res->token_generation;
-@@ -37753,6 +38143,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -37753,6 +38151,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              vbBindings[i].per_instance = _pipeline->_vertexBindingPerInstance[i];
              vbSizes[i] = _slots->vertexSizes[slot];
          }
@@ -2004,7 +2024,7 @@ index a2e0ced..7520744 100644
          bnd.flags |= NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS;
          bnd.vertex_bindings = vbBindings;
          bnd.vertex_binding_sizes = vbSizes;
-@@ -37863,12 +38257,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -37863,12 +38265,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
      if (preparedVsBindless) {
          _vsBindlessDirty = NO;
          _vsDirtyBufMask &= ~vsReflBufMask;
@@ -2023,7 +2043,7 @@ index a2e0ced..7520744 100644
          _hasEmittedFsBindless = YES;
          _lastFsBindlessPso = _pipeline;
      }
-@@ -37901,6 +38301,38 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -37901,6 +38309,38 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
  }
  
  - (BOOL)_flushDrawState {
@@ -2062,7 +2082,7 @@ index a2e0ced..7520744 100644
      return [self _flushDrawStateAndCommitDraw:nullptr];
  }
  
-@@ -38045,11 +38477,20 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -38045,11 +38485,20 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          !sLogDrawsFast) {
          const uint32_t vsReflMask = _pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedBufSlotMask : _pipeline->_usedBufSlotMask;
          const uint32_t fsReflMask = _pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedBufSlotMask : _pipeline->_usedBufSlotMask;
@@ -2083,7 +2103,7 @@ index a2e0ced..7520744 100644
              (!vsDirectChanges || directOffset) &&
              ((_fsDirectUboDirtyBufMask & _pipeline->_fsDirectUboRefBufMask) == 0u)) {
              // A run can carry one direct vertex constant binding with
-@@ -38794,6 +39235,12 @@ regularIndexed:
+@@ -38794,6 +39243,12 @@ regularIndexed:
      _vsDirtyVbSlotMask = 0u;
      _fsDirtyBufMask = 0u;
      _fsDirectUboDirtyBufMask = 0u;
@@ -2096,7 +2116,7 @@ index a2e0ced..7520744 100644
      _lastVsBindlessPso = nil;
      _lastFsBindlessPso = nil;
      _vsBufMask = 0u;
-@@ -39863,22 +40310,7 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -39863,22 +40318,7 @@ static inline Class nm_v2_device_superclass(void) {
  - (void)unloadShaderCaches {
      NMV2DeviceState *st = nm_v2_state(self);
      if (!st) return;
@@ -2120,7 +2140,7 @@ index a2e0ced..7520744 100644
      [st _trimExpiredOwnedTexBosAtNs:UINT64_MAX];
      [st _trimExpiredTransientBosAtNs:UINT64_MAX];
      if (st->_dev) {
-@@ -41707,12 +42139,23 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -41707,12 +42147,23 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
  
      // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
      // upper bounds (stopping before any higher plane!) before creating views or shadow copies (#179.4, #510).
@@ -2145,7 +2165,7 @@ index a2e0ced..7520744 100644
      void *planeBase = (planeCount > 0) ? IOSurfaceGetBaseAddressOfPlane(iosurface, plane) : surfBase;
      size_t bpr = (planeCount > 0)
          ? IOSurfaceGetBytesPerRowOfPlane(iosurface, plane)
-@@ -41740,6 +42183,34 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -41740,6 +42191,34 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
              planeHeight = sh;
          }
      }
@@ -2180,7 +2200,7 @@ index a2e0ced..7520744 100644
      // '&BGA' (Apple 16-line tiled lossless-compressed BGRA, e.g. WebKit GPU process): bytes-per-row
      // covers one 16-line tile row (16 x 16px-aligned width x 4). View as linear BGRA with pitch = bpr / 16
      // when it fits cleanly within the surface allocation. Disjoint from OPD2404 UBWC4 '&BGA' whose bpr
-@@ -41779,9 +42250,29 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -41779,9 +42258,29 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
              }
          }
      }
@@ -2211,7 +2231,7 @@ index a2e0ced..7520744 100644
          nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_empty_geom", desc, 0, 0);
          return nil;
      }
-@@ -43050,8 +43541,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -43050,8 +43549,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
              }
          }
          NmA740Tiled63Layout tiled{};
@@ -2222,7 +2242,7 @@ index a2e0ced..7520744 100644
              return MTLSizeAndAlign{ (NSUInteger)tiled.total_bo_bytes, 4096u };
          }
          return MTLSizeAndAlign{ 0, 4096u };
-@@ -44489,7 +44980,9 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -44489,7 +44988,9 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
          }
          const BOOL serviceUnavailable =
              (failure && [failure containsString:@"codegen service unavailable"]);
@@ -2233,7 +2253,7 @@ index a2e0ced..7520744 100644
              nm_v2_oslog_err("newLibraryWithSource failed (in-process MTLCompiler): %.240s",
                              failure.UTF8String ?: "unknown");
              if (error) {
-@@ -46233,6 +46726,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -46233,6 +46734,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      if (vdesc) {
          int32_t slotToBinding[kNMV2MaxComputeBufferSlots];
          for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) slotToBinding[i] = -1;
@@ -2241,7 +2261,7 @@ index a2e0ced..7520744 100644
  
          for (NSUInteger a = 0; a < 31; ++a) {
              MTLVertexAttributeDescriptor *ad = vdesc.attributes[a];
-@@ -46268,6 +46762,17 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -46268,6 +46770,17 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                  if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported MTLVertexFormat");
                  return nil;
              }
@@ -2259,7 +2279,7 @@ index a2e0ced..7520744 100644
              const NSUInteger bufIdx = ad.bufferIndex;
              if (bufIdx >= kNMV2MaxComputeBufferSlots) {
                  if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"vertex attribute bufferIndex out of range");
-@@ -47296,7 +47801,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -47296,7 +47809,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                          const uint32_t rId = bvr.inputs[k].regid & 0xFFu;
                                          if (rId != 0xFCu) {
                                              const uint32_t cmask = bvr.inputs[k].compmask & 0xFu;
@@ -2268,7 +2288,7 @@ index a2e0ced..7520744 100644
                                              binActiveAttrs += 1u;
                                          }
                                          break;
-@@ -48112,6 +48617,398 @@ static Class nm_v2_metal_device_class(void) {
+@@ -48112,6 +48625,398 @@ static Class nm_v2_metal_device_class(void) {
      return deviceCls;
  }
  
@@ -2667,7 +2687,7 @@ index a2e0ced..7520744 100644
  @implementation NativeAdrenoMetalDevice
  
  - (instancetype)initWithAcceleratorPort:(io_service_t)port {
-@@ -48151,6 +49048,7 @@ static Class nm_v2_metal_device_class(void) {
+@@ -48151,6 +49056,7 @@ static Class nm_v2_metal_device_class(void) {
      objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
      nm_v2_fill_base_limits(deviceObj);
