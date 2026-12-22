@@ -436,7 +436,8 @@ def main():
 
     for source in CPP_SOURCES:
         output = OUT / (source.stem + '.o')
-        command = adapter.compile_command(cpp_record, source, output, includes, [])
+        extra_flags = ['-Oz'] if source.name in ('Tb710fuBacklightPm.cpp', 'Tb710fuBacklightService.cpp') else []
+        command = adapter.compile_command(cpp_record, source, output, includes, extra_flags)
         command = ['--target=' + TARGET if value.startswith('--target=') else value for value in command]
         commands[source.name] = command
         result = subprocess.run(command, cwd=cpp_record['directory'], text=True,
