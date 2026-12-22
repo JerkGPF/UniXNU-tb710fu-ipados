@@ -178,7 +178,7 @@ bool softScreenLockEnabled() {
     return false;
 #endif
 }
-bool refKeyEnabled() {
+[[maybe_unused]] bool refKeyEnabled() {
     int mode = native_aks_ref_key_enabled();
     if (mode >= 0) return mode > 0;
 #if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
@@ -236,7 +236,7 @@ void wrapStream(const uint8_t key[32], const uint8_t tag[kTagBytes], const uint8
         for (size_t i = 0; i < 32 && at + i < n; ++i) out[at + i] = in[at + i] ^ digest[i];
     }
 }
-void sha256Parts(const uint8_t *p0, size_t n0, const uint8_t *p1, size_t n1,
+[[maybe_unused]] void sha256Parts(const uint8_t *p0, size_t n0, const uint8_t *p1, size_t n1,
                  const uint8_t *p2, size_t n2, const uint8_t *p3, size_t n3,
                  uint8_t digestOut[32]) {
     Sha256 hash;
