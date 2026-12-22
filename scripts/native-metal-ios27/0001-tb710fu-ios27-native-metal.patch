@@ -919,7 +919,7 @@ index 1ea6563..f6c82ff 100644
      test_auto_segmentation_and_state_restore(split_rd);
      test_unsplittable_pass_strict_error();
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index a2e0ced..c92f5fc 100644
+index a2e0ced..7520744 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -994,6 +994,22 @@ static inline uint32_t nm_v2_map_blend_op(MTLBlendOperation op) {
@@ -2120,16 +2120,7 @@ index a2e0ced..c92f5fc 100644
      [st _trimExpiredOwnedTexBosAtNs:UINT64_MAX];
      [st _trimExpiredTransientBosAtNs:UINT64_MAX];
      if (st->_dev) {
-@@ -41123,6 +41555,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
-         tex->_res = info;
-         tex->_desc = [desc copy];
-         tex->_bytesPerRow = tiled.pixel_pitch;
-+        tex->_hasMipLayout = mips > 1;
-+        tex->_mipLayout = depthChain;
-         tex->_bytesPerImage = (NSUInteger)tiled.layer_size;
-         tex->_layerSizeBytes = tiled.layer_size;
-         tex->_bufferOffset = 0;
-@@ -41707,12 +42141,23 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -41707,12 +42139,23 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
  
      // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
      // upper bounds (stopping before any higher plane!) before creating views or shadow copies (#179.4, #510).
@@ -2154,7 +2145,7 @@ index a2e0ced..c92f5fc 100644
      void *planeBase = (planeCount > 0) ? IOSurfaceGetBaseAddressOfPlane(iosurface, plane) : surfBase;
      size_t bpr = (planeCount > 0)
          ? IOSurfaceGetBytesPerRowOfPlane(iosurface, plane)
-@@ -41740,6 +42185,34 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -41740,6 +42183,34 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
              planeHeight = sh;
          }
      }
@@ -2189,7 +2180,7 @@ index a2e0ced..c92f5fc 100644
      // '&BGA' (Apple 16-line tiled lossless-compressed BGRA, e.g. WebKit GPU process): bytes-per-row
      // covers one 16-line tile row (16 x 16px-aligned width x 4). View as linear BGRA with pitch = bpr / 16
      // when it fits cleanly within the surface allocation. Disjoint from OPD2404 UBWC4 '&BGA' whose bpr
-@@ -41779,9 +42252,29 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -41779,9 +42250,29 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
              }
          }
      }
@@ -2220,7 +2211,7 @@ index a2e0ced..c92f5fc 100644
          nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_empty_geom", desc, 0, 0);
          return nil;
      }
-@@ -43050,8 +43543,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -43050,8 +43541,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
              }
          }
          NmA740Tiled63Layout tiled{};
@@ -2231,7 +2222,7 @@ index a2e0ced..c92f5fc 100644
              return MTLSizeAndAlign{ (NSUInteger)tiled.total_bo_bytes, 4096u };
          }
          return MTLSizeAndAlign{ 0, 4096u };
-@@ -44489,7 +44982,9 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -44489,7 +44980,9 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
          }
          const BOOL serviceUnavailable =
              (failure && [failure containsString:@"codegen service unavailable"]);
@@ -2242,7 +2233,7 @@ index a2e0ced..c92f5fc 100644
              nm_v2_oslog_err("newLibraryWithSource failed (in-process MTLCompiler): %.240s",
                              failure.UTF8String ?: "unknown");
              if (error) {
-@@ -46233,6 +46728,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -46233,6 +46726,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      if (vdesc) {
          int32_t slotToBinding[kNMV2MaxComputeBufferSlots];
          for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) slotToBinding[i] = -1;
@@ -2250,7 +2241,7 @@ index a2e0ced..c92f5fc 100644
  
          for (NSUInteger a = 0; a < 31; ++a) {
              MTLVertexAttributeDescriptor *ad = vdesc.attributes[a];
-@@ -46268,6 +46764,17 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -46268,6 +46762,17 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                  if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported MTLVertexFormat");
                  return nil;
              }
@@ -2268,7 +2259,7 @@ index a2e0ced..c92f5fc 100644
              const NSUInteger bufIdx = ad.bufferIndex;
              if (bufIdx >= kNMV2MaxComputeBufferSlots) {
                  if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"vertex attribute bufferIndex out of range");
-@@ -47296,7 +47803,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -47296,7 +47801,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                          const uint32_t rId = bvr.inputs[k].regid & 0xFFu;
                                          if (rId != 0xFCu) {
                                              const uint32_t cmask = bvr.inputs[k].compmask & 0xFu;
@@ -2277,7 +2268,7 @@ index a2e0ced..c92f5fc 100644
                                              binActiveAttrs += 1u;
                                          }
                                          break;
-@@ -48112,6 +48619,398 @@ static Class nm_v2_metal_device_class(void) {
+@@ -48112,6 +48617,398 @@ static Class nm_v2_metal_device_class(void) {
      return deviceCls;
  }
  
@@ -2676,7 +2667,7 @@ index a2e0ced..c92f5fc 100644
  @implementation NativeAdrenoMetalDevice
  
  - (instancetype)initWithAcceleratorPort:(io_service_t)port {
-@@ -48151,6 +49050,7 @@ static Class nm_v2_metal_device_class(void) {
+@@ -48151,6 +49048,7 @@ static Class nm_v2_metal_device_class(void) {
      objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
      nm_v2_fill_base_limits(deviceObj);
