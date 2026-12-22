@@ -282,6 +282,9 @@ volatile uint32_t gDtwWakes = 0u;
 volatile uint64_t gWakeHidHoldUntilNs = 0u;
 /* Synthetic power-key press injected into the keys state machine (double-tap wake). */
 volatile uint64_t gWakeKeyHoldUntilNs = 0u;
+/* Defined with the standby board below; touch_loop parks on the sleep transition. */
+extern volatile uint32_t gSleepTransition;
+extern volatile uint32_t gTouchParked;
 /* One delayed HID tap retry if the display is still off after a wake request. */
 volatile uint64_t gWakeRetryAtNs = 0u;
 volatile uint32_t gTouchReady = 0u;
