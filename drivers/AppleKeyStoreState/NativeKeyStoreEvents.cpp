@@ -42,7 +42,10 @@
 #include "NativeKeyStoreKeybag.h"
 #include "NativeKeyStoreKeybagFile.h"
 #include "NativeKeyStorePasscodePolicy.h"
+/* Ref-key selector 43 is disabled in this build to stay inside the strict prelink native-code budget. */
+#if defined(NATIVE_AKS_ENABLE_REFKEY) && NATIVE_AKS_ENABLE_REFKEY
 #include "NativeKeyStoreRefKey.h"
+#endif
 
 extern "C" void native_keyevents_open_refused(void);
 extern "C" bool native_aks_state_enabled(void);
@@ -265,7 +268,11 @@ bool refKeyRandomBytes(uint8_t *dst, size_t len) {
         size_t take = (len - off < 32) ? (len - off) : 32;
         memcpy(dst + off, digest, take);
     }
+#if defined(NATIVE_AKS_ENABLE_REFKEY) && NATIVE_AKS_ENABLE_REFKEY
     unixnu::aks_refkey::wipeBytes(key, sizeof key);
+#else
+    unixnu::aks_crypto::wipeMemory(key, sizeof key);
+#endif
     return true;
 #endif
 }
@@ -381,6 +388,7 @@ IOReturn bagUuid(IOExternalMethodArguments *args) {
     args->scalarOutputCount = 0;
     return writeOutput(args, digest, 16);
 }
+#if defined(NATIVE_AKS_ENABLE_REFKEY) && NATIVE_AKS_ENABLE_REFKEY
 IOReturn refKeyCall(IOExternalMethodArguments *args) {
     if (!refKeyEnabled()) return kAksUnsupported;
     if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarOutputCount != 0 ||
@@ -414,6 +422,12 @@ IOReturn refKeyCall(IOExternalMethodArguments *args) {
     unixnu::aks_refkey::wipeBytes(outRaw, sizeof outRaw);
     return writeRc;
 }
+#else
+IOReturn refKeyCall(IOExternalMethodArguments *args) {
+    (void)args;
+    return kAksUnsupported;
+}
+#endif
 
 struct DerWriter {
     uint8_t *p; size_t cap, n = 0; bool ok = true;
