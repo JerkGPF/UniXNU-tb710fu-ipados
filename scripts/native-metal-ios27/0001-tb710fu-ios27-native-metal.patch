@@ -2685,7 +2685,7 @@ index a2e0ced..c92f5fc 100644
  }
  @end
 diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
-index 1e3beb4..1424a3b 100644
+index 1e3beb4..bbf0a79 100644
 --- a/rust/metal-plan/src/batch_builder.rs
 +++ b/rust/metal-plan/src/batch_builder.rs
 @@ -592,6 +592,11 @@ enum PlannedOp {
@@ -3039,18 +3039,18 @@ index 1e3beb4..1424a3b 100644
                                      }
                                      _ => {}
                                  }
-@@ -6406,6 +6545,11 @@ impl CommandPlan {
-                         binning_ext,
-                         ext2_bos,
-                         fill_mode,
+@@ -6449,6 +6588,11 @@ impl CommandPlan {
+                             prebuilt.sds_bo,
+                         ),
+                     };
 +                    // A multi-draw packet increments draw_id. Both VS variants must
 +                    // be independent of the driver parameter block, including draw_id.
 +                    indirect_pipeline = indirect_pass
 +                        && ext2.is_some_and(|e| e.vs_driver_param_dwords == 0)
 +                        && binning_ext.is_none_or(|b| b.binning_vs_dp_dwords == 0);
-                         dyn_cull_override,
-                         sds_va,
-                         sds_dwords,
+                     let vs_idx = ensure_res(pso.vs_shader, &mut resources, res_index_by_id)?;
+                     let fs_idx = ensure_res(pso.fs_shader, &mut resources, res_index_by_id)?;
+                     let vs_desc = resources[vs_idx as usize];
 @@ -7468,6 +7612,30 @@ impl CommandPlan {
                      prim_restart_flags,
                      prim_restart_index,
