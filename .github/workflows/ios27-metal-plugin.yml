@@ -32,7 +32,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: UniXNU/UniXNU
-          ref: 81fed11fdad7657ce9853b96a91d421583a296bb
+          ref: 0531d414fd04dcf60a3019e6e247547c8b33a326
           path: UniXNU
           persist-credentials: false
 
@@ -244,6 +244,15 @@ jobs:
           path: app
           persist-credentials: false
 
+      - name: Extract iOS 27 AIR seed os-root
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/ios27-os-root"
+          tar -xJf "$GITHUB_WORKSPACE/app/assets/ipados27/ios27-air-root.tar.xz" -C "$GITHUB_WORKSPACE/ios27-os-root"
+          test -f "$GITHUB_WORKSPACE/ios27-os-root/System/Library/Frameworks/QuartzCore.framework/default.metallib"
+          test -f "$GITHUB_WORKSPACE/ios27-os-root/System/Library/PrivateFrameworks/RenderBox.framework/default.metallib"
+          find "$GITHUB_WORKSPACE/ios27-os-root" -name '*.metallib' | sort
+
       - name: Apply TB710FU NativeMetal rendering fixes
         env:
           NATIVE_METAL_DIR: ${{ github.workspace }}/NativeMetal
@@ -267,7 +276,8 @@ jobs:
             --source "$NATIVE_METAL_DIR" \
             --out build/native-metal-plugin-ios27/NativeAdrenoMetal.bundle \
             --pagesize 4096 \
-            --no-seed-cache 2>&1 | tee build/native-metal-plugin-ios27/build.log
+            --ios-air-cache \
+            --os-root "$GITHUB_WORKSPACE/ios27-os-root" 2>&1 | tee build/native-metal-plugin-ios27/build.log
           test -f build/native-metal-plugin-ios27/bundle-receipt.json
           cat build/native-metal-plugin-ios27/bundle-receipt.json
 
@@ -297,7 +307,9 @@ jobs:
           }, indent=2) + '\n')
           print('target=ios27 cdhash=' + str(receipt.get('cdhash')))
           PY
-          find NativeAdrenoMetal.bundle -maxdepth 3 -type f -print | sort
+          echo "air-cache entries: $(find NativeAdrenoMetal.bundle/air-cache -name '*.nmir3' | wc -l | tr -d ' ')"
+          du -sh NativeAdrenoMetal.bundle/air-cache
+          find NativeAdrenoMetal.bundle -maxdepth 3 -type f -print | sort | head -40
 
       - name: Upload iPadOS 27 NativeAdrenoMetal bundle artifact
         if: always()
