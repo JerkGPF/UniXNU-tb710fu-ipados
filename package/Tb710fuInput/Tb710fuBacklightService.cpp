@@ -399,4 +399,10 @@ extern "C" void tb710fu_backlight_service_report(void)
            gPublishCalls, gLastPublished, gPublishFail, gRequests, gPublished,
            gKeyLogs, gDiagLogs);
     printf("TB710FU BacklightSvc: sliderLogs=%u\n", gSliderLogs);
+    uint32_t mlux = 0, goal = 0, cur = 0, stats[8] = {0};
+    int32_t trim = 0;
+    tb710fu_backlight_auto_get_info(&mlux, &trim, &goal, &cur);
+    tb710fu_backlight_auto_stats(stats);
+    printf("TB710FU BacklightSvc: auto mlux=%u ema=%u trim=%d goal=%u cur=%u base=%u luxCalls=%u goalChanges=%u min=%u max=%u trimUpdates=%u sets=%u\n",
+           mlux, stats[7], trim, goal, cur, stats[6], stats[0], stats[1], stats[2], stats[3], stats[4], stats[5]);
 }

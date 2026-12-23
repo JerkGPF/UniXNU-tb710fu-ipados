@@ -66,9 +66,11 @@ static int scan(struct cfg80211_registered_device *rdev, const struct nw_control
   if (rdev->scan_req || rdev->scan_msg) return -EBUSY;
   if (ssid_bytes % 33 || ssid_bytes / 33 > wiphy->max_scan_ssids || freq_bytes % 4 ||
       freq_bytes / 4 > 256 || ie_bytes > wiphy->max_scan_ie_len) return -EINVAL;
-  unsigned channels = freq_bytes ? freq_bytes / 4 : ieee80211_get_num_supported_channels(wiphy);
-  if (!channels) return -EINVAL;
-  size_t ssid_offset = sizeof(struct cfg80211_scan_request_int) + channels * sizeof(void *);
+  unsigned requested = freq_bytes ? freq_bytes / 4 : 0;
+  unsigned supported = ieee80211_get_num_supported_channels(wiphy);
+  unsigned capacity = requested > supported ? requested : supported;
+  if (!capacity) return -EINVAL;
+  size_t ssid_offset = sizeof(struct cfg80211_scan_request_int) + capacity * sizeof(void *);
   size_t ie_offset = ssid_offset + (ssid_bytes / 33) * sizeof(struct cfg80211_ssid);
   struct cfg80211_scan_request_int *request = kzalloc(ie_offset + ie_bytes, GFP_KERNEL);
   if (!request) return -ENOMEM;
@@ -79,20 +81,26 @@ static int scan(struct cfg80211_registered_device *rdev, const struct nw_control
     request->req.ssids[i].ssid_len = ssids[i * 33];
     memcpy(request->req.ssids[i].ssid, ssids + i * 33 + 1, ssids[i * 33]);
   }
-  for (unsigned i = 0; i < channels && freq_bytes; i++) {
+  /* Airtime requests from airportd name dual-band channel lists; a channel this wiphy does
+   * not register (or that the board/regdomain marks disabled) must not fail the whole scan,
+   * otherwise no networks are returned at all. Skip unknown/disabled entries and fall back
+   * to every supported channel when the requested list leaves none. */
+  bool all_channels = requested == 0;
+  for (unsigned i = 0; i < requested; i++) {
     struct ieee80211_channel *channel = ieee80211_get_channel(wiphy, get_unaligned_le32(freqs + i * 4));
-    if (!channel) { kfree(request); return -EINVAL; }
+    if (!channel) continue;
     if (!(channel->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)))
       request->req.channels[request->req.n_channels++] = channel;
   }
+  if (!request->req.n_channels) all_channels = true;
   for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
-    struct ieee80211_supported_band *supported = wiphy->bands[band];
-    if (!supported) continue;
-    request->req.rates[band] = (1U << supported->n_bitrates) - 1;
-    if (freq_bytes || band == NL80211_BAND_6GHZ) continue;
-    for (unsigned i = 0; i < supported->n_channels; i++)
-      if (!(supported->channels[i].flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)))
-        request->req.channels[request->req.n_channels++] = &supported->channels[i];
+    struct ieee80211_supported_band *band_supported = wiphy->bands[band];
+    if (!band_supported) continue;
+    request->req.rates[band] = (1U << band_supported->n_bitrates) - 1;
+    if (!all_channels || band == NL80211_BAND_6GHZ) continue;
+    for (unsigned i = 0; i < band_supported->n_channels; i++)
+      if (!(band_supported->channels[i].flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)))
+        request->req.channels[request->req.n_channels++] = &band_supported->channels[i];
   }
   if (!request->req.n_channels) { kfree(request); return -EINVAL; }
   request->req.ie = (u8 *)request + ie_offset; request->req.ie_len = ie_bytes;

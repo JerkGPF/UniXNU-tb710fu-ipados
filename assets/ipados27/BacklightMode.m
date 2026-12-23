@@ -247,7 +247,7 @@ static void swizzle_brightness_method(const char *className, const char *selecto
 
 static int gProxySwizzle[3];
 static char gProxyTypes[3][48];
-static void disable_auto_lock(void);
+static void configure_auto_lock(void);
 
 static void swizzle_proxy(Class cls) {
     if (!cls) return;
@@ -303,7 +303,7 @@ static void *brightness_watch(void *unused) {
         swizzle_backlight_control();
         /* cfprefsd is certainly up by now; repeat the idempotent write in case the
          * constructor ran before it and SpringBoard started after. */
-        disable_auto_lock();
+        configure_auto_lock();
         long long last = read_nits(service);
         long long lastWake = read_number(service, CFSTR("tb710fu-wake-seq"));
         if (lastWake < 0) lastWake = 0;
@@ -332,14 +332,20 @@ static void *brightness_watch(void *unused) {
     return NULL;
 }
 
-/* No idle timer on this port (upstream UniXNU seed-data-skip-setup.py --no-auto-dim, from ios-sweet):
- * keep the panel awake and SpringBoard from locking itself. backboardd runs as mobile, the same
- * user SpringBoard reads its preferences as. */
-static void disable_auto_lock(void) {
+/* Priority 3 is "auto-lock/display-off does not happen", not "disable auto-lock".
+ * Remove the earlier seed/backboardd keys that forced dim/sleep off (they made the bug
+ * worse) and let SpringBoard use its native idle timer with a 2-minute auto-lock. */
+static void configure_auto_lock(void) {
     CFStringRef domain = CFSTR("com.apple.springboard");
-    CFPreferencesSetAppValue(CFSTR("SBDisableAutoDim"), kCFBooleanTrue, domain);
-    CFPreferencesSetAppValue(CFSTR("SBDontDimOrLockOnAC"), kCFBooleanTrue, domain);
-    CFPreferencesSetAppValue(CFSTR("SBDisableIdleSleep"), kCFBooleanTrue, domain);
+    CFPreferencesSetAppValue(CFSTR("SBDisableAutoDim"), NULL, domain);
+    CFPreferencesSetAppValue(CFSTR("SBDontDimOrLockOnAC"), NULL, domain);
+    CFPreferencesSetAppValue(CFSTR("SBDisableIdleSleep"), NULL, domain);
+    int minutes = 2;
+    CFNumberRef value = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &minutes);
+    if (value) {
+        CFPreferencesSetAppValue(CFSTR("SBAutoLockTime"), value, domain);
+        CFRelease(value);
+    }
     if (!CFPreferencesAppSynchronize(domain)) {
         NSLog(@"[UniXNU backlight] springboard auto-lock preferences sync failed");
     }
@@ -348,7 +354,7 @@ static void disable_auto_lock(void) {
 __attribute__((constructor)) static void start(void) {
     if (strcmp(getprogname(), "backboardd")) return;
     @autoreleasepool {
-        disable_auto_lock();
+        configure_auto_lock();
         dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW);
         gSetCFProperty = (SetCFPropertyFn)dlsym(RTLD_DEFAULT, "IORegistryEntrySetCFProperty");
         Method method = class_getInstanceMethod(objc_getClass("BrightnessSystemInternal"), sel_registerName("initBLControl:"));

@@ -1148,6 +1148,8 @@ extern "C" void tb710fu_backlight_auto_get_info(uint32_t *out_mlux, int32_t *out
     IOLockUnlock(lock);
 }
 
+static int32_t gAutoManualLevel;
+
 extern "C" bool tb710fu_backlight_auto_override(uint32_t requested, uint32_t *outLevel)
 {
     IOLock *lock = ensure_bl_lock();
@@ -1155,10 +1157,11 @@ extern "C" bool tb710fu_backlight_auto_override(uint32_t requested, uint32_t *ou
     IOLockLock(lock);
     bool override = false;
     uint32_t level = 0u;
-    /* CoreBrightness writes without a finger on the screen are its own echoes (boot fade,
-     * wake restore, republished auto level). A write within 1.5 s of a touch that differs
-     * from the auto level is the user dragging the slider: accept it as a trim instead of
-     * swallowing it. Everything else is an echo and keeps the ALS goal. */
+    /* CoreBrightness writes that match the auto goal or the last published level are its own
+     * echoes (fade, wake restore, republish) and keep the ALS goal. A different value is a
+     * manual slider move: accept it as the new trim even if the finger has just lifted and
+     * CoreBrightness commits the final value a moment later (2 s touch window plus the last
+     * manual target remembered), otherwise the release write would snap back to the old goal. */
     if (gAutoEnabled && gAutoHasLux && gAutoGoalLevel &&
         panel_level_supported() && !tb710fu_backlight_is_off()) {
         const int32_t req = (int32_t)requested;
@@ -1166,11 +1169,27 @@ extern "C" bool tb710fu_backlight_auto_override(uint32_t requested, uint32_t *ou
         const int32_t pub = (int32_t)gAutoLastPublishLevel;
         const bool nearGoal = req >= goal - 40 && req <= goal + 40;
         const bool nearPub = pub > 0 && req >= pub - 40 && req <= pub + 40;
-        if (nearGoal || nearPub || !auto_recent_touch(400000000ull)) {
+        const bool nearManual = gAutoManualLevel > 0 &&
+                                req >= gAutoManualLevel - 40 && req <= gAutoManualLevel + 40;
+        if (nearGoal || nearPub) {
             override = true;
             level = gAutoGoalLevel;
+        } else if (auto_recent_touch(2000000000ull) || nearManual) {
+            const uint64_t nowNs = auto_now_ns();
+            int32_t delta = req - (int32_t)gAutoBaseLevel;
+            if (delta < -2400) delta = -2400;
+            if (delta > 2400) delta = 2400;
+            gAutoTrim = delta;
+            gAutoGoalLevel = clamp_auto_level((int32_t)gAutoBaseLevel + gAutoTrim);
+            gAutoManualLevel = req;
+            gAutoBootEchoLevel = 0u;
+            gAutoLastPublishLevel = requested;
+            gAutoLastPublishNs = nowNs;
+            gAutoHoldUntilNs = nowNs + 1000000000ull;
+            ++gAutoTrimUpdates;
         } else {
-            record_manual_trim_locked(requested);
+            override = true;
+            level = gAutoGoalLevel;
         }
     }
     IOLockUnlock(lock);
