@@ -413,10 +413,9 @@ uint32_t gAutoGoalChanges = 0u;
 uint32_t gAutoTrimUpdates = 0u;
 uint32_t gAutoMinMlux = 0xFFFFFFFFu;
 uint32_t gAutoMaxMlux = 0u;
-/* user88: CoreBrightness's restored slider value arrives after the first ALS jump and must not
- * be mistaken for a manual adjustment; auto levels are published back to the backlight service
+/* CoreBrightness's restored slider value arrives after the first ALS jump and must not be
+ * mistaken for a manual adjustment; auto levels are published back to the backlight service
  * so the UI slider and CoreBrightness model track the kernel loop. */
-uint32_t gAutoBootEchoLevel = 0u;
 uint64_t gAutoLastPublishNs = 0u;
 uint32_t gAutoLastPublishLevel = 0u;
 uint64_t gAutoHoldUntilNs = 0u;
@@ -435,14 +434,8 @@ static uint32_t clamp_auto_level(int32_t v)
     return (uint32_t)v;
 }
 
-static bool auto_touch_seen(void)
-{
-    return &tb710fu_touch_last_mach && tb710fu_touch_last_mach() != 0u;
-}
-
-/* True while the digitizer reported a touch within the trailing window. A CoreBrightness
- * brightness write with no finger on the panel is an echo of its own model (boot fade,
- * wake restore, our republished level), not a manual slider drag. */
+/* True while the digitizer reported a touch within the trailing window. Used only to tell
+ * rapid CoreBrightness echoes from repeated ALS publishes. */
 static bool auto_recent_touch(uint64_t window_ns)
 {
     if (!&tb710fu_touch_last_mach) return false;
@@ -452,47 +445,6 @@ static bool auto_recent_touch(uint64_t window_ns)
     absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
     absolutetime_to_nanoseconds(last, &last_ns);
     return now_ns >= last_ns && (now_ns - last_ns) <= window_ns;
-}
-
-static void record_manual_trim_locked(uint32_t level)
-{
-    if (!gAutoEnabled || !gAutoHasLux || !gAutoBaseLevel || !auto_touch_seen()) {
-        /* Remember what CoreBrightness restored/wrote before the ALS produced a level or
-         * before the user touched the screen; its late echo after the first auto jump must
-         * not become the trim offset. */
-        if (level) gAutoBootEchoLevel = level;
-        return;
-    }
-    const uint64_t nowNs = auto_now_ns();
-    /* A finger that has just left the panel (tapping a Settings switch) must not make the
-     * CoreBrightness fade/restore writes that follow look like a slider drag. Only a touch
-     * that is still on the panel counts, and writes right after an auto publish are echoes. */
-    if (!auto_recent_touch(400000000ull)) {
-        /* no finger on screen: CoreBrightness echo, never a manual trim */
-        if (level) gAutoBootEchoLevel = level;
-        return;
-    }
-    /* Echoes of the level the auto loop already chose or published must not be mistaken
-     * for a manual slider drag. */
-    if (gAutoGoalLevel && level + 40u >= gAutoGoalLevel && level <= gAutoGoalLevel + 40u) return;
-    if (gAutoLastPublishLevel && level + 40u >= gAutoLastPublishLevel && level <= gAutoLastPublishLevel + 40u) return;
-    if (gAutoBootEchoLevel && level + 40u >= gAutoBootEchoLevel && level <= gAutoBootEchoLevel + 40u) return;
-    /* A republish lands back as a property change within a few hundred ms; never treat
-     * that fast return as a finger on the slider. */
-    if (gAutoLastPublishNs != 0u && nowNs >= gAutoLastPublishNs &&
-        nowNs - gAutoLastPublishNs < 700000000ull) return;
-    int32_t delta = (int32_t)level - (int32_t)gAutoBaseLevel;
-    if (delta < -2400) delta = -2400;
-    if (delta > 2400) delta = 2400;
-    gAutoTrim = delta;
-    gAutoGoalLevel = clamp_auto_level((int32_t)gAutoBaseLevel + gAutoTrim);
-    gAutoBootEchoLevel = 0u;
-    gAutoLastPublishLevel = level;
-    gAutoLastPublishNs = nowNs;
-    /* Pause ambient tracking only while the drag is in progress; a five-minute freeze
-     * made every touch look like auto-brightness had stopped working. */
-    gAutoHoldUntilNs = nowNs + 400000000ull;
-    ++gAutoTrimUpdates;
 }
 
 EngineState gEngines[2] = {
@@ -1148,8 +1100,6 @@ extern "C" void tb710fu_backlight_auto_get_info(uint32_t *out_mlux, int32_t *out
     IOLockUnlock(lock);
 }
 
-static int32_t gAutoManualLevel;
-
 extern "C" bool tb710fu_backlight_auto_override(uint32_t requested, uint32_t *outLevel)
 {
     IOLock *lock = ensure_bl_lock();
@@ -1157,11 +1107,10 @@ extern "C" bool tb710fu_backlight_auto_override(uint32_t requested, uint32_t *ou
     IOLockLock(lock);
     bool override = false;
     uint32_t level = 0u;
-    /* CoreBrightness writes that match the auto goal or the last published level are its own
-     * echoes (fade, wake restore, republish) and keep the ALS goal. A different value is a
-     * manual slider move: accept it as the new trim even if the finger has just lifted and
-     * CoreBrightness commits the final value a moment later (2 s touch window plus the last
-     * manual target remembered), otherwise the release write would snap back to the old goal. */
+    /* sheng AppleARMBacklight/QcomQshAls manual-notify model: a brightness request that
+     * differs from the level the ALS loop chose or last published is user intent, never an
+     * echo, so accept it as the new trim regardless of touch or release timing. Only writes
+     * matching the auto goal/published level are CoreBrightness echoes and keep the ALS goal. */
     if (gAutoEnabled && gAutoHasLux && gAutoGoalLevel &&
         panel_level_supported() && !tb710fu_backlight_is_off()) {
         const int32_t req = (int32_t)requested;
@@ -1169,27 +1118,20 @@ extern "C" bool tb710fu_backlight_auto_override(uint32_t requested, uint32_t *ou
         const int32_t pub = (int32_t)gAutoLastPublishLevel;
         const bool nearGoal = req >= goal - 40 && req <= goal + 40;
         const bool nearPub = pub > 0 && req >= pub - 40 && req <= pub + 40;
-        const bool nearManual = gAutoManualLevel > 0 &&
-                                req >= gAutoManualLevel - 40 && req <= gAutoManualLevel + 40;
         if (nearGoal || nearPub) {
             override = true;
             level = gAutoGoalLevel;
-        } else if (auto_recent_touch(2000000000ull) || nearManual) {
+        } else {
             const uint64_t nowNs = auto_now_ns();
             int32_t delta = req - (int32_t)gAutoBaseLevel;
             if (delta < -2400) delta = -2400;
             if (delta > 2400) delta = 2400;
             gAutoTrim = delta;
             gAutoGoalLevel = clamp_auto_level((int32_t)gAutoBaseLevel + gAutoTrim);
-            gAutoManualLevel = req;
-            gAutoBootEchoLevel = 0u;
             gAutoLastPublishLevel = requested;
             gAutoLastPublishNs = nowNs;
             gAutoHoldUntilNs = nowNs + 1000000000ull;
             ++gAutoTrimUpdates;
-        } else {
-            override = true;
-            level = gAutoGoalLevel;
         }
     }
     IOLockUnlock(lock);

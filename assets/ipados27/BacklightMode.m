@@ -340,8 +340,10 @@ static void configure_auto_lock(void) {
     CFPreferencesSetAppValue(CFSTR("SBDisableAutoDim"), NULL, domain);
     CFPreferencesSetAppValue(CFSTR("SBDontDimOrLockOnAC"), NULL, domain);
     CFPreferencesSetAppValue(CFSTR("SBDisableIdleSleep"), NULL, domain);
-    int minutes = 2;
-    CFNumberRef value = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &minutes);
+    /* SBAutoLockTime is stored in seconds (30/60/120/180/240/300; iOS uses 120 for
+     * the 2-minute setting). Writing a raw 2 makes SpringBoard treat the value as invalid. */
+    int seconds = 120;
+    CFNumberRef value = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &seconds);
     if (value) {
         CFPreferencesSetAppValue(CFSTR("SBAutoLockTime"), value, domain);
         CFRelease(value);

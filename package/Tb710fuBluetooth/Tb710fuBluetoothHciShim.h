@@ -250,8 +250,10 @@ struct Tb710fuBtVscShim {
              event == 0x0bu || event == 0x0cu || event == 0x0du || event == 0x16u ||
              event == 0x17u || event == 0x19u || event == 0x1bu || event == 0x1du ||
              event == 0x1fu || event == 0x22u || event == 0x23u || event == 0x2bu ||
-             event == 0x2cu || event == 0x30u || event == 0x31u ||
-             event == 0x36u || event == 0x3bu || event == 0x3cu) && pairLogs < 240u) {
+             event == 0x2cu || event == 0x30u || event == 0x31u || event == 0x32u ||
+             event == 0x33u || event == 0x34u || event == 0x35u || event == 0x36u ||
+             event == 0x38u || event == 0x39u || event == 0x3bu || event == 0x3cu ||
+             event == 0x3du) && pairLogs < 240u) {
             uint8_t d[12] = {};
             const size_t n = len > 3u ? (len - 3u < sizeof(d) ? len - 3u : sizeof(d)) : 0u;
             for (size_t i = 0; i < n; ++i) d[i] = ev[3u + i];

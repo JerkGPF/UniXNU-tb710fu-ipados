@@ -34,7 +34,12 @@ struct nw_board {
   void *(*map_phys)(uint64_t pa, size_t n);
   unsigned diagnostics;                              /* nonzero: also ask the firmware for its receive statistics while frames arrive */
 };
-struct nw_wifi_stats { uint32_t stage, scans, frames, beacons, bss_seen; int last_err; };
+struct nw_wifi_stats {
+  uint32_t stage, scans, frames, beacons, bss_seen; int last_err;
+  /* Last fully submitted regulatory table and cumulative WMI scan activity. */
+  uint32_t tables, high_mhz, has6, table5, table157;
+  uint32_t attempts, foreign5, foreign157, rx5, rx157, finished, reason;
+};
 /* Cumulative buffer counters; snapshots do not reset live ownership counts. */
 struct nw_buffer_stats {
   uint64_t skb_allocations, skb_frees, dma_allocations, dma_frees;

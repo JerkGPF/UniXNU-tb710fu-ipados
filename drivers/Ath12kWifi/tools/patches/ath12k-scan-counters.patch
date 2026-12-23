@@ -1,0 +1,47 @@
+--- a/wmi.c
++++ b/wmi.c
+@@ -2909,6 +2909,15 @@
+ 		}
+ 
+ 		num_sends++;
++	}
++
++	/* The send loop consumes nallchans. Count only a fully submitted table. */
++	{
++		extern void nw_wmi_table_sent(const struct ath12k_wmi_channel_arg *,
++					      unsigned, unsigned, unsigned);
++
++		nw_wmi_table_sent(arg->channel, channel_arg - arg->channel,
++				  KHZ_TO_MHZ(ar->freq_range.end_freq), ar->supports_6ghz);
+ 	}
+ 
+ 	return 0;
+@@ -7279,6 +7288,12 @@
+ 		   status->freq, status->band, status->signal,
+ 		   status->rate_idx);
+ 
++	if (ieee80211_is_beacon(hdr->frame_control) ||
++	    ieee80211_is_probe_resp(hdr->frame_control)) {
++		extern void nw_wmi_discovery_rx(unsigned);
++
++		nw_wmi_discovery_rx(status->freq);
++	}
+ 	ieee80211_rx_ni(ath12k_ar_to_hw(ar), skb);
+ 
+ exit:
+@@ -7390,6 +7405,15 @@
+ 		   le32_to_cpu(scan_ev.scan_id),
+ 		   le32_to_cpu(scan_ev.vdev_id),
+ 		   ath12k_scan_state_str(ar->scan.state), ar->scan.state);
++
++	/* No printing or allocation while ar->data_lock is held. */
++	{
++		extern void nw_wmi_scan_event(unsigned, unsigned, unsigned);
++
++		nw_wmi_scan_event(le32_to_cpu(scan_ev.event_type),
++				  le32_to_cpu(scan_ev.channel_freq),
++				  le32_to_cpu(scan_ev.reason));
++	}
+ 
+ 	switch (le32_to_cpu(scan_ev.event_type)) {
+ 	case WMI_SCAN_EVENT_STARTED:

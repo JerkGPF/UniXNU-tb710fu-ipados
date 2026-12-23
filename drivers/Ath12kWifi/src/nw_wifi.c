@@ -11,6 +11,10 @@
 #include "nw_board.h"
 #include "nw_events.h"
 #include "nw_control_endpoint.h"
+#include "nw_cfg80211_control.h"
+#include "nw_scan_policy.h"
+#include "reg.h"
+#include "wmi.h"
 #include "pci.h"
 #include "dp_cmn.h"
 #include <linux/mhi.h>
@@ -24,7 +28,82 @@ extern unsigned int ath12k_debug_mask;
 
 struct nw_wifi_stats nw_wifi_stats;
 static struct ieee80211_hw *g_hw;
-void nw_wifi_hw_ready(struct ieee80211_hw *hw) { g_hw = hw; }
+static struct nw_scan_sync channel_sync;
+
+/* These callbacks also run under the ath12k data lock. Never allocate,
+ * print or take a second lock in the scan event and management RX paths. */
+static unsigned count_one(uint32_t *counter) {
+  return __atomic_add_fetch(counter, 1u, __ATOMIC_RELAXED);
+}
+
+void nw_wmi_table_sent(const struct ath12k_wmi_channel_arg *channels, unsigned count,
+                       unsigned high, unsigned six) {
+  unsigned five = 0, target = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    const unsigned mhz = channels[i].mhz;
+    if (mhz >= 5000 && mhz < 5925) ++five;
+    if (mhz == 5785) target = 1;
+  }
+  __atomic_store_n(&nw_wifi_stats.high_mhz, high, __ATOMIC_RELAXED);
+  __atomic_store_n(&nw_wifi_stats.has6, six, __ATOMIC_RELAXED);
+  __atomic_store_n(&nw_wifi_stats.table5, five, __ATOMIC_RELAXED);
+  __atomic_store_n(&nw_wifi_stats.table157, target, __ATOMIC_RELAXED);
+  __atomic_add_fetch(&nw_wifi_stats.tables, 1u, __ATOMIC_RELEASE);
+}
+
+void nw_wmi_scan_event(unsigned type, unsigned mhz, unsigned reason) {
+  if (type == WMI_SCAN_EVENT_FOREIGN_CHAN) {
+    if (mhz >= 5000 && mhz < 5925) count_one(&nw_wifi_stats.foreign5);
+    if (mhz == 5785) count_one(&nw_wifi_stats.foreign157);
+  } else if (type == WMI_SCAN_EVENT_COMPLETED || type == WMI_SCAN_EVENT_DEQUEUED ||
+             type == WMI_SCAN_EVENT_START_FAILED) {
+    __atomic_store_n(&nw_wifi_stats.reason, reason, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&nw_wifi_stats.finished, 1u, __ATOMIC_RELEASE);
+  }
+}
+
+void nw_wmi_discovery_rx(unsigned mhz) {
+  if (mhz >= 5000 && mhz < 5925) count_one(&nw_wifi_stats.rx5);
+  if (mhz == 5785) count_one(&nw_wifi_stats.rx157);
+}
+
+void nw_wmi_scan_result(unsigned radio, const u32 *mhz, unsigned count, int result) {
+  const struct nw_scan_list_info info = nw_scan_list_info_get(mhz, count);
+  lx_log(6, "wifi: wmi scan pdev=%u channels=%u five=%u ch157=%u rc=%d seq=%u",
+         radio, count, info.band5, info.ch157, result, count_one(&nw_wifi_stats.attempts));
+}
+
+static void reset_channel_sync(void) {
+  nw_scan_reset(&channel_sync);
+}
+
+static int send_radio_channels(void *context, unsigned int index) {
+  struct ath12k_hw *ah = context;
+  struct ath12k *ar = ath12k_ah_to_ar(ah, index);
+  if (!ar) return -ENODEV;
+  int result = ath12k_reg_update_chan_list(ar, false);
+  lx_log(result ? 3 : 6, "wifi: sync scan channel list pdev=%u -> %d", index, result);
+  return result;
+}
+
+/* Called on the wireless worker with the wiphy locked, after dev_open.
+ * Use ath12k's own frequency limits and regulatory flags. Country selection,
+ * 11d and subsequent regulatory changes stay with the native driver. */
+static int sync_radio_channels(struct wiphy *wiphy) {
+  if (!g_hw || g_hw->wiphy != wiphy || !g_hw->priv) return -ENODEV;
+  struct ath12k_hw *ah = g_hw->priv;
+  if (ah->state != ATH12K_HW_STATE_ON) {
+    reset_channel_sync();
+    return -ENETDOWN;
+  }
+  return nw_scan_sync_radios(&channel_sync, ah->num_radio, send_radio_channels, ah);
+}
+
+void nw_wifi_hw_ready(struct ieee80211_hw *hw) {
+  g_hw = hw;
+  reset_channel_sync();
+  nw_cfg80211_set_reg_hooks(sync_radio_channels, reset_channel_sync);
+}
 int lx_init_cfg80211_init(void);
 int lx_init_ieee80211_init(void);
 void lx_exit_cfg80211_exit(void);
@@ -301,6 +380,8 @@ int nw_wifi_step(void) {
   return moved || nw_mainline_pending() || nw_wifi_control_pending() || lx_next_wait_ms(1000) == 0; }
 void nw_wifi_stop(void) {
   nw_mainline_shutdown(); nw_wifi_control_shutdown();
+  nw_cfg80211_set_reg_hooks(NULL, NULL);
+  reset_channel_sync();
   if (pci_started) { ath12k_wifi7_pci_exit(); pci_started = false; }
   if (qrtr_started) { nw_qrtr_mhi_unregister(); qrtr_started = false; }
   if (mhi_started) { bus_unregister(&mhi_bus_type); mhi_started = false; }

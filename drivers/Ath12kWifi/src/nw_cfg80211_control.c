@@ -8,9 +8,12 @@
 #include "cfg80211/trace.h"
 #include "nw_control_endpoint.h"
 #include "nw_cfg80211_control.h"
+#include "nw_scan_policy.h"
 
 static struct net_device *primary;
 static struct nw_cfg80211_observer observer;
+static int (*reg_sync_hook)(struct wiphy *wiphy);
+static void (*reg_reset_hook)(void);
 static uint64_t owner, generation = 1;
 static struct work_struct ready_work;
 static bool sa_query_registered;
@@ -20,6 +23,10 @@ static struct bss_snapshot *snapshot;
 
 void nw_cfg80211_observe(const struct nw_cfg80211_observer *value) {
   if (value) observer = *value; else memset(&observer, 0, sizeof(observer));
+}
+void nw_cfg80211_set_reg_hooks(int (*sync_fn)(struct wiphy *wiphy), void (*reset_fn)(void)) {
+  reg_sync_hook = sync_fn;
+  reg_reset_hook = reset_fn;
 }
 struct net_device *nw_cfg80211_primary(void) { return primary; }
 int nw_cfg80211_event_begin(struct nw_control_builder *b, void *bytes, size_t size, unsigned operation, int status) {
@@ -56,6 +63,10 @@ static bool cipher_supported(struct wiphy *wiphy, u32 cipher) {
   for (int i = 0; i < wiphy->n_cipher_suites; i++) if (wiphy->cipher_suites[i] == cipher) return true;
   return false;
 }
+static void close_primary(void) {
+  dev_close(primary);
+  if (reg_reset_hook) reg_reset_hook();
+}
 static int scan(struct cfg80211_registered_device *rdev, const struct nw_control_view *view) {
   struct wiphy *wiphy = &rdev->wiphy;
   size_t ssid_bytes, freq_bytes, ie_bytes;
@@ -89,7 +100,7 @@ static int scan(struct cfg80211_registered_device *rdev, const struct nw_control
   for (unsigned i = 0; i < requested; i++) {
     struct ieee80211_channel *channel = ieee80211_get_channel(wiphy, get_unaligned_le32(freqs + i * 4));
     if (!channel) continue;
-    if (!(channel->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)))
+    if (nw_scan_channel_usable(channel))
       request->req.channels[request->req.n_channels++] = channel;
   }
   if (!request->req.n_channels) all_channels = true;
@@ -99,17 +110,31 @@ static int scan(struct cfg80211_registered_device *rdev, const struct nw_control
     request->req.rates[band] = (1U << band_supported->n_bitrates) - 1;
     if (!all_channels || band == NL80211_BAND_6GHZ) continue;
     for (unsigned i = 0; i < band_supported->n_channels; i++)
-      if (!(band_supported->channels[i].flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)))
+      if (nw_scan_channel_usable(&band_supported->channels[i]))
         request->req.channels[request->req.n_channels++] = &band_supported->channels[i];
   }
   if (!request->req.n_channels) { kfree(request); return -EINVAL; }
+  /* A directed scan on a passive channel must listen for beacons. On mixed
+   * scans cfg80211/ath12k still enforces each channel's original flags. */
+  bool passive = true;
+  for (unsigned i = 0; i < request->req.n_channels; i++)
+    if (!nw_scan_passive_only(request->req.channels[i])) { passive = false; break; }
+  if (passive) request->req.n_ssids = 0;
+  if (reg_sync_hook) {
+    int sync = reg_sync_hook(wiphy);
+    if (sync) { kfree(request); return sync; }
+  }
   request->req.ie = (u8 *)request + ie_offset; request->req.ie_len = ie_bytes;
   if (ie_bytes) memcpy((u8 *)request->req.ie, ies, ie_bytes);
   eth_broadcast_addr(request->req.bssid);
   request->req.wdev = primary->ieee80211_ptr; request->req.wiphy = wiphy;
   request->req.scan_start = jiffies; request->req.tsf_report_link_id = -1;
+  const unsigned one_mhz = request->req.n_channels == 1 ? request->req.channels[0]->center_freq : 0;
+  const unsigned total = request->req.n_channels, probes = request->req.n_ssids;
   rdev->scan_req = request;
   int result = cfg80211_scan(rdev);
+  lx_log(6, "wifi: scan start gen=%llu channels=%u one_mhz=%u probes=%u rc=%d",
+         (unsigned long long)generation, total, one_mhz, probes, result);
   if (result) { rdev->scan_req = NULL; kfree(request); return result; }
   dev_hold(primary); nl80211_send_scan_start(rdev, primary->ieee80211_ptr);
   return 0;
@@ -167,7 +192,7 @@ static struct cfg80211_bss *find_bss(struct cfg80211_registered_device *rdev, co
   if (!bssid || !is_valid_ether_addr(bssid) || !ssid || !ssid_length || ssid_length > 32 ||
       nw_control_get_u32(request, NW_CONTROL_ATTR_FREQUENCY, &frequency)) return NULL;
   struct ieee80211_channel *channel = ieee80211_get_channel(&rdev->wiphy, frequency);
-  if (!channel || (channel->flags & IEEE80211_CHAN_DISABLED)) return NULL;
+  if (!channel || !nw_scan_channel_usable(channel)) return NULL;
   return cfg80211_get_bss(&rdev->wiphy, channel, bssid, ssid, ssid_length, IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
 }
 static int authenticate(struct cfg80211_registered_device *rdev, const struct nw_control_view *request) {
@@ -275,12 +300,14 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
     for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
       struct ieee80211_supported_band *supported = rdev->wiphy.bands[band];
       if (!supported) continue;
-      for (unsigned i = 0; i < supported->n_channels; i++, at++) {
+      for (unsigned i = 0; i < supported->n_channels; i++) {
         struct ieee80211_channel *channel = &supported->channels[i];
+        if (!nw_scan_channel_usable(channel)) continue;
         put_unaligned_le32(channel->center_freq, records + at * 16);
         put_unaligned_le32(channel->flags, records + at * 16 + 4);
         put_unaligned_le32(channel->max_power, records + at * 16 + 8);
         put_unaligned_le32(band, records + at * 16 + 12);
+        at++;
       }
     }
     int result = nw_control_put(reply, NW_CONTROL_ATTR_CHANNELS, records, at * 16);
@@ -390,7 +417,7 @@ static void closed(void *unused, uint64_t session) {
     wiphy_lock(primary->ieee80211_ptr->wiphy);
     cfg80211_mlme_unregister_socket(primary->ieee80211_ptr, 1); sa_query_registered = false;
     wiphy_unlock(primary->ieee80211_ptr->wiphy);
-    dev_close(primary); rtnl_unlock();
+    close_primary(); rtnl_unlock();
   }
 }
 /* A stopped interface completes a scan in flight through net/wireless/core.c
@@ -414,7 +441,7 @@ static void drop_scan_msg(void) {
 int nw_cfg80211_begin_attempt(void) {
   if (!owner || !primary) return -ENOTCONN;
   if (!radio_enabled) return -ERFKILL;
-  rtnl_lock(); dev_close(primary); netif_carrier_off(primary); generation++; snapshot_free(); rtnl_unlock();
+  rtnl_lock(); close_primary(); netif_carrier_off(primary); generation++; snapshot_free(); rtnl_unlock();
   /* Drain deferred mac80211/ath12k teardown work and RCU callbacks before
    * reopening the interface so band switches match a clean power cycle. */
   lx_pump();
@@ -430,7 +457,7 @@ int nw_cfg80211_set_power(int enabled) {
   if (!primary) return -ENODEV;
   if (radio_enabled == !!enabled && (!enabled || netif_running(primary))) return 0;
   rtnl_lock();
-  if (!enabled) { radio_enabled = false; dev_close(primary); }
+  if (!enabled) { radio_enabled = false; close_primary(); }
   generation++; snapshot_free();
   int result = enabled ? dev_open(primary, NULL) : 0;
   if (enabled) radio_enabled = result == 0;
@@ -451,6 +478,7 @@ int nl80211_init(void) {
 }
 void nl80211_exit(void) {
   nw_wifi_control_shutdown(); cancel_work_sync(&ready_work); snapshot_free();
+  if (reg_reset_hook) reg_reset_hook();
   if (primary) { dev_put(primary); primary = NULL; }
   owner = 0;
 }
@@ -459,6 +487,7 @@ void nl80211_notify_iface(struct cfg80211_registered_device *rdev, struct wirele
   if (command == NL80211_CMD_NEW_INTERFACE && !primary && wdev->iftype == NL80211_IFTYPE_STATION && wdev->netdev) {
     primary = wdev->netdev; dev_hold(primary); queue_work(system_wq, &ready_work);
   } else if (command == NL80211_CMD_DEL_INTERFACE && primary == wdev->netdev) {
+    if (reg_reset_hook) reg_reset_hook();
     cancel_work_sync(&ready_work); dev_put(primary); primary = NULL; sa_query_registered = false; snapshot_free();
   }
 }

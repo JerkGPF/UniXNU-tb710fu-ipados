@@ -1,0 +1,60 @@
+--- a/reg.c
++++ b/reg.c
+@@ -298,35 +298,45 @@
+ 	ar->freq_range.start_freq = 0;
+ 	ar->freq_range.end_freq = 0;
+ 
++	/* WMI capabilities are bit masks. The band array uses nl80211 indices. */
+ 	if (supported_bands & WMI_HOST_WLAN_2GHZ_CAP) {
+ 		if (ab->hw_params->single_pdev_only) {
+-			phy_id = ar->pdev->cap.band[WMI_HOST_WLAN_2GHZ_CAP].phy_id;
++			phy_id = ar->pdev->cap.band[NL80211_BAND_2GHZ].phy_id;
+ 			reg_cap = &ab->hal_reg_cap[phy_id];
+ 		}
+ 
+ 		freq_low = max(reg_cap->low_2ghz_chan, ab->reg_freq_2ghz.start_freq);
+ 		freq_high = min(reg_cap->high_2ghz_chan, ab->reg_freq_2ghz.end_freq);
+ 
+-		ath12k_mac_update_freq_range(ar, freq_low, freq_high);
+-	}
+-
+-	if (supported_bands & WMI_HOST_WLAN_5GHZ_CAP && !ar->supports_6ghz) {
+-		if (ab->hw_params->single_pdev_only) {
+-			phy_id = ar->pdev->cap.band[WMI_HOST_WLAN_5GHZ_CAP].phy_id;
+-			reg_cap = &ab->hal_reg_cap[phy_id];
+-		}
+-
++		if (freq_low && freq_low <= freq_high)
++			ath12k_mac_update_freq_range(ar, freq_low, freq_high);
++	}
++
++	if ((supported_bands & WMI_HOST_WLAN_5GHZ_CAP) &&
++	    ab->hw_params->single_pdev_only) {
++		phy_id = ar->pdev->cap.band[NL80211_BAND_5GHZ].phy_id;
++		reg_cap = &ab->hal_reg_cap[phy_id];
++	}
++
++	/* A single pdev can expose both 5 GHz and 6 GHz. As at registration,
++	 * include each populated band independently. The actual channel table
++	 * still excludes disabled channels and preserves passive and DFS flags.
++	 */
++	if ((supported_bands & WMI_HOST_WLAN_5GHZ_CAP) &&
++	    ar->mac.sbands[NL80211_BAND_5GHZ].channels) {
+ 		freq_low = max(reg_cap->low_5ghz_chan, ab->reg_freq_5ghz.start_freq);
+ 		freq_high = min(reg_cap->high_5ghz_chan, ab->reg_freq_5ghz.end_freq);
+ 
+-		ath12k_mac_update_freq_range(ar, freq_low, freq_high);
++		if (freq_low && freq_low <= freq_high)
++			ath12k_mac_update_freq_range(ar, freq_low, freq_high);
+ 	}
+ 
+ 	if (supported_bands & WMI_HOST_WLAN_5GHZ_CAP && ar->supports_6ghz) {
+ 		freq_low = max(reg_cap->low_5ghz_chan, ab->reg_freq_6ghz.start_freq);
+ 		freq_high = min(reg_cap->high_5ghz_chan, ab->reg_freq_6ghz.end_freq);
+ 
+-		ath12k_mac_update_freq_range(ar, freq_low, freq_high);
++		if (freq_low && freq_low <= freq_high)
++			ath12k_mac_update_freq_range(ar, freq_low, freq_high);
+ 	}
+ 
+ 	/* If one of the radios within ah has already updated the regd for

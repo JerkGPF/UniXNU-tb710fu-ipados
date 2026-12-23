@@ -1889,6 +1889,12 @@ extern "C" void tb710fu_wifi_cdc_command(const char *arg)
                nw_wifi_stats.stage, st.state, st.result,
                st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5],
                st.channels, nw_wifi_stats.bss_seen, nw_wifi_stats.frames, (unsigned)gMsiCount);
+        printf("TB710FU Wifi: tables=%u high_mhz=%u has6=%u table5=%u table157=%u\n",
+               nw_wifi_stats.tables, nw_wifi_stats.high_mhz, nw_wifi_stats.has6,
+               nw_wifi_stats.table5, nw_wifi_stats.table157);
+        printf("TB710FU Wifi: attempts=%u finished=%u reason=%u foreign5=%u foreign157=%u rx5=%u rx157=%u\n",
+               nw_wifi_stats.attempts, nw_wifi_stats.finished, nw_wifi_stats.reason,
+               nw_wifi_stats.foreign5, nw_wifi_stats.foreign157, nw_wifi_stats.rx5, nw_wifi_stats.rx157);
         onScanDone();
         return;
     }

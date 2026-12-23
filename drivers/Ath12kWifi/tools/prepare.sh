@@ -105,6 +105,13 @@ old = '\tscan_links_map = ~ahvif->links_map & ATH12K_SCAN_LINKS_MASK;\n'
 assert s.count(old) == 1, "mac.c scan link mark"
 s = s.replace(old, '\tif (!ahvif->links_map)\n\t\treturn 0;\n' + old, 1)
 assert 'void nw_board_mac' in s, "mac.c include mark"
+# Count the actual per-radio frequency list after the WMI submission call.
+# Leave the request, return code and scan completion handling untouched.
+mark = '\tret = ath12k_wmi_send_scan_start_cmd(ar, arg);\n'
+assert s.count(mark) == 1, "mac.c WMI scan submission mark"
+s = s.replace(mark, mark + (
+    '\t{ extern void nw_wmi_scan_result(unsigned, const u32 *, unsigned, int);\n'
+    '\t  nw_wmi_scan_result(ar->pdev_idx, arg->chan_list, arg->num_chan, ret); }\n'), 1)
 if os.path.lexists(dst): os.remove(dst)
 open(dst, 'w').write(s)
 PY

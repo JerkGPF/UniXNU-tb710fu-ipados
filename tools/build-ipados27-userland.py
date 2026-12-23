@@ -36,7 +36,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 WPA_ARCHIVE_SHA256 = '08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6'
 BACKBOARDD_SHA256 = 'fbba7fd2925990dd859b24629ecab5cdbf6f2fac8c1c357ec0f9e412ded75559'
-BACKLIGHT_MODE_SHA256 = '7d90b8431cbe656a953caf8b78c1ff2f6e26f68c4040e77852834d2e581bece1'
+BACKLIGHT_MODE_SHA256 = '7b0456114ccc8941b88c8f55e6c5347e5ce16754f8794ae4534577a11e65188e'
+AUTOLOCK_PREFS_SHA256 = '750a36220450f1893c861cadcbd4a6f856df57bebeb5cd64285443e965591faa'
 BACKLIGHT_DYLIB = '/usr/lib/UniXNUBacklightMode.dylib'
 
 
@@ -233,6 +234,8 @@ def build_backlight_mode(inputs, work, out, pagesize):
         raise SystemExit('vendored backboardd hash mismatch')
     if sha(inputs / 'BacklightMode.m') != BACKLIGHT_MODE_SHA256:
         raise SystemExit('vendored BacklightMode.m hash mismatch')
+    if sha(inputs / 'AutoLockPrefs.m') != AUTOLOCK_PREFS_SHA256:
+        raise SystemExit('vendored AutoLockPrefs.m hash mismatch')
     sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
     dylib = out / 'bluetooth-lib/UniXNUBacklightMode.dylib'
     flags = ['-target', 'arm64e-apple-ios27.0', '-isysroot', sdk, '-fobjc-arc', '-O2',
@@ -258,7 +261,18 @@ def build_backlight_mode(inputs, work, out, pagesize):
         raise SystemExit('backboardd identifier changed')
     if codesign_entitlements(target) != before_entitlements:
         raise SystemExit('backboardd entitlements changed')
-    print(f'patched backboardd: {target} ({target.stat().st_size} B), hook {dylib}')
+    # Early auto-lock preference writer, started as a LaunchDaemon (mobile user) in the
+    # boot daemon batch so SBAutoLockTime is on disk before SpringBoard reads it.
+    tool = out / 'wifi-bin/unixnu-autolock'
+    tool_flags = ['-target', 'arm64e-apple-ios27.0', '-isysroot', sdk, '-fobjc-arc', '-O2',
+                  '-Wall', '-Wextra', '-Werror', '-framework', 'Foundation', '-framework',
+                  'CoreFoundation']
+    run(['xcrun', 'clang', *tool_flags, inputs / 'AutoLockPrefs.m', '-o', tool])
+    tool.chmod(0o755)
+    run(['codesign', '--force', '--sign', '-', '--pagesize', str(pagesize),
+         '--digest-algorithm', 'sha256', '--identifier', 'org.unixnu.autolock', tool])
+    run(['codesign', '--verify', '--strict', tool])
+    print(f'patched backboardd: {target} ({target.stat().st_size} B), hook {dylib}, autolock {tool}')
 
 
 def main():
@@ -278,7 +292,7 @@ def main():
     out.mkdir(parents=True)
     runtime = load_runtime_builder(args.unixnu)
 
-    for required in ('bluetoothd', 'backboardd', 'BacklightMode.m', 'launchd.plist',
+    for required in ('bluetoothd', 'backboardd', 'BacklightMode.m', 'AutoLockPrefs.m', 'launchd.plist',
                      'foreground_user_endpoints.plist', 'wpa_supplicant-2.12.tar.gz',
                      'aw88461_tb710fu.bin', 'vpu33_4v.mbn'):
         if not (inputs / required).is_file():
@@ -346,6 +360,13 @@ def main():
             'StandardErrorPath': '/private/var/ngpu/wpa.err',
         }
         (daemons / 'org.unixnu.wifi.supplicant.plist').write_bytes(plistlib.dumps(job))
+        autolock_job = {
+            'Label': 'org.unixnu.autolock',
+            'ProgramArguments': ['/usr/libexec/unixnu-autolock'],
+            'RunAtLoad': True, 'UserName': 'mobile', 'ProcessType': 'Standard',
+            'ThrottleInterval': 1,
+        }
+        (daemons / 'org.unixnu.autolock.plist').write_bytes(plistlib.dumps(autolock_job))
         cache = out / 'xpc/launchd.plist'
         merge = runtime.merge_launchd_cache(inputs / 'launchd.plist', daemons, cache,
                                             job_overrides=bt_report['launchd_job_overrides'])
@@ -360,6 +381,7 @@ def main():
             'bluetooth-lib/QcaBTType0.dylib': cdhash(out / 'bluetooth-lib/QcaBTType0.dylib'),
             'bluetooth-lib/UniXNUBacklightMode.dylib': cdhash(out / 'bluetooth-lib/UniXNUBacklightMode.dylib'),
             'wifi-bin/backboardd': cdhash(out / 'wifi-bin/backboardd'),
+            'wifi-bin/unixnu-autolock': cdhash(out / 'wifi-bin/unixnu-autolock'),
             'wifi-bin/unixnu-wpa_supplicant': cdhash(out / 'wifi-bin/unixnu-wpa_supplicant'),
             'audio/Tb710fuAudio.driver/Tb710fuAudio': cdhash(out / 'audio/Tb710fuAudio.driver/Tb710fuAudio'),
             'xpc/launchd.plist': signature['cdhash'],
@@ -373,6 +395,7 @@ def main():
             'bluetoothd_input_sha256': sha(inputs / 'bluetoothd'),
             'backboardd_input_sha256': BACKBOARDD_SHA256,
             'backlight_mode_input_sha256': BACKLIGHT_MODE_SHA256,
+            'autolock_prefs_input_sha256': AUTOLOCK_PREFS_SHA256,
             'aw88461_acf_input_sha256': sha(inputs / 'aw88461_tb710fu.bin'),
             'launchd_merge': {key: merge[key] for key in ('original_jobs', 'added_jobs', 'job_overrides')},
             'cdhashes': hashes,

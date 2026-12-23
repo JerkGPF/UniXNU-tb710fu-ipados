@@ -288,13 +288,19 @@ static int install_profile(struct wpa_supplicant *supplicant, const u8 *ssid, si
               password_length ? "WPA-PSK WPA-PSK-SHA256" : "NONE");
   if (command(supplicant, text, 0)) goto fail;
   if (password_length) {
-    char encoded[4 * 64 + 1];
+    char encoded[64 + 1];
+    if (!password || password_length < 8 || password_length > 64) goto fail;
+    for (size_t i = 0; i < password_length; ++i) {
+      const u8 c = (u8)password[i];
+      if (c < 0x20 || c == 0x7f) goto fail;
+    }
+    os_memcpy(encoded, password, password_length);
+    encoded[password_length] = 0;
     if (password_length == 64) {
-      os_memcpy(encoded, password, 64);
-      encoded[64] = 0;
       os_snprintf(text, sizeof(text), "SET_NETWORK %d psk %s", id, encoded);
     } else {
-      printf_encode(encoded, sizeof(encoded), (const u8 *)password, password_length);
+      /* The local ctrl_iface parser takes the bytes between the first and
+       * last quote verbatim. Escaping here changes the passphrase. */
       os_snprintf(text, sizeof(text), "SET_NETWORK %d psk \"%s\"", id, encoded);
     }
     {
