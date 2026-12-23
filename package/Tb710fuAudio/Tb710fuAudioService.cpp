@@ -158,12 +158,17 @@ IOReturn Tb710fuAudioUserClient::externalMethod(uint32_t selector, IOExternalMet
         return device->setVolume((int32_t)first) ? kIOReturnNotReady : kIOReturnSuccess;
     case kTb710fuAudioSetMute:
         return device->setMute(first ? 1u : 0u) ? kIOReturnNotReady : kIOReturnSuccess;
-    case kTb710fuAudioStart:
-        startedStreams |= first ? first : 3u;
-        return device->startStop(first ? first : 3u, 1) ? kIOReturnNotReady : kIOReturnSuccess;
-    case kTb710fuAudioStop:
-        startedStreams &= ~(first ? first : 3u);
-        return device->startStop(first ? first : 3u, 0) ? kIOReturnNotReady : kIOReturnSuccess;
+    case kTb710fuAudioStart: {
+        const uint32_t streams = (first ? first : 3u) & 3u;
+        const int rc = device->startStop(streams, 1);
+        if (!rc) startedStreams |= streams;
+        return rc ? kIOReturnNotReady : kIOReturnSuccess;
+    }
+    case kTb710fuAudioStop: {
+        const uint32_t streams = (first ? first : 3u) & 3u;
+        startedStreams &= ~streams;
+        return device->startStop(streams, 0) ? kIOReturnNotReady : kIOReturnSuccess;
+    }
     case kTb710fuAudioCommitPlayback: {
         const int rc = device->commitPlayback(first);
         if (rc) __atomic_fetch_add(&native_tb710fu_audio_client[8], 1, __ATOMIC_RELAXED);

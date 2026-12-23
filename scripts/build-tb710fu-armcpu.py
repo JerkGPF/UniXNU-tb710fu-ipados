@@ -75,21 +75,30 @@ def sha(path):
 
 def transform_armcpu(text):
     patches = (
-        # Static kernel linking does not resolve weak_import symbols that TB710FU's
-        # XNU does not define (PSCI CPU_SUSPEND idle parking hooks from UniXNU-sheng).
-        # Provide weak zero/null definitions so libArmCpu.a links cleanly into mach_kernel.
+        # Static kernel linking does not resolve weak_import symbols. XNU (0028)
+        # provides arm64_platform_idle_enter_hook / arm64_platform_idle_resume_hook
+        # and Tb710fuBacklightPm.cpp provides native_legacy_panel_off; keep only
+        # the remaining UniXNU-sheng symbols weak.
         ('extern "C" boolean_t (*arm64_platform_idle_enter_hook) (cpu_id_t cpu_id, boolean_t no_local_timer,\n'
          '                                                        boolean_t (*migrate_local_timers) (void)) __attribute__((weak_import));\n'
          'extern "C" void (*arm64_platform_idle_resume_hook) (cpu_id_t cpu_id) __attribute__((weak_import));\n'
          'extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n'
+         'extern "C" volatile uint32_t native_external_display_active __attribute__((weak_import));\n'
          'extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));\n'
          'extern "C" bool sheng_sched_has_active_gpu_render (void) __attribute__((weak_import));',
          'extern "C" __attribute__((weak)) boolean_t (*arm64_platform_idle_enter_hook) (cpu_id_t cpu_id, boolean_t no_local_timer,\n'
-         '                                                                              boolean_t (*migrate_local_timers) (void)) = nullptr;\n'
-         'extern "C" __attribute__((weak)) void (*arm64_platform_idle_resume_hook) (cpu_id_t cpu_id) = nullptr;\n'
-         'extern "C" __attribute__((weak)) volatile uint32_t native_legacy_panel_off = 0;\n'
+         '                                                                              boolean_t (*migrate_local_timers) (void));\n'
+         'extern "C" __attribute__((weak)) void (*arm64_platform_idle_resume_hook) (cpu_id_t cpu_id);\n'
+         'extern "C" __attribute__((weak)) volatile uint32_t native_legacy_panel_off;\n'
+         'extern "C" __attribute__((weak)) volatile uint32_t native_external_display_active = 0;\n'
          'extern "C" __attribute__((weak)) volatile uint32_t sheng_system_sleeping = 0;\n'
          'extern "C" __attribute__((weak)) bool sheng_sched_has_active_gpu_render (void) { return false; }'),
+        # Enable PSCI CPU_SUSPEND idle core power-down during panel-off by default
+        # (mode 1; pass armcpu-psci-idle=0 to disable) without consuming boot-args bytes.
+        ('    unsigned psciIdle = 0;\n'
+         '    PE_parse_boot_argn ("armcpu-psci-idle", &psciIdle, sizeof (psciIdle));',
+         '    unsigned psciIdle = 1;\n'
+         '    PE_parse_boot_argn ("armcpu-psci-idle", &psciIdle, sizeof (psciIdle));'),
         # Enable platform sleep by default (pass platform-sleep=0 to disable)
         # without adding bytes to the 1024-byte boot-args budget.
         ('    unsigned sleep = 0;\n'
@@ -104,9 +113,9 @@ def transform_armcpu(text):
         # after reading IAR1 so active priority drops and does not block timer/wake IRQs.
         ('  if (id < 1020) { __asm__ volatile ("msr icc_eoir1_el1, %0\\n\\tisb" :: "r" (id) : "memory"); }',
          '  if (id < 1020 || id >= 8192) { __asm__ volatile ("msr icc_eoir1_el1, %0\\n\\tisb" :: "r" (id) : "memory"); }'),
-        # Allow board->should_wake timer ticks (20 ms / 50 Hz) to arm sleep even when
-        # wake_spi_count == 0 and gSleepWakeAfterS == 0. Matches Tb710fuWakeFilter's
-        # 2-sample 20 ms debounce contract so quick power-button taps are never missed.
+        # Allow board->should_wake timer ticks (50 ms / 20 Hz) to arm sleep even when
+        # wake_spi_count == 0 and gSleepWakeAfterS == 0. Cuts sleep timer wakeups 2.5x
+        # vs 50 Hz while keeping Tb710fuWakeFilter's 2-sample debounce at 100 ms.
         ('  if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER) {\n'
          '    st.unarmed = st.unarmed + 1;\n'
          '    st.last_reason = ArmcpuWakeNone;\n'
@@ -114,7 +123,7 @@ def transform_armcpu(text):
          '    return;\n'
          '  }\n'
          '  const uint64_t tickTicks = board != nullptr && board->tick != nullptr && board->tick_s != 0 ? uint64_t (board->tick_s) * gCounterHz : 0;',
-         '  const uint64_t tickTicks = board && board->should_wake ? gCounterHz / 50u : 0;\n'
+         '  const uint64_t tickTicks = board && board->should_wake ? gCounterHz / 20u : 0;\n'
          '  if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER && tickTicks == 0) {\n'
          '    st.unarmed = st.unarmed + 1;\n'
          '    st.last_reason = ArmcpuWakeNone;\n'
@@ -222,9 +231,11 @@ def main():
     target = load_helper('tb710fu_armcpu_target', framework / 'scripts/kernel_target.py')
 
     driver = tree / 'refer/Tb710fuArmCpu'
+    if not driver.exists():
+        driver = framework / 'out/feeds/ArmCpu-55c46b3e'
     src = driver / 'ArmCpu.cpp'
     revision = subprocess.check_output(['git', '-C', str(driver), 'rev-parse', 'HEAD'], text=True).strip()
-    if revision != '071fc8efce52268918ce8d839c6a2721ab3d8bbf':
+    if revision != '13a27d44b1693cfe9073af6ab6264f8a307eccf7':
         raise SystemExit('Unexpected ArmCpu revision')
     if not src.is_file():
         raise SystemExit(f'Missing pinned ArmCpu source: {src}')

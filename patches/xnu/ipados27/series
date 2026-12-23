@@ -38,3 +38,5 @@
 0036-tb710fu-ipados27-sleep-without-pcs.patch
 0037-tb710fu-ipados27-wifi-bt-runtime.patch
 0038-tb710fu-ipados27-audio-hal-mount.patch
+0040-tb710fu-ipados27-psci-idle-hooks.patch
+0041-tb710fu-ipados27-native-rodata-segment.patch

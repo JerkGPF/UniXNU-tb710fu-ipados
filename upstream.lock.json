@@ -14,8 +14,8 @@
   "kernelcache_sha256": "38e6d9fa5f789b8228f4617ef4c6d2a3fd8ab564abdc9b62920f1db53fc1780a",
   "xnu_prelink": {
     "repository": "UniXNU/XnuPrelink",
-    "commit": "440589b0c31625f17edf363e24b3c82c51c70bb9",
-    "reason": "Use the pinned official framework gitlink with macOS fileset symbol-name matching instead of the stale component catalog revision"
+    "commit": "c9082c97af3e5445dbce5e1739d24dfa225c0042",
+    "reason": "Paired with 0041-tb710fu-ipados27-native-rodata-segment.patch for inner __NATIVE_RODATA load command and 24A446 fileset symbol-name matching"
   },
   "darwin_boot": {
     "repository": "UniXNU/DarwinBoot",

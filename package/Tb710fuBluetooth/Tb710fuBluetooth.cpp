@@ -48,6 +48,8 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 
+extern "C" bool tb710fu_backlight_is_off(void);
+
 #include "Tb710fuBluetoothBoard.h"
 #include "Tb710fuBluetoothClock.h"
 #include "Tb710fuBluetoothFirmware.h"
@@ -136,7 +138,6 @@ struct Config {
     char fwDir[160];
     uint8_t bdAddr[6];
     bool bdAddrSet;
-    bool allowLe2mPhy;
 };
 Config gCfg;
 
@@ -755,9 +756,7 @@ void readConfig()
     gCfg.level = PE_parse_boot_argn("bt", &level, sizeof level) ? level : 0u;
     if (gCfg.level > 4u) gCfg.level = 4u;
     uint32_t value = 0;
-    gCfg.allowLe2mPhy = false;
     if (PE_parse_boot_argn("tb710fu-bt-log", &value, sizeof value)) gCfg.log = value;
-    if (PE_parse_boot_argn("tb710fu-bt-le2m", &value, sizeof value)) gCfg.allowLe2mPhy = (value != 0u);
     if (PE_parse_boot_argn("tb710fu-bt-speed", &value, sizeof value) && value >= 115200u &&
         value <= kMaxBaudPlan)
         gCfg.speed = value;
@@ -1321,7 +1320,7 @@ void btWorker(void *, wait_result_t)
              * reconnect that never happened looks exactly like a reconnect that was never attempted. */
             if (!active) gVscShim.printSummary();
             gVscShim.reset();
-            gVscShim.allowLe2mPhy = gCfg.allowLe2mPhy;
+            gVscShim.curTimeNs = nowNs();
             txLogCount = 0;
             rxLogCount = 0;
             idleTicks = 0;
@@ -1330,6 +1329,7 @@ void btWorker(void *, wait_result_t)
         }
         if (processUartRx(active)) busy = true;
         if (active) {
+            gVscShim.curTimeNs = nowNs();
             gVscShim.drainRx(deliverShimRx);
             for (unsigned frames = 0; frames < 8u; ++frames) {
                 const int action = gVscShim.pullFrame(qbt_transport_tx_take);
@@ -1360,6 +1360,7 @@ void btWorker(void *, wait_result_t)
                 break;
             }
             if (processUartRx(true)) busy = true;
+            if (gVscShim.tickPhyTimeouts(nowNs())) busy = true;
             gVscShim.drainRx(deliverShimRx);
         }
         if (busy) {
@@ -1376,7 +1377,8 @@ void btWorker(void *, wait_result_t)
             /* TTY events wake us, but GENI RX has no interrupt. Bound quiet-link input
              * latency while keeping the closed port on its low-power tier. */
             const uint32_t sleepMs = !active ? 100u : idleTicks < 40u ? 1u :
-                                      idleTicks < 400u ? 4u : 16u;
+                                      idleTicks < 400u ? 4u :
+                                      (tb710fu_backlight_is_off() ? 80u : 16u);
             btIdleWait(ticket, sleepMs);
         }
     }

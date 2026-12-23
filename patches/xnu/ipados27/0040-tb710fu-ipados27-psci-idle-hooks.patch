@@ -1,0 +1,93 @@
+Subject: [PATCH] TB710FU: wire arm64 platform PSCI idle enter and resume hooks
+
+Expose arm64_platform_idle_enter_hook and arm64_platform_idle_resume_hook
+for ArmCpu's PSCI CPU_SUSPEND idle core power-down path. In cpu_idle(),
+secondary cores can migrate remaining local timers to BootCpuData and
+power down via PSCI; on warm reset wake through LowResetVectorBase ->
+resume_idle_cpu -> arm_init_idle_cpu -> cpu_idle_exit(TRUE), invoke
+arm64_platform_idle_resume_hook to re-wake GICR and ICC_SRE_EL1 before
+resuming scheduler execution.
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -101,6 +101,51 @@
+ #endif
+ void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
+ unsigned int tb710fu_wake_ready;
++extern uint64_t running_timers_deadline(processor_t processor);
++boolean_t (*arm64_platform_idle_enter_hook)(cpu_id_t cpu_id, boolean_t no_local_timer,
++    boolean_t (*migrate_local_timers)(void)) = NULL;
++void (*arm64_platform_idle_resume_hook)(cpu_id_t cpu_id) = NULL;
++
++static boolean_t
++tb710fu_cpu_has_no_local_timer(cpu_data_t *cpu_data_ptr)
++{
++	if (cpu_data_ptr->idle_timer_deadline != 0ULL) {
++		return FALSE;
++	}
++	if (cpu_data_ptr->rtclock_timer.deadline != EndOfAllTime) {
++		return FALSE;
++	}
++	if (running_timers_deadline(PERCPU_GET_RELATIVE(processor, cpu_data, cpu_data_ptr)) != EndOfAllTime) {
++		return FALSE;
++	}
++	return TRUE;
++}
++
++static boolean_t
++tb710fu_migrate_local_timers(void)
++{
++	cpu_data_t *cpu_data_ptr = getCpuDatap();
++
++	if (cpu_data_ptr == &BootCpuData) {
++		return FALSE;
++	}
++	if (cpu_data_ptr->idle_timer_deadline != 0ULL) {
++		return FALSE;
++	}
++	if (running_timers_deadline(current_processor()) != EndOfAllTime) {
++		return FALSE;
++	}
++	if (cpu_data_ptr->rtclock_timer.deadline != EndOfAllTime) {
++		int migrated = timer_queue_migrate(&cpu_data_ptr->rtclock_timer.queue,
++		    &BootCpuData.rtclock_timer.queue);
++		if (migrated < 0) {
++			return FALSE;
++		}
++		cpu_data_ptr->rtclock_timer.deadline = EndOfAllTime;
++		timer_resync_deadlines();
++	}
++	return tb710fu_cpu_has_no_local_timer(cpu_data_ptr);
++}
+ extern void arm64_force_wfi_clock_gate(void);
+ #if defined(APPLETYPHOON)
+ // <rdar://problem/15827409>
+@@ -610,10 +655,16 @@
+ 		typhoon_prepare_for_wfi();
+ #endif
+ 		__builtin_arm_dsb(DSB_SY);
++		if (arm64_platform_idle_enter_hook != NULL &&
++		    arm64_platform_idle_enter_hook(cpu_data_ptr->cpu_id,
++		    tb710fu_cpu_has_no_local_timer(cpu_data_ptr),
++		    tb710fu_migrate_local_timers)) {
++			/* Platform idle handled standby inline; skip WFI. */
++		} else
+ #if HAS_RETENTION_STATE
+-		arm64_retention_wfi();
++			arm64_retention_wfi();
+ #else
+-		__builtin_arm_wfi();
++			__builtin_arm_wfi();
+ #endif
+ 
+ #if defined(APPLETYPHOON)
+@@ -665,6 +716,10 @@
+ 
+ 	/* Back from WFI, unlock OSLAR and EDLAR. */
+ 	if (from_reset) {
++		if (arm64_platform_idle_resume_hook != NULL) {
++			arm64_platform_idle_resume_hook(cpu_data_ptr->cpu_id);
++		}
++		ClearIdlePop(FALSE);
+ 		configure_coresight_registers(cpu_data_ptr);
+ 	}
+ 

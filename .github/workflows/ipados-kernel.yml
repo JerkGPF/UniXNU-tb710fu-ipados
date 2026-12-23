@@ -153,6 +153,13 @@ jobs:
         run: python3 tools/ci_cache.py key --github-output "$GITHUB_OUTPUT"
       - name: Initialize required UniXNU submodules
         run: git -C .work/UniXNU submodule update --init --depth 1 -- kits/VerifiedRoot drivers/VirtioMmioBlock drivers/RamBlock drivers/AppleKeyStoreState drivers/GopFramebuffer drivers/DarwinBoot kits/XnuPrelink drivers/AdrenoMetal kits/ArmSmmu4K kits/AdrenoFirmware kits/AdrenoPM4
+      - name: Pin XnuPrelink to the __NATIVE_RODATA revision
+        run: |
+          set -euo pipefail
+          kit=.work/UniXNU/kits/XnuPrelink
+          git -C "$kit" fetch --unshallow origin || git -C "$kit" fetch origin
+          git -C "$kit" checkout --detach c9082c97af3e5445dbce5e1739d24dfa225c0042
+          printf '\n<!-- pinned c9082c97af3e5445dbce5e1739d24dfa225c0042 for __NATIVE_RODATA -->\n' >> "$kit/README.md"
       - name: Install device prelink reviewed fixtures
         run: |
           set -euo pipefail

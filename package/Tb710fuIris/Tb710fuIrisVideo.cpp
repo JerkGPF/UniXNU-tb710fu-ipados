@@ -358,7 +358,7 @@ void powerOffController(void *)
     bool spareReady = false;
     for (unsigned waited = 0; waited <= 50000u; waited += 1000u) {
         if ((rd(v.vpu, kAonSpare) & 1u) == 0u) { spareReady = true; break; }
-        IODelay(1000);
+        IOSleep(1);
     }
     if (spareReady) {
         wr(v.vpu, kAonSpare, rd(v.vpu, kAonSpare) | 2u);
