@@ -1,0 +1,37 @@
+diff --git a/fileset_layout.py b/fileset_layout.py
+index 426d71b..573dc97 100644
+--- a/fileset_layout.py
++++ b/fileset_layout.py
+@@ -135,9 +135,8 @@ class Layout:
+         end_kept = max([code['va']] + [end for begin, end in self.occupied
+                                       if code['va'] <= begin < code['va'] + code['size']])
+         self.reserve('__TEXT_EXEC', align(end_kept))
+-        self.reserve('__KLD', align(self.end('__TEXT_EXEC')))
+-        self.reserve('__LAST', self.end('__KLD'))
+-        code_end = self.end('__KLD')
++        self.reserve('__LAST', self.end('__TEXT_EXEC'))
++        code_end = self.end('__LAST')
+         # The old kernel boot segment and prelink XML are replaceable, provided
+         # no retained kext uses them. Move XML into its own mapping below.
+         if code_end > self.roots['__DATA']['va']:
+@@ -163,7 +162,10 @@ class Layout:
+         info = self.roots['__PRELINK_INFO']
+         info['va'] = self.allocate(info['size'])
+         info['fileoff'] = info['va'] - cache.base
+-        for name in ('__KLDDATA', '__BOOTDATA'):
++        # Relocate __KLD (KLDBootstrap text) with the other relocated native
++        # segments after the collection instead of between native code and
++        # __DATA, so the full native code page budget before __DATA is usable.
++        for name in ('__KLDDATA', '__BOOTDATA', '__KLD'):
+             segment = self.segment(name)
+             address = self.allocate(segment['size'])
+             self.reserve(name, address)
+@@ -189,7 +191,7 @@ class Layout:
+                 # native __DATA is deferred to a separate __NATIVE_DATA segment.
+                 address = self.roots['__DATA']['va']
+             else:
+-                address = self.end('__KLD')
++                address = self.end('__LAST')
+             self.reserve(segment['name'], address)
+         self.size = self.cursor
+         self.validate()

@@ -159,6 +159,7 @@ jobs:
           kit=.work/UniXNU/kits/XnuPrelink
           git -C "$kit" fetch --unshallow origin || git -C "$kit" fetch origin
           git -C "$kit" checkout --detach c9082c97af3e5445dbce5e1739d24dfa225c0042
+          git -C "$kit" apply "$PWD/patches/prelink/0001-xnuprelink-relocate-kld-for-native-headroom.patch"
           printf '\n<!-- pinned c9082c97af3e5445dbce5e1739d24dfa225c0042 for __NATIVE_RODATA -->\n' >> "$kit/README.md"
       - name: Install device prelink reviewed fixtures
         run: |
