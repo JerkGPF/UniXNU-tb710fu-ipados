@@ -197,6 +197,51 @@ for i in range(BASE, len(slots)):
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
 
+def patch_display_optional_hooks():
+    """Bind the optional board hooks statically instead of through chained-fixup imports.
+
+    GopFramebuffer 53f49cd declares its optional board hooks weak_import. The arm64e
+    kext link keeps a weak_import reference as a chained-fixup weak-lookup import even
+    when LegacyDisplaySupport27.cpp defines a fallback, and XnuPrelink refuses any
+    native image with chained fixup imports. Every referenced hook is either exported
+    by the kernel (native_adreno_fences(_detail)/surface_fence/display watch,
+    native_ufs_dpu_map/state) or defined by the strong fallbacks in the generated
+    LegacyDisplaySupport27.cpp, so drop the attribute to bind them statically.
+    """
+    source = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+    text = source.read_text()
+    marker = 'TB710FU iPadOS 27: optional board hooks resolved statically'
+    if marker in text:
+        return
+    # The eight hooks exported by the kernel keep weak_import (their strong kernel
+    # definitions bind statically); the 13 hooks without a driver bind to the strong
+    # fallbacks in LegacyDisplaySupport27.cpp.
+    hooks = (
+        'extern "C" void sheng_gpu_note_display_wait(void) __attribute__((weak_import));',
+        'extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) __attribute__((weak_import));',
+        'extern "C" void sheng_dpu_vblank_arm(bool enable) __attribute__((weak_import));',
+        'extern "C" uint64_t sheng_dpu_vblank_last_abs(void) __attribute__((weak_import));',
+        'extern "C" bool native_adreno_both_rings_fences(uint32_t *r0_sub,uint32_t *r0_hw,uint32_t *r1_sub,uint32_t *r1_hw) __attribute__((weak_import));',
+        'extern "C" bool native_adreno_ring_done_lockfree(uint32_t ring_done[2],uint32_t *recovery_epoch) __attribute__((weak_import));',
+        'extern "C" bool native_dpu_ubwc_ready(void) __attribute__((weak_import));',
+        'extern "C" void native_dpu_set_scanout_slot(unsigned slot,uint64_t physical) __attribute__((weak_import));',
+        'extern "C" bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa,IOMemoryDescriptor **out_comp,\n'
+        '    uint32_t *out_total_bytes,uint32_t *out_pixel_offset,uint32_t *out_pixel_pitch,uint32_t *out_flag_pitch) __attribute__((weak_import));',
+        'extern "C" bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa,const IOMemoryDescriptor *comp_desc,bool cur_active) __attribute__((weak_import));',
+        'extern "C" void sheng_display_standby_notify(bool off) __attribute__((weak_import));',
+        'extern "C" void sheng_display_standby_wait_awake(void) __attribute__((weak_import));',
+        'extern "C" void native_adreno_scanout_released(void) __attribute__((weak_import));',
+    )
+    attr = ' __attribute__((weak_import))'
+    for hook in hooks:
+        require(text.count(hook) == 1, 'display optional hook declaration missing: ' + hook)
+        text = text.replace(hook, hook.replace(attr, ''), 1)
+    head = '#define NATIVE_GPU_TRACE_OPTIONAL\n'
+    require(text.count(head) == 1, 'display header anchor missing')
+    text = text.replace(head, '/* ' + marker + ' */\n' + head, 1)
+    require(marker in text, 'display optional hooks patch did not apply')
+    source.write_text(text)
+
 def patch_display_copy_fence_wait():
     """Wait for the GPU fences submitted with a swap before the CPU copy reads its surface.
 
@@ -685,6 +730,7 @@ def patch_display_refresh_properties():
     source.write_text(text)
 
 if not MACOS:
+    patch_display_optional_hooks()
     patch_display_copy_fence_wait()
     patch_display_scanout_pacing()
     patch_display_direct_panel_wake()
@@ -975,23 +1021,23 @@ extern "C" int boot_progress_prepare_scanout(void) {return 1;}
 extern "C" void boot_progress_cancel_scanout(void) {}
 extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
-/* GopFramebuffer 53f49cd marks its optional board hooks weak_import; the arm64e kext link resolves
- * those references statically, so give every hook this board does not implement a weak no-op
- * fallback (a real driver export stays authoritative). Hardware vblank reports unsupported, UBWC
- * has no backend, and the per-surface fence falls back to the exported global fence query. */
-extern "C" __attribute__((weak)) int sheng_dpu_vblank_register(void (*)(void *),void *) {return -1;}
-extern "C" __attribute__((weak)) void sheng_dpu_vblank_arm(bool) {}
-extern "C" __attribute__((weak)) uint64_t sheng_dpu_vblank_last_abs(void) {return 0;}
-extern "C" __attribute__((weak)) void sheng_gpu_note_display_wait(void) {}
-extern "C" __attribute__((weak)) void sheng_display_standby_notify(bool) {}
-extern "C" __attribute__((weak)) void sheng_display_standby_wait_awake(void) {}
-extern "C" __attribute__((weak)) bool native_adreno_ring_done_lockfree(uint32_t *,uint32_t *) {return false;}
-extern "C" __attribute__((weak)) bool native_adreno_both_rings_fences(uint32_t *,uint32_t *,uint32_t *,uint32_t *) {return false;}
-extern "C" __attribute__((weak)) void native_adreno_scanout_released(void) {}
-extern "C" __attribute__((weak)) bool native_dpu_ubwc_ready(void) {return false;}
-extern "C" __attribute__((weak)) void native_dpu_set_scanout_slot(unsigned,uint64_t) {}
-extern "C" __attribute__((weak)) bool native_dpu_retain_ubwc_companion(uint64_t,IOMemoryDescriptor **,uint32_t *,uint32_t *,uint32_t *,uint32_t *) {return false;}
-extern "C" __attribute__((weak)) bool native_dpu_ubwc_companion_matches(uint64_t,const IOMemoryDescriptor *,bool) {return true;}
+/* GopFramebuffer 53f49cd marks its optional board hooks weak_import; patch_display_optional_hooks()
+ * drops the attribute and these strong fallbacks satisfy every hook this board has no driver for.
+ * Hardware vblank reports unsupported, UBWC has no backend, and the per-surface fence falls back to
+ * the exported global fence query. */
+extern "C" int sheng_dpu_vblank_register(void (*)(void *),void *) {return -1;}
+extern "C" void sheng_dpu_vblank_arm(bool) {}
+extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {return 0;}
+extern "C" void sheng_gpu_note_display_wait(void) {}
+extern "C" void sheng_display_standby_notify(bool) {}
+extern "C" void sheng_display_standby_wait_awake(void) {}
+extern "C" bool native_adreno_ring_done_lockfree(uint32_t *,uint32_t *) {return false;}
+extern "C" bool native_adreno_both_rings_fences(uint32_t *,uint32_t *,uint32_t *,uint32_t *) {return false;}
+extern "C" void native_adreno_scanout_released(void) {}
+extern "C" bool native_dpu_ubwc_ready(void) {return false;}
+extern "C" void native_dpu_set_scanout_slot(unsigned,uint64_t) {}
+extern "C" bool native_dpu_retain_ubwc_companion(uint64_t,IOMemoryDescriptor **,uint32_t *,uint32_t *,uint32_t *,uint32_t *) {return false;}
+extern "C" bool native_dpu_ubwc_companion_matches(uint64_t,const IOMemoryDescriptor *,bool) {return true;}
 ''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 # The keystore state service (AppleKeyStoreState, with the software keybag) and its probe.
