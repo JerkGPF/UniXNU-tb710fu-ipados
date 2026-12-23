@@ -706,26 +706,34 @@ def patch_display_direct_pipes():
     source.write_text(text)
 
 def patch_display_refresh_properties():
-    """Publish IOMFBDisplayRefresh for the primary display at 60 Hz as well.
+    """Publish IOMFBDisplayRefresh at the measured panel rate and report it as fixed cadence.
 
     NativeLegacyDisplay's registerService only calls the family's
-    setDisplayRefreshProperties when vsync asks for more than 60 Hz. With the board's
-    vsync=60 the property never appears, so QuartzCore clients (chronod/WidgetKit,
-    CADisplay users) can fall back to an invalid display description. The macOS
-    reference (GopDisplaySupport 3a79d6c) calls it unconditionally on startDisplay.
+    setDisplayRefreshProperties when vsync asks for more than 60 Hz, and
+    getRefreshAttributes leaves the maximum interval at 1/24 s unless vsync-fixed=1 is on
+    the command line. TB710FU boots at a native 120 Hz scanout, so always publish the
+    primary display's refresh properties at the measured rate and report the maximum
+    interval equal to the minimum (fixed 120 Hz) without needing another boot argument.
+    The macOS reference (GopDisplaySupport 3a79d6c) calls setDisplayRefreshProperties
+    unconditionally on startDisplay and runs with vsync=120 vsync-fixed=1.
     """
     source = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
     text = source.read_text()
-    marker = 'TB710FU iPadOS 27: publish IOMFBDisplayRefresh for primary display at 60 Hz'
+    marker = 'TB710FU iPadOS 27: publish IOMFBDisplayRefresh at the measured panel rate'
     if marker in text:
         return
     old = ('        unsigned hz=native_legacy_refresh_hz();\n'
            '        if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);\n')
     require(text.count(old) == 1, 'display refresh property anchor missing')
-    new = ('        /* TB710FU iPadOS 27: publish IOMFBDisplayRefresh for primary display at 60 Hz. */\n'
+    new = ('        /* TB710FU iPadOS 27: publish IOMFBDisplayRefresh at the measured panel rate. */\n'
            '        (void)native_legacy_refresh_hz();\n'
            '        if(primary)native_legacy_set_refresh_properties(this);\n')
     text = text.replace(old, new, 1)
+    locked_old = '        unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));\n'
+    require(text.count(locked_old) == 1, 'display refresh locked anchor missing')
+    text = text.replace(locked_old,
+        '        /* TB710FU iPadOS 27: fixed cadence at the measured panel rate by default. */\n'
+        '        unsigned locked=1;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));\n', 1)
     require(marker in text, 'display refresh property patch did not apply')
     source.write_text(text)
 

@@ -230,7 +230,7 @@ kernel_args = [
   "tb710fu-als=1",
   "wifi=5",
   "bt=4",
-  "vsync=60",
+  "vsync=120",
   "appsync=1",
 ]
 

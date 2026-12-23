@@ -238,12 +238,73 @@ int native_legacy_display_blanked(void) {
 void native_legacy_display_mark_awake(void) {
     __atomic_store_n(&native_legacy_panel_blanked, 0u, __ATOMIC_RELEASE);
 }
-int native_legacy_vblank_hz(void) {
-    unsigned vsync = 0u;
-    if (PE_parse_boot_argn("vsync", &vsync, sizeof(vsync)) && vsync >= 30u && vsync <= 480u) {
-        return (int)vsync;
+/* Physical scanout rate from the DPU INTF frame counters, the same measurement as
+ * GopDisplaySupport.cpp: the panel keeps its native 120 Hz PLL at boot, and a 60 Hz logical
+ * request runs on 120 Hz hardware scanout with 2x vsync pacing. Measuring instead of trusting
+ * the boot argument keeps the compositor tick and published refresh interval on the rate the
+ * panel actually scans (120 Hz on TB710FU) even when the boot argument says 60. */
+static unsigned measureScanoutHz() {
+    volatile uint32_t *ctl = scanoutCtl();
+    if (!ctl) return 0;
+    constexpr uint32_t kIntervals = 8;
+    constexpr unsigned kNominalRates[] = {60, 120, 144};
+    uint64_t timeout = 0;
+    nanoseconds_to_absolutetime(260000000ull, &timeout);
+    uint32_t previousFrame = scanoutWord(ctl, kIntfFrameCounter[0]);
+    uint64_t previousTime = mach_absolute_time();
+    const uint64_t start = previousTime;
+    uint32_t firstFrame = 0;
+    uint64_t firstEdge = 0;
+    uint64_t firstGap = 0;
+    for (;;) {
+        IOSleep(1);
+        const uint32_t frame = scanoutWord(ctl, kIntfFrameCounter[0]);
+        const uint64_t now = mach_absolute_time();
+        if (now - start >= timeout) return 0;
+        const uint64_t gap = now - previousTime;
+        if (frame - previousFrame == 1) {
+            const uint64_t edge = previousTime + gap / 2;
+            if (!firstEdge) {
+                firstFrame = frame;
+                firstEdge = edge;
+                firstGap = gap;
+            } else if (frame - firstFrame >= kIntervals) {
+                const uint32_t intervals = frame - firstFrame;
+                uint64_t ns = 0, errorNs = 0;
+                absolutetime_to_nanoseconds(edge - firstEdge, &ns);
+                absolutetime_to_nanoseconds((firstGap + gap + 1) / 2, &errorNs);
+                if (!ns || errorNs >= ns / 16) return 0;
+                const uint64_t scaled = intervals * 1000000000ull;
+                for (const unsigned nominal : kNominalRates) {
+                    if (scaled >= nominal * (ns - errorNs) && scaled <= nominal * (ns + errorNs)) return nominal;
+                }
+                const uint64_t hz = (scaled + ns / 2) / ns;
+                return hz <= 240 ? static_cast<unsigned>(hz) : 0;
+            }
+        }
+        previousFrame = frame;
+        previousTime = now;
     }
-    return 60;
+}
+static unsigned gMeasuredScanoutHz;
+static bool gMeasuredScanoutTried;
+extern "C" unsigned native_legacy_refresh_hz(void) {
+    if (!gMeasuredScanoutTried) {
+        gMeasuredScanoutTried = true;
+        const unsigned measured = measureScanoutHz();
+        unsigned bootHz = 0;
+        PE_parse_boot_argn("vsync", &bootHz, sizeof(bootHz));
+        if (measured == 60u || measured == 120u || measured == 144u) gMeasuredScanoutHz = measured;
+        printf("TB710FU GopDisplay: panel measured_hz=%u boot_vsync=%u chosen=%u\n", measured, bootHz, gMeasuredScanoutHz);
+    }
+    if (gMeasuredScanoutHz) return gMeasuredScanoutHz;
+    unsigned vsync = 0u;
+    PE_parse_boot_argn("vsync", &vsync, sizeof(vsync));
+    return (vsync >= 30u && vsync <= 480u) ? vsync : 0u;
+}
+int native_legacy_vblank_hz(void) {
+    const unsigned hz = native_legacy_refresh_hz();
+    return (int)(hz ? hz : 60u);
 }
 volatile uint32_t native_legacy_frame_kind[NATIVE_LEGACY_FRAMES];
 volatile uint32_t native_legacy_frame_time[NATIVE_LEGACY_FRAMES];
@@ -330,6 +391,10 @@ extern "C" volatile uint32_t native_legacy_formats[10] __attribute__((weak_impor
 // Direct/fence telemetry (NativeLegacyDisplay.cpp native_legacy_direct): [9] waits begun, [10] wait us,
 // [11] max wait us, [12] waits over 250 ms, [13] waits >= 8 ms.
 extern "C" volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
+// 53f49cd OPT-E1 per-surface fence and 2-stage latch telemetry (defined in NativeLegacyDisplay.cpp).
+extern "C" volatile uint64_t native_legacy_e1_stats[16] __attribute__((weak_import));
+extern "C" volatile uint64_t native_legacy_latch_stats[3] __attribute__((weak_import));
+extern "C" volatile uint32_t native_legacy_scan_return[3] __attribute__((weak_import));
 // The scanout report: the prepare counters, the refresh tick (sent stays 0 while no client asks for vsync messages: the macOS render server
 // paces itself with its own display timer at the published refresh interval), then the formats: swaps accepted as BGRA/compressed BGRA/half
 // float, refused for their format with the last such format, and the frames' paths: fetched by the display pipes, copied by the GPU client
@@ -342,6 +407,19 @@ extern "C" unsigned native_legacy_prepare_report(char *out,unsigned cap) {
     if(&native_legacy_formats && at<cap) {
         const volatile uint32_t *f=native_legacy_formats;
         at+=(unsigned)snprintf(out+at,cap-at," fmt %u/%u/%u no %u:%08x direct %u gpu %u/%u cpu %u/%u",f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9]);
+    }
+    if(&native_legacy_e1_stats && at<cap) {
+        const volatile uint64_t *e=native_legacy_e1_stats;
+        at+=(unsigned)snprintf(out+at,cap-at," e1 on=%llu q=%llu r0=%llu r1=%llu zero=%llu fb=%llu g>s=%llu gs_us=%llu gs_max=%llu before_g=%llu surf_us=%llu glob_us=%llu irq=%llu timer=%llu",
+            e[0],e[1],e[2],e[3],e[4],e[5],e[6],e[7],e[8],e[9],e[10],e[11],e[12],e[13]);
+    }
+    if(&native_legacy_latch_stats && at<cap) {
+        const volatile uint64_t *l=native_legacy_latch_stats;
+        at+=(unsigned)snprintf(out+at,cap-at," latch coarse=%llu fine=%llu over=%llu",l[0],l[1],l[2]);
+    }
+    if(&native_legacy_scan_return && at<cap) {
+        const volatile uint32_t *r=native_legacy_scan_return;
+        at+=(unsigned)snprintf(out+at,cap-at," scanret chk=%u ret=%u overlap=%u",r[0],r[1],r[2]);
     }
     return at;
 }
