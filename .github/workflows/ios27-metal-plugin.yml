@@ -32,7 +32,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: UniXNU/UniXNU
-          ref: 0531d414fd04dcf60a3019e6e247547c8b33a326
+          ref: 81fed11fdad7657ce9853b96a91d421583a296bb
           path: UniXNU
           persist-credentials: false
 
@@ -252,6 +252,25 @@ jobs:
           test -f "$GITHUB_WORKSPACE/ios27-os-root/System/Library/Frameworks/QuartzCore.framework/default.metallib"
           test -f "$GITHUB_WORKSPACE/ios27-os-root/System/Library/PrivateFrameworks/RenderBox.framework/default.metallib"
           find "$GITHUB_WORKSPACE/ios27-os-root" -name '*.metallib' | sort
+
+      - name: Patch UniXNU NativeMetal builder for iOS 27 AIR seed cache
+        run: |
+          set -euo pipefail
+          # Keep the pinned 81fed11 builder/Mesa compiler (the 0531d41 bump also pulled in default-on
+          # Mesa IR3 optimization patches that regressed Settings icons/hang on A750), and add only the
+          # opt-in iOS AIR seed-cache feature plus the correct Adreno 750 chip id for precompilation.
+          git -C UniXNU apply "$GITHUB_WORKSPACE/app/scripts/ios27-air-cache/0001-unixnu-build-script-ios-air-cache.patch"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('UniXNU/scripts/build-native-metal-plugin.py')
+          s = p.read_text()
+          old = "[str(worker), str(sp), '--cache-dir', str(out_cache), '--fs-desc-set-1']"
+          new = "[str(worker), str(sp), '--cache-dir', str(out_cache), '--fs-desc-set-1', '--chip', 'a750']"
+          assert s.count(old) == 1, s.count(old)
+          p.write_text(s.replace(old, new, 1))
+          print('patched nm_air_precompile chip to a750')
+          PY
+          python3 -m py_compile UniXNU/scripts/build-native-metal-plugin.py
 
       - name: Apply TB710FU NativeMetal rendering fixes
         env:
