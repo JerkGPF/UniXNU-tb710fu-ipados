@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TB710FU Offline Media Test</title>
+<style>
+body { font-family: -apple-system, sans-serif; margin: 20px; background: #111; color: #eee; }
+video { width: 100%; max-width: 960px; background: #000; margin: 12px 0; }
+audio { width: 100%; max-width: 720px; margin: 12px 0; }
+a { color: #6cf; }
+h2 { margin-top: 28px; }
+</style>
+</head>
+<body>
+<h1>TB710FU Offline Media Test</h1>
+<p>Local loopback only (no network needed). Use the controls below to test Iris33 video decoding and speaker audio.</p>
+<h2>H.264 (High, 8-bit) video</h2>
+<video controls playsinline preload="metadata" src="video_h264.mp4"></video>
+<p><a href="video_h264.mp4">Open video_h264.mp4</a></p>
+<h2>HEVC (Main, 8-bit) video</h2>
+<video controls playsinline preload="metadata" src="video_hevc.mp4"></video>
+<p><a href="video_hevc.mp4">Open video_hevc.mp4</a></p>
+<h2>AAC audio (m4a)</h2>
+<audio controls preload="metadata" src="audio_aac.m4a"></audio>
+<p><a href="audio_aac.m4a">Open audio_aac.m4a</a></p>
+<h2>WAV PCM audio</h2>
+<audio controls preload="metadata" src="audio_pcm.wav"></audio>
+<p><a href="audio_pcm.wav">Open audio_pcm.wav</a></p>
+</body>
+</html>

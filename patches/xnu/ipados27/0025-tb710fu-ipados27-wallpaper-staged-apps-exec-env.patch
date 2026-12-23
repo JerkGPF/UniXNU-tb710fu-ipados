@@ -1,20 +1,9 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6943,24 +6943,62 @@
- 		 * av[n...] = env[n]
- 		 */
- 		error = exec_add_user_string(imgp, env, imgp->ip_seg, TRUE);
- 		if (error) {
- 			goto bad;
- 		}
- 		if (imgp->ip_argspace < new_ptr_size) {
- 			error = E2BIG;
- 			goto bad;
- 		}
- 		imgp->ip_argspace -= new_ptr_size; /* to hold envv[] entry */
+@@ -6954,6 +6954,44 @@
  		imgp->ip_envc++;
-+	}
-+
+ 	}
+ 
 +	/*
 +	 * exec-env=NAME:VAR=VALUE[,VAR=VALUE...] appends each VAR=VALUE to the environment of every executable whose file name is NAME.
 +	 */
@@ -51,28 +40,12 @@
 +				item += len + (end ? 1 : 0);
 +			}
 +		}
- 	}
- 
++	}
++
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
- 		goto bad;
- 	}
- 	imgp->ip_argspace -= new_ptr_size;
- 
- 	/* Align the tail of the combined argv+envv area */
- 	while (imgp->ip_strspace % new_ptr_size != 0) {
- 		if (imgp->ip_argspace < 1) {
-@@ -8184,24 +8222,26 @@
-  * before launchd starts: the Adreno Metal plugin bundle over /System/Library/Extensions (the original Metal discovery loads
-  * /System/Library/Extensions/<MetalPluginName>.bundle) and an owner launchd job over /System/Library/LaunchDaemons (a process outside
-  * every sandbox profile). Only with boot-arg gpu-addon=1. Never panics: a missing source directory or a refused mount only
-  * records its status. The backing directories are owner Data (not an authenticated immutable volume); code in them still has to
-  * pass AMFI through the loaded trust cache. */
- extern volatile int native_bindfs_boot_mount;
- volatile int native_gpu_addon_stage = 0;
- volatile int native_gpu_addon_status = -1;
- volatile int native_gpu_addon2_stage = 0;
+@@ -8193,6 +8231,8 @@
  volatile int native_gpu_addon2_status = -1;
  volatile int native_gpu_addon3_stage = 0;
  volatile int native_gpu_addon3_status = -1;
@@ -81,25 +54,7 @@
  static void
  native_gpu_addon_mount(proc_t p, user_addr_t scratch, user_addr_t offset, const char *source, size_t source_size,
      const char *point, size_t point_size, const char *visible, const char *own, volatile int *stage, volatile int *status)
- {
- 	vnode_t probe = NULLVP;
- 	int error;
- 	*stage = 1;
- 	error = vnode_lookup(source, 0, &probe, vfs_context_current());
- 	if (error) {
- 		*status = error;
- 		return;
- 	}
-@@ -8538,127 +8578,175 @@
- native_gestalt_cache_drop(proc_t p, user_addr_t scratch)
- {
- 	static const char cache[] = "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/"
- 	    "com.apple.MobileGestalt.plist";
- 	struct unlink_args request = {.path = scratch + 0xc00};
- 	int32_t result = 0;
- 	int error = copyout(cache, request.path, sizeof(cache));
- 	if (!error) {
- 		error = unlink(p, &request, &result);
+@@ -8547,36 +8587,30 @@
  	}
  	native_gestalt_cache_status = error;
  }
@@ -108,20 +63,18 @@
 - * are removed once, so lsd builds the database again with the path in place; the marker file keeps later boots from repeating it.
 - * Status for the boot log: files removed, or -2 done before, or -errno. */
 +/* LaunchServices keeps its database in the Library/Caches of lsd's data container, whose name is a UUID made when the Data store
-+ * was. Drop it once per marker version, before lsd starts, so lsd rebuilds it from the union view and the staged system apps
-+ * register; later boots keep that rebuilt database instead of paying a full rebuild at every boot. Status: removed * 1000 +
-+ * data containers looked at, or -2 when the marker was already present. */
++ * was: it is searched for and dropped at every boot, before lsd starts, so lsd rebuilds it from the union view and the staged system
++ * apps register. Status: removed * 1000 + data containers looked at. */
  #include <sys/dirent.h>
  volatile int native_ls_store_status = -1;
 -static void
 -native_ls_store_drop(proc_t p, user_addr_t scratch)
--{
++static int
++native_ls_store_names(const char *path, const char *prefix, char (*names)[64], unsigned max, unsigned *found)
+ {
 -	static const char marker[] = "/private/var/ngpu/ls-store-rebuilt-1";
 -	static const char caches[] = "/private/var/mobile/Containers/Data/InternalDaemon/5C583048-0C53-456F-B110-BB12068B787F/Library/Caches";
 -	static const char prefix[] = "com.apple.LaunchServices-";
-+static int
-+native_ls_store_names(const char *path, const char *prefix, char (*names)[64], unsigned max, unsigned *found)
-+{
 +	/* The entries of directory path whose names start with prefix ("" for all but . and ..), at most max of them. */
  	vfs_context_t ctx = vfs_context_current();
  	vnode_t vp = NULLVP;
@@ -136,11 +89,10 @@
  	if (error) {
 -		native_ls_store_status = -error;
 -		return;
--	}
++		return error;
+ 	}
 -	char names[8][64];
 -	unsigned found = 0;
-+		return error;
-+	}
  	char *buffer = kalloc_data(4096, Z_WAITOK);
  	uio_t uio = buffer ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
 +	if (!uio) {
@@ -153,10 +105,7 @@
  		uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
  		uio_addiov(uio, CAST_USER_ADDR_T(buffer), 4096);
  		int entries = 0;
- 		if ((error = VNOP_READDIR(vp, uio, 0, &eof, &entries, ctx))) {
- 			break;
- 		}
- 		const size_t used = 4096 - (size_t)uio_resid(uio);
+@@ -8587,14 +8621,15 @@
  		if (!used) {
  			break;
  		}
@@ -176,11 +125,7 @@
  			}
  			at += entry->d_reclen;
  		}
- 	}
- 	if (uio) {
- 		uio_free(uio);
- 	}
- 	if (buffer) {
+@@ -8606,22 +8641,55 @@
  		kfree_data(buffer, 4096);
  	}
  	vnode_put(vp);
@@ -196,16 +141,11 @@
 -		int32_t result = 0;
 -		if (!copyout(path, request.path, strlen(path) + 1) && !unlink(p, &request, &result)) {
 -			removed++;
--		}
--	}
--	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
--	native_ls_store_status = removed;
 +	return error;
 +}
 +static void
 +native_ls_store_drop(proc_t p, user_addr_t scratch)
 +{
-+	static const char marker[] = "/private/var/ngpu/ls-store-rebuilt-2";
 +	static const char *const parents[] = {"/private/var/mobile/Containers/Data/InternalDaemon", "/private/var/containers/Data/InternalDaemon",
 +		                              "/private/var/containers/Data/System"};
 +	static const char prefix[] = "com.apple.LaunchServices-";
@@ -213,13 +153,6 @@
 +	char (*files)[64] = kalloc_data(8 * 64, Z_WAITOK);
 +	char *path = kalloc_data(256, Z_WAITOK);
 +	int removed = 0, looked = 0;
-+	vfs_context_t ctx = vfs_context_current();
-+	vnode_t marker_vp = NULLVP;
-+	if (!vnode_lookup(marker, 0, &marker_vp, ctx)) {
-+		vnode_put(marker_vp);
-+		native_ls_store_status = -2;
-+		goto done;
-+	}
 +	if (!containers || !files || !path) {
 +		native_ls_store_status = -ENOMEM;
 +		goto done;
@@ -244,11 +177,10 @@
 +					removed++;
 +				}
 +			}
-+		}
-+	}
-+	if (looked > 0) {
-+		(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
-+	}
+ 		}
+ 	}
+-	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
+-	native_ls_store_status = removed;
 +	native_ls_store_status = removed * 1000 + looked;
 +done:
 +	if (containers) {
@@ -263,18 +195,7 @@
  }
  static void
  native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
- {
- 	uint32_t enabled = 0;
- 	if (!PE_parse_boot_argn("gpu-addon", &enabled, sizeof(enabled)) || enabled != 1) {
- 		return;
- 	}
- 	native_gpu_addon_install(p, scratch);
- 	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";
- 	static const char daemons_source[] = "/private/var/ngpu/daemons", daemons_point[] = "/System/Library/LaunchDaemons";
- 	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions_point,
- 	    sizeof(extensions_point), "/System/Library/Extensions/AGXMetalA10.bundle",
- 	    "/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist", &native_gpu_addon_stage,
- 	    &native_gpu_addon_status);
+@@ -8640,16 +8708,24 @@
  	native_gpu_addon_mount(p, scratch, 0x600, daemons_source, sizeof(daemons_source), daemons_point, sizeof(daemons_point),
  	    "/System/Library/LaunchDaemons/com.apple.backboardd.plist",
  	    "/System/Library/LaunchDaemons/org.blu-sharky.adrenoprobed.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
@@ -306,30 +227,10 @@
  	native_cryptex_os_view(p, scratch);
  	native_gestalt_cache_drop(p, scratch);
  	native_ls_store_drop(p, scratch);
+@@ -8962,6 +9038,22 @@
+ 	vnode_put(vp);
  }
  
- /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
-  * them into the Data volume, where SystemAppMigrator installs them during the first-boot data migration; until then only the
-  * placeholders in /System/Library/AppPlaceholders exist and the widgets of those apps stay blank. The owner Data mount hides the OS
-  * directory, so with boot-arg staged-apps=1 it is copied once, through the vnode the Data mount covers, into Data's
-  * /private/var/staged_system_apps before launchd starts. /private/var/db/.sheng-staged-apps marks a complete copy. Directories and
-  * regular files only (the 21H461 set has nothing else), owned by mobile (uid and gid 501): installcoordinationd and the migration plugin,
-  * which move and remove them, run as mobile.
-@@ -8951,24 +9039,40 @@
- 			}
- 		}
- 	} else {
- 		native_staged_apps_stage = -2;
- 	}
- 	if (buffer) {
- 		kfree_data(buffer, chunk);
- 	}
- 	if (path) {
- 		kfree_data(path, MAXPATHLEN);
- 	}
- 	vnode_put(vp);
-+}
-+
 +/* With boot-arg owner-staged-apps=1, show the OS volume's sealed /private/var/staged_system_apps as a read-only union view over
 + * /Applications while /private/var still resolves to the OS volume (the Data mount covers it next). */
 +volatile int native_staged_union_stage = 0;
@@ -344,28 +245,12 @@
 +	static const char source[] = "/private/var/staged_system_apps", point[] = "/Applications";
 +	native_gpu_addon_mount(p, scratch, 0x800, source, sizeof(source), point, sizeof(point), "/Applications/Preferences.app/Info.plist",
 +	    "/Applications/Weather.app/Info.plist", &native_staged_union_stage, &native_staged_union_status);
- }
- 
++}
++
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
- 	uint64_t base = 0, size = 0;
- 	dev_t device = NODEV;
- 	int error = EINVAL;
- 	vnode_t data_root = NULLVP;
- 	char device_path[64] = "/dev/md0";
- #if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
- 	/* The typed provider supplies logical seed identity for both dense and
-@@ -8996,24 +9100,26 @@
- 	uint32_t anonymous_owner = 99;
- 	memcpy(payload, &spec, sizeof(spec));
- 	memcpy(payload + 16, &mode, sizeof(mode));
- 	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
- 	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
- 	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
- 	    .flags = 0, .data = scratch + 0x200};
- 	int32_t result = 0;
- 	if ((error = copyout("apfs", request.type, 5)) ||
+@@ -9005,6 +9097,8 @@
  	    (error = copyout("/private/var", request.path, 13)) ||
  	    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
  	    (error = copyout(payload, request.data, sizeof(payload)))) goto done;
@@ -374,12 +259,3 @@
  	native_owner_data_stage = 2;
  	error = mount(p, &request, &result);
  	if (error) goto done;
- 	native_owner_data_stage = 3;
- 	error = vnode_lookup("/private/var", 0, &data_root, vfs_context_current());
- 	if (error) goto done;
- 	mount_t data_mount = vnode_mount(data_root);
- 	vnode_t device_node = vfs_devvp(data_mount);
- 	dev_t actual = device_node ? vnode_specrdev(device_node) : NODEV;
- 	if (device_node) vnode_put(device_node);
- 	native_owner_data_device = actual;
- 	native_owner_data_readonly = (vfs_flags(data_mount) & MNT_RDONLY) != 0;

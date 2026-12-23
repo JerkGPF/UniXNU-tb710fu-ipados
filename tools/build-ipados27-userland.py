@@ -38,6 +38,7 @@ WPA_ARCHIVE_SHA256 = '08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b
 BACKBOARDD_SHA256 = 'fbba7fd2925990dd859b24629ecab5cdbf6f2fac8c1c357ec0f9e412ded75559'
 BACKLIGHT_MODE_SHA256 = '3e2dfe6046c5572f98e60d4a53eefcfd68d62449c87da75b564d45e4b3ba944c'
 AUTOLOCK_PREFS_SHA256 = '5341003e17ffb49b85fff258d3e9652027116bcc0a1706d84e209422569af5df'
+MEDIA_SERVER_SHA256 = '0ab85128c0e3b67cf75dd1cfb7dfe0b43a7ade3b610abce617b53f5428a6bce0'
 BACKLIGHT_DYLIB = '/usr/lib/UniXNUBacklightMode.dylib'
 
 
@@ -274,6 +275,19 @@ def build_backlight_mode(inputs, work, out, pagesize):
     run(['codesign', '--verify', '--strict', tool])
     print(f'patched backboardd: {target} ({target.stat().st_size} B), hook {dylib}, autolock {tool}')
 
+    # Loopback-only media test server for Safari (Files app crashes on this port): serves
+    # /private/var/ngpu/media at http://127.0.0.1:8765/ so video/audio decode can be verified offline.
+    if sha(inputs / 'MediaServer.c') != MEDIA_SERVER_SHA256:
+        raise SystemExit('vendored MediaServer.c hash mismatch')
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    server = out / 'wifi-bin/unixnu-mediaserve'
+    run(['xcrun', 'clang', '-target', 'arm64e-apple-ios27.0', '-isysroot', sdk, '-O2',
+         '-Wall', '-Wextra', '-Werror', inputs / 'MediaServer.c', '-o', server])
+    server.chmod(0o755)
+    run(['codesign', '--force', '--sign', '-', '--pagesize', str(pagesize),
+         '--digest-algorithm', 'sha256', '--identifier', 'org.unixnu.mediaserve', server])
+    run(['codesign', '--verify', '--strict', server])
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -292,11 +306,13 @@ def main():
     out.mkdir(parents=True)
     runtime = load_runtime_builder(args.unixnu)
 
-    for required in ('bluetoothd', 'backboardd', 'BacklightMode.m', 'AutoLockPrefs.m', 'launchd.plist',
+    for required in ('bluetoothd', 'backboardd', 'BacklightMode.m', 'AutoLockPrefs.m', 'MediaServer.c', 'launchd.plist',
                      'foreground_user_endpoints.plist', 'wpa_supplicant-2.12.tar.gz',
                      'aw88461_tb710fu.bin', 'vpu33_4v.mbn'):
         if not (inputs / required).is_file():
             raise SystemExit(f'missing vendored input: {inputs / required}')
+    if not (inputs / 'media/index.html').is_file():
+        raise SystemExit(f'missing offline media page: {inputs / "media/index.html"}')
 
     with tempfile.TemporaryDirectory(prefix='ipados27-userland-') as td:
         work = Path(td)
@@ -352,6 +368,7 @@ def main():
              audio_hal, 'arm64e-apple-ios27.0'])
         audio_bundle = audio_hal / 'Tb710fuAudio.driver'
         shutil.copytree(audio_bundle, out / 'audio/Tb710fuAudio.driver')
+        shutil.copytree(inputs / 'media', out / 'media')
         (out / 'firmware').mkdir()
         shutil.copyfile(inputs / 'aw88461_tb710fu.bin', out / 'firmware/aw88461_tb710fu.bin')
         if sha(inputs / 'vpu33_4v.mbn') != '55a609c982d0c9da2066ad38e8bf858ea48ee80d3c3f4a63bdb776883f2d9f7f':
@@ -383,6 +400,15 @@ def main():
             'ThrottleInterval': 1,
         }
         (daemons / 'org.unixnu.autolock.plist').write_bytes(plistlib.dumps(autolock_job))
+        media_job = {
+            'Label': 'org.unixnu.mediaserve',
+            'ProgramArguments': ['/usr/libexec/unixnu-mediaserve'],
+            'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 2,
+            'UserName': 'root', 'ProcessType': 'Interactive',
+            'StandardOutPath': '/private/var/log/unixnu-media.log',
+            'StandardErrorPath': '/private/var/log/unixnu-media.log',
+        }
+        (daemons / 'org.unixnu.mediaserve.plist').write_bytes(plistlib.dumps(media_job))
         cache = out / 'xpc/launchd.plist'
         merge = runtime.merge_launchd_cache(inputs / 'launchd.plist', daemons, cache,
                                             job_overrides=bt_report['launchd_job_overrides'])
@@ -399,6 +425,7 @@ def main():
             'bluetooth-lib/libunixnu_ios_auth_compat.dylib': cdhash(out / 'bluetooth-lib/libunixnu_ios_auth_compat.dylib'),
             'wifi-bin/backboardd': cdhash(out / 'wifi-bin/backboardd'),
             'wifi-bin/unixnu-autolock': cdhash(out / 'wifi-bin/unixnu-autolock'),
+            'wifi-bin/unixnu-mediaserve': cdhash(out / 'wifi-bin/unixnu-mediaserve'),
             'wifi-bin/unixnu-anisetted': cdhash(out / 'wifi-bin/unixnu-anisetted'),
             'wifi-bin/unixnu-wpa_supplicant': cdhash(out / 'wifi-bin/unixnu-wpa_supplicant'),
             'audio/Tb710fuAudio.driver/Tb710fuAudio': cdhash(out / 'audio/Tb710fuAudio.driver/Tb710fuAudio'),
