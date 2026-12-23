@@ -975,6 +975,23 @@ extern "C" int boot_progress_prepare_scanout(void) {return 1;}
 extern "C" void boot_progress_cancel_scanout(void) {}
 extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
+/* GopFramebuffer 53f49cd marks its optional board hooks weak_import; the arm64e kext link resolves
+ * those references statically, so give every hook this board does not implement a weak no-op
+ * fallback (a real driver export stays authoritative). Hardware vblank reports unsupported, UBWC
+ * has no backend, and the per-surface fence falls back to the exported global fence query. */
+extern "C" __attribute__((weak)) int sheng_dpu_vblank_register(void (*)(void *),void *) {return -1;}
+extern "C" __attribute__((weak)) void sheng_dpu_vblank_arm(bool) {}
+extern "C" __attribute__((weak)) uint64_t sheng_dpu_vblank_last_abs(void) {return 0;}
+extern "C" __attribute__((weak)) void sheng_gpu_note_display_wait(void) {}
+extern "C" __attribute__((weak)) void sheng_display_standby_notify(bool) {}
+extern "C" __attribute__((weak)) void sheng_display_standby_wait_awake(void) {}
+extern "C" __attribute__((weak)) bool native_adreno_ring_done_lockfree(uint32_t *,uint32_t *) {return false;}
+extern "C" __attribute__((weak)) bool native_adreno_both_rings_fences(uint32_t *,uint32_t *,uint32_t *,uint32_t *) {return false;}
+extern "C" __attribute__((weak)) void native_adreno_scanout_released(void) {}
+extern "C" __attribute__((weak)) bool native_dpu_ubwc_ready(void) {return false;}
+extern "C" __attribute__((weak)) void native_dpu_set_scanout_slot(unsigned,uint64_t) {}
+extern "C" __attribute__((weak)) bool native_dpu_retain_ubwc_companion(uint64_t,IOMemoryDescriptor **,uint32_t *,uint32_t *,uint32_t *,uint32_t *) {return false;}
+extern "C" __attribute__((weak)) bool native_dpu_ubwc_companion_matches(uint64_t,const IOMemoryDescriptor *,bool) {return true;}
 ''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 # The keystore state service (AppleKeyStoreState, with the software keybag) and its probe.
