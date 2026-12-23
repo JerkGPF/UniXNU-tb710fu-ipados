@@ -11,9 +11,9 @@ int main(void) {
     @autoreleasepool {
         CFStringRef domain = CFSTR("com.apple.springboard");
         for (int attempt = 0; attempt < 50; ++attempt) {
-            CFPreferencesSetAppValue(CFSTR("SBDisableAutoDim"), NULL, domain);
-            CFPreferencesSetAppValue(CFSTR("SBDontDimOrLockOnAC"), NULL, domain);
-            CFPreferencesSetAppValue(CFSTR("SBDisableIdleSleep"), NULL, domain);
+            CFPreferencesSetAppValue(CFSTR("SBDisableAutoDim"), kCFBooleanFalse, domain);
+            CFPreferencesSetAppValue(CFSTR("SBDontDimOrLockOnAC"), kCFBooleanFalse, domain);
+            CFPreferencesSetAppValue(CFSTR("SBDisableIdleSleep"), kCFBooleanFalse, domain);
             int seconds = 120;
             CFNumberRef value = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &seconds);
             if (!value) return 1;

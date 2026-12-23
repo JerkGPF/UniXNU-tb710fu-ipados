@@ -1,0 +1,214 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6983,24 +6983,103 @@
+ 					if (imgp->ip_argspace < new_ptr_size) {
+ 						error = E2BIG;
+ 						goto bad;
+ 					}
+ 					imgp->ip_argspace -= new_ptr_size;
+ 					imgp->ip_envc++;
+ 				}
+ 				item += len + (end ? 1 : 0);
+ 			}
+ 		}
+ 	}
+ 
++	/*
++	 * ios-auth-compat=1 (default): inject the Apple ID / iCloud / APNs compatibility dylib
++	 * into the platform daemons that need software fallbacks on boards without Apple SEP.
++	 */
++	{
++		static const char kIosAuthArg[] __attribute__((section("__DATA_CONST,__const"))) = "ios-auth-compat";
++		static const char kIosAuthInsert[] __attribute__((section("__DATA_CONST,__const"))) =
++		    "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_ios_auth_compat.dylib";
++		static const char *const kIosAuthNames[] = {
++			"akd",
++			"accountsd",
++			"appleaccountd",
++			"Preferences",
++			"ind",
++			"familycircled",
++			"cdpd",
++			"cloudd",
++			"bird",
++			"cloudphotod",
++			"photolibraryd",
++			"dataaccessd",
++			"calaccessd",
++			"com.apple.sbd",
++			"ProtectedCloudKeySyncing",
++			"apsd",
++		};
++		static int ios_auth_enabled = -1;
++		const char *exec_path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++		const char *base = strrchr(exec_path, '/');
++		base = base != NULL ? base + 1 : exec_path;
++		const char *want_insert = NULL;
++		for (size_t i = 0; i < sizeof(kIosAuthNames) / sizeof(kIosAuthNames[0]); i++) {
++			if (strcmp(base, kIosAuthNames[i]) != 0) {
++				continue;
++			}
++			int enabled = __atomic_load_n(&ios_auth_enabled, __ATOMIC_RELAXED);
++			if (enabled < 0) {
++				int v = 1;
++				PE_parse_boot_argn(kIosAuthArg, &v, sizeof(v));
++				enabled = (v != 0) ? 1 : 0;
++				__atomic_store_n(&ios_auth_enabled, enabled, __ATOMIC_RELAXED);
++			}
++			if (enabled != 0) {
++				want_insert = kIosAuthInsert;
++			}
++			break;
++		}
++		if (want_insert != NULL) {
++			const size_t key_len = sizeof("DYLD_INSERT_LIBRARIES=") - 1;
++			bool has_insert = false;
++			for (const char *cur = imgp->ip_endargv; cur < imgp->ip_strendp;) {
++				size_t slen = strlen(cur);
++				if (strncmp(cur, want_insert, key_len) == 0) {
++					has_insert = true;
++					break;
++				}
++				cur += slen + 1;
++			}
++			vnode_t dvp = NULLVP;
++			if (!has_insert &&
++			    vnode_lookup(want_insert + key_len, 0, &dvp, imgp->ip_vfs_context) == 0) {
++				bool is_reg = vnode_isreg(dvp);
++				vnode_put(dvp);
++				if (is_reg) {
++					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(want_insert), UIO_SYSSPACE, TRUE);
++					if (error) {
++						goto bad;
++					}
++					if (imgp->ip_argspace < new_ptr_size) {
++						error = E2BIG;
++						goto bad;
++					}
++					imgp->ip_argspace -= new_ptr_size;
++					imgp->ip_envc++;
++				}
++			}
++		}
++	}
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+ 		goto bad;
+ 	}
+ 	imgp->ip_argspace -= new_ptr_size;
+ 
+ 	/* Align the tail of the combined argv+envv area */
+ 	while (imgp->ip_strspace % new_ptr_size != 0) {
+ 		if (imgp->ip_argspace < 1) {
+ 			error = E2BIG;
+ 			goto bad;
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -97,24 +97,26 @@
+ #include <kern/sched_prim.h>
+ #include <kern/task.h>
+ 
+ #if CONFIG_MACF
+ #include <security/mac.h>
+ #include <security/mac_policy.h>
+ #include <security/mac_framework.h>
+ #include <security/mac_internal.h>
+ #include <security/mac_mach_internal.h>
+ #endif
+ 
+ #include <libkern/section_keywords.h>
++#include <sys/codesign.h>
++#include <pexpert/pexpert.h>
+ 
+ /*
+  * define MB_DEBUG to display run-time debugging information
+  * #define MB_DEBUG 1
+  */
+ 
+ #ifdef MB_DEBUG
+ #define DPRINTF(x)      printf x
+ #else
+ #define MB_DEBUG
+ #define DPRINTF(x)
+ #endif
+@@ -1605,24 +1607,78 @@
+ 
+ 			if (strcmp(mpc->mpc_name, target) == 0 &&
+ 			    mpc->mpc_ops->mpo_policy_syscall != NULL) {
+ 				error = mpc->mpc_ops->mpo_policy_syscall(p,
+ 				    uap->call, uap->arg);
+ 				break;
+ 			}
+ 		}
+ 		mac_policy_list_unbusy();
+ 	}
+ 
+ done:
++	if (error == 0 && uap->call == 90 && strcmp(target, "AMFI") == 0 && p != NULL) {
++		static const char kIosAuthArg[] __attribute__((section("__DATA_CONST,__const"))) = "ios-auth-compat";
++		static const char *const kIosAuthCsids[] = {
++			"com.apple.akd",
++			"com.apple.accountsd",
++			"com.apple.appleaccountd",
++			"com.apple.Preferences",
++			"com.apple.ind",
++			"com.apple.familycircled",
++			"com.apple.cdpd",
++			"com.apple.cloudd",
++			"com.apple.bird",
++			"com.apple.cloudphotod",
++			"com.apple.photolibraryd",
++			"com.apple.dataaccessd",
++			"com.apple.calaccessd",
++			"com.apple.sbd",
++			"com.apple.ProtectedCloudKeySyncing",
++			"com.apple.apsd",
++		};
++		static int ios_amfi_enabled = -1;
++		struct cs_blob *blob = csproc_get_blob(p);
++		const char *csid = blob != NULL ? csblob_get_identity(blob) : NULL;
++		if (blob != NULL && csblob_get_platform_binary(blob) && csid != NULL) {
++			bool allow = false;
++			for (size_t i = 0; i < sizeof(kIosAuthCsids) / sizeof(kIosAuthCsids[0]); i++) {
++				if (strcmp(csid, kIosAuthCsids[i]) != 0) {
++					continue;
++				}
++				int enabled = __atomic_load_n(&ios_amfi_enabled, __ATOMIC_RELAXED);
++				if (enabled < 0) {
++					int v = 1;
++					PE_parse_boot_argn(kIosAuthArg, &v, sizeof(v));
++					enabled = (v != 0) ? 1 : 0;
++					__atomic_store_n(&ios_amfi_enabled, enabled, __ATOMIC_RELAXED);
++				}
++				allow = (enabled != 0);
++				break;
++			}
++			if (allow) {
++				struct {
++					uint64_t in_flags;
++					user_addr_t out_ptr;
++				} req = {0};
++				uint64_t flags = 0;
++				if (copyin(uap->arg, &req, sizeof(req)) == 0 &&
++				    req.out_ptr != USER_ADDR_NULL &&
++				    copyin(req.out_ptr, &flags, sizeof(flags)) == 0) {
++					flags |= 0xbfULL;
++					(void)copyout(&flags, req.out_ptr, sizeof(flags));
++				}
++			}
++		}
++	}
+ 	return error;
+ }
+ 
+ int
+ mac_mount_label_get(struct mount *mp, user_addr_t mac_p)
+ {
+ 	return mac_do_get(current_proc(), mac_p,
+ 	           ^(char *input, char *output, size_t len) {
+ 		return mac_mount_label_externalize(mac_mount_label(mp), input,
+ 		output, len);
+ 	});
+ }

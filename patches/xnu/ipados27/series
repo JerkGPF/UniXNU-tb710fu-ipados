@@ -24,6 +24,7 @@
 0023-tb710fu-ipados27-exec-exit-log.patch
 0024-tb710fu-ipados27-vm-dyld-pager-16k.patch
 0025-tb710fu-ipados27-wallpaper-staged-apps-exec-env.patch
+0042-tb710fu-ipados27-ios-auth-compat.patch
 0026-tb710fu-ipados27-adreno-sandbox-grants.patch
 0027-tb710fu-ipados27-wallpaper-variants-ls-once-diag.patch
 0028-tb710fu-ipados27-non-cprotect-compat.patch

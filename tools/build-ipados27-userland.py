@@ -36,8 +36,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 WPA_ARCHIVE_SHA256 = '08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6'
 BACKBOARDD_SHA256 = 'fbba7fd2925990dd859b24629ecab5cdbf6f2fac8c1c357ec0f9e412ded75559'
-BACKLIGHT_MODE_SHA256 = '7b0456114ccc8941b88c8f55e6c5347e5ce16754f8794ae4534577a11e65188e'
-AUTOLOCK_PREFS_SHA256 = '750a36220450f1893c861cadcbd4a6f856df57bebeb5cd64285443e965591faa'
+BACKLIGHT_MODE_SHA256 = '3e2dfe6046c5572f98e60d4a53eefcfd68d62449c87da75b564d45e4b3ba944c'
+AUTOLOCK_PREFS_SHA256 = '5341003e17ffb49b85fff258d3e9652027116bcc0a1706d84e209422569af5df'
 BACKLIGHT_DYLIB = '/usr/lib/UniXNUBacklightMode.dylib'
 
 
@@ -331,6 +331,20 @@ def main():
         sign_supplicant(supplicant, work)
         build_backlight_mode(inputs, work, out, int(args.pagesize))
 
+        # Apple ID / iCloud / APNs compatibility runtime (software anisette + DYLD_INTERPOSE auth hooks).
+        # The kernel injects libunixnu_ios_auth_compat.dylib into the allowlisted platform daemons and
+        # the early anisetted daemon serves the Apple auth endpoints without Apple SEP hardware.
+        auth_build = work / 'apple-auth'
+        run([sys.executable, ROOT / 'tools/apple-auth-compat/build.py', auth_build, 'ios27',
+             '--pagesize', args.pagesize])
+        auth_report = json.loads((auth_build / 'report.json').read_text())
+        auth_dylib = out / 'bluetooth-lib/libunixnu_ios_auth_compat.dylib'
+        shutil.copyfile(auth_build / 'lib/libunixnu_ios_auth_compat.dylib', auth_dylib)
+        auth_dylib.chmod(0o755)
+        auth_bin = out / 'wifi-bin/unixnu-anisetted'
+        shutil.copyfile(auth_build / 'bin/unixnu-anisetted', auth_bin)
+        auth_bin.chmod(0o755)
+
         # CoreAudio speaker/microphone HAL plug-in (iOS driver bundle, flat layout)
         # and the Awinic AW88461 ACF profile the kernel audio service replays.
         audio_hal = work / 'audio-hal'
@@ -346,6 +360,8 @@ def main():
 
         daemons = work / 'daemons'
         daemons.mkdir()
+        shutil.copyfile(auth_build / 'daemons/org.unixnu.anisetted.plist',
+                        daemons / 'org.unixnu.anisetted.plist')
         job = {
             'Label': 'org.unixnu.wifi.supplicant',
             'ProgramArguments': [
@@ -380,8 +396,10 @@ def main():
             'bluetooth-bin/bluetoothd': cdhash(out / 'bluetooth-bin/bluetoothd'),
             'bluetooth-lib/QcaBTType0.dylib': cdhash(out / 'bluetooth-lib/QcaBTType0.dylib'),
             'bluetooth-lib/UniXNUBacklightMode.dylib': cdhash(out / 'bluetooth-lib/UniXNUBacklightMode.dylib'),
+            'bluetooth-lib/libunixnu_ios_auth_compat.dylib': cdhash(out / 'bluetooth-lib/libunixnu_ios_auth_compat.dylib'),
             'wifi-bin/backboardd': cdhash(out / 'wifi-bin/backboardd'),
             'wifi-bin/unixnu-autolock': cdhash(out / 'wifi-bin/unixnu-autolock'),
+            'wifi-bin/unixnu-anisetted': cdhash(out / 'wifi-bin/unixnu-anisetted'),
             'wifi-bin/unixnu-wpa_supplicant': cdhash(out / 'wifi-bin/unixnu-wpa_supplicant'),
             'audio/Tb710fuAudio.driver/Tb710fuAudio': cdhash(out / 'audio/Tb710fuAudio.driver/Tb710fuAudio'),
             'xpc/launchd.plist': signature['cdhash'],
@@ -398,6 +416,12 @@ def main():
             'autolock_prefs_input_sha256': AUTOLOCK_PREFS_SHA256,
             'aw88461_acf_input_sha256': sha(inputs / 'aw88461_tb710fu.bin'),
             'launchd_merge': {key: merge[key] for key in ('original_jobs', 'added_jobs', 'job_overrides')},
+            'apple_auth_compat': {
+                'target': auth_report.get('target'),
+                'deps': auth_report.get('deps'),
+                'cdhash': auth_report.get('cdhash'),
+                'anisetted_cdhash': auth_report.get('anisetted_cdhash'),
+            },
             'cdhashes': hashes,
             'files': files,
         }

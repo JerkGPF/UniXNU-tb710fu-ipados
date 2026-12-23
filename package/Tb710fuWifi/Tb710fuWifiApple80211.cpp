@@ -707,14 +707,34 @@ int apple80211(bool set, apple80211req &rq) {
         if (copy_in(rq, out.raw, copied)) return EFAULT;
         sheng_wifi_scan_multiple *names = reinterpret_cast<sheng_wifi_scan_multiple *>(out.raw + 0x900);
         const uint32_t held = rq.req_len < copied ? rq.req_len : copied;
-        const int bad = sheng_wifi_scan_multiple_parse(out.raw, held, names);
+        int bad = sheng_wifi_scan_multiple_parse(out.raw, held, names);
         if (!bad) frequencies = sheng_wifi_scan_frequencies(out.raw, held, SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, SHENG_WIFI_SCAN_MULTIPLE_CHANNELS, mhz);
-        if (bad) return EINVAL;
-        scanType = names->scan_type; sheng_wifi_scan_multiple_target(names, &ssid, &ssidLength);
+        if (bad) {
+          /* iPadOS 24A446 airportd requests can arrive with a shorter header or fields the newer name
+           * layout does not match. The previous driver accepted the header-only form (count at 0x8,
+           * scan type at 0x200) and scanned all channels; never reject a UI scan with EINVAL. */
+          uint32_t count = 0, headerType = 0;
+          memcpy(&count, out.raw + 0x8, 4); memcpy(&headerType, out.raw + 0x200, 4);
+          log(4, "wifi-net: scan multiple parse failed len=%u held=%u count=%u type=%u; full-band scan",
+              rq.req_len, held, count, headerType);
+          // The channels or names cannot be trusted when the layout does not parse: scan every band instead.
+          frequencies = 0; scanType = 0; ssid = nullptr; ssidLength = 0;
+        } else {
+          scanType = names->scan_type; sheng_wifi_scan_multiple_target(names, &ssid, &ssidLength);
+        }
       }
-      { static unsigned said; if (said++ < 16) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d networks held", scanType, ssidLength, nw_wifi_bss_count()); }
+      { static unsigned said; if (said++ < 64) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d networks held", scanType, ssidLength, nw_wifi_bss_count()); }
       // The held results are asked for: the list is read from its start and no scan runs (none held yet: a scan, as for the other types).
-      if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) { gScanCursor = 0; gResultsShown = 24; return 0; }
+      // If every held entry is older than the policy allows, serve a real scan instead: otherwise the UI
+      // reads EIO from kScanResult forever while airportd keeps asking the cached type.
+      if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) {
+        bool fresh = false; nw_bss_info heldBss;
+        for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i) {
+          if (!nw_wifi_bss_get(i, &heldBss) && !sheng_wifi_held_stale(heldBss.age_ms)) { fresh = true; break; }
+        }
+        if (fresh) { gScanCursor = 0; gResultsShown = 24; return 0; }
+        scanType = 0;
+      }
       // A join under way or a new link keeps the channel: off it the access point's handshake frames and the DHCP answers are missed. On
       // a settled link the scan goes on the air unless its channels were just there (WifiScanPolicy.h). Otherwise the daemon gets the
       // held results.

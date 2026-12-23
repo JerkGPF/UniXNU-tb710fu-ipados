@@ -337,9 +337,9 @@ static void *brightness_watch(void *unused) {
  * worse) and let SpringBoard use its native idle timer with a 2-minute auto-lock. */
 static void configure_auto_lock(void) {
     CFStringRef domain = CFSTR("com.apple.springboard");
-    CFPreferencesSetAppValue(CFSTR("SBDisableAutoDim"), NULL, domain);
-    CFPreferencesSetAppValue(CFSTR("SBDontDimOrLockOnAC"), NULL, domain);
-    CFPreferencesSetAppValue(CFSTR("SBDisableIdleSleep"), NULL, domain);
+    CFPreferencesSetAppValue(CFSTR("SBDisableAutoDim"), kCFBooleanFalse, domain);
+    CFPreferencesSetAppValue(CFSTR("SBDontDimOrLockOnAC"), kCFBooleanFalse, domain);
+    CFPreferencesSetAppValue(CFSTR("SBDisableIdleSleep"), kCFBooleanFalse, domain);
     /* SBAutoLockTime is stored in seconds (30/60/120/180/240/300; iOS uses 120 for
      * the 2-minute setting). Writing a raw 2 makes SpringBoard treat the value as invalid. */
     int seconds = 120;
