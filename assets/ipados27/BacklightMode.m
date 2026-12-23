@@ -3,6 +3,7 @@
 // request. The board reports a virtual platform for AMFI (ADT vmm-present) and many other frameworks read the same answer, so it stays
 // true. Only backboardd's choice changes: initBLControl: gets the mode a physical device gets (1 instead of 3).
 #import <Foundation/Foundation.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <IOKit/IOKitLib.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
@@ -168,16 +169,14 @@ static long long hook_power_on(id self, SEL command) {
 
 static long long hook_power_off(id self, SEL command) {
     set_marker(0x4101);
-    /* Let CoreBrightness's own display power state machine run: dropping this and
-     * the zero-brightness requests left the panel lit on auto-lock, because the
-     * system blanks the display by fading brightness to 0 and notifying the proxy.
-     * The kernel service turns the SY7758 off on the 0-nits write; the watcher
-     * restores the model with a power-on notification after the kernel wakes the
-     * panel with the saved level. */
-    long long result = 0;
-    if (originalPowerOff) result = ((long long (*)(id, SEL))originalPowerOff)(self, command);
+    /* Keep CoreBrightness's brightness model lit across compositor blanks: the panel is
+     * blanked by the kernel SY7758 power-off on a zero-nits write, and no matching power-on
+     * reaches CoreBrightness reliably after wake. Calling the original here drops the model
+     * to 0 and leaves the Control Center slider dead (manual changes snap back to 0). */
+    (void)self;
+    (void)command;
     set_marker(0x4102);
-    return result;
+    return 0;
 }
 
 static id hook_init_proxy(id self, SEL command, id display) {
@@ -248,6 +247,7 @@ static void swizzle_brightness_method(const char *className, const char *selecto
 
 static int gProxySwizzle[3];
 static char gProxyTypes[3][48];
+static void disable_auto_lock(void);
 
 static void swizzle_proxy(Class cls) {
     if (!cls) return;
@@ -301,6 +301,9 @@ static void *brightness_watch(void *unused) {
         swizzle_brightness_method("CBDisplayContaineriOS", "setBrightnessTo:");
         swizzle_brightness_method("CBDisplayModuleiOS", "handleDisplayBrightnessUpdate:");
         swizzle_backlight_control();
+        /* cfprefsd is certainly up by now; repeat the idempotent write in case the
+         * constructor ran before it and SpringBoard started after. */
+        disable_auto_lock();
         long long last = read_nits(service);
         long long lastWake = read_number(service, CFSTR("tb710fu-wake-seq"));
         if (lastWake < 0) lastWake = 0;
@@ -329,9 +332,23 @@ static void *brightness_watch(void *unused) {
     return NULL;
 }
 
+/* No idle timer on this port (upstream UniXNU seed-data-skip-setup.py --no-auto-dim, from ios-sweet):
+ * keep the panel awake and SpringBoard from locking itself. backboardd runs as mobile, the same
+ * user SpringBoard reads its preferences as. */
+static void disable_auto_lock(void) {
+    CFStringRef domain = CFSTR("com.apple.springboard");
+    CFPreferencesSetAppValue(CFSTR("SBDisableAutoDim"), kCFBooleanTrue, domain);
+    CFPreferencesSetAppValue(CFSTR("SBDontDimOrLockOnAC"), kCFBooleanTrue, domain);
+    CFPreferencesSetAppValue(CFSTR("SBDisableIdleSleep"), kCFBooleanTrue, domain);
+    if (!CFPreferencesAppSynchronize(domain)) {
+        NSLog(@"[UniXNU backlight] springboard auto-lock preferences sync failed");
+    }
+}
+
 __attribute__((constructor)) static void start(void) {
     if (strcmp(getprogname(), "backboardd")) return;
     @autoreleasepool {
+        disable_auto_lock();
         dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW);
         gSetCFProperty = (SetCFPropertyFn)dlsym(RTLD_DEFAULT, "IORegistryEntrySetCFProperty");
         Method method = class_getInstanceMethod(objc_getClass("BrightnessSystemInternal"), sel_registerName("initBLControl:"));

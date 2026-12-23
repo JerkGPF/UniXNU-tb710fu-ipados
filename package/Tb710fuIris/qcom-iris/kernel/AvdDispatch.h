@@ -12,6 +12,7 @@ struct Activity {
     // command. Never export addresses, surface IDs or bitstream contents.
     uint32_t surfaces, coded, mapFault, submitFault;
     uint32_t unsupported, invalid, rejectedProfile;
+    uint32_t tileRejected, busyTarget, busyOutput, busyReserve, sequenceGap, queueTimeout;
     void record(uint32_t &field, uint32_t value) { __atomic_store_n(&field, value, __ATOMIC_RELAXED); }
     void count(uint32_t &value) { __atomic_fetch_add(&value, 1u, __ATOMIC_RELAXED); }
     void fail(uint32_t method, uint32_t status) {
@@ -40,7 +41,8 @@ struct Stream {
     }
 
     static SequenceStatus negotiateStatus(const UserParserProfile &abi, Bytes in, const Configuration &cfg, Stream &out,
-                                          uint32_t *spsProfile = nullptr) {
+                                          uint32_t *spsProfile = nullptr, bool *tileRejected = nullptr) {
+        if (tileRejected) *tileRejected = false;
         if (!abi.valid() || !in.matches(Method::Create) || word(in.data + 0x11c) != 6) return SequenceStatus::Invalid;
         const auto codec = Codec(word(in.data + 0x15c));
         Sequence seq{};
@@ -49,6 +51,15 @@ struct Stream {
         const Stream stream{abi, codec, seq.width, seq.height, seq.profile, seq.depth, seq.level};
         if (word(in.data) != stream.width || word(in.data + 4) != ((stream.height + 15u) & ~15u))
             return SequenceStatus::Invalid;
+        // The tile decoder pipelines several pieces into the same canvas.
+        // Frames::reserve requires exclusive ownership of a destination until
+        // completion. A synchronous Busy hereafter strands the client's CPBs.
+        // Decline at Create, before allocating a queue or accepting a tile.
+        // Use the tile flag from prepareReply, not the normalized SPS profile.
+        if (codec == Codec::HEVC && in.data[0x158] == 1) {
+            if (tileRejected) *tileRejected = true;
+            return SequenceStatus::Unsupported;
+        }
         if (!stream.valid()) return SequenceStatus::Unsupported;
         out = stream;
         return SequenceStatus::Ok;

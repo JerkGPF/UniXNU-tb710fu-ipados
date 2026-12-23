@@ -150,7 +150,12 @@ static IOReturn queueSample(Queue *q, Bytes command, const CodedBuffer &coded, c
         !lookupLayout(lookup, surface.surfaceId, s->width, s->height, layout) ||
         destination->getLength() != layout.bytes || !surface.selectedBy(frame))
         return kIOReturnBadArgument;
-    for (const auto &t : q->targets) if (t.memory == destination) return kIOReturnBusy;
+    for (const auto &t : q->targets) {
+        if (t.memory == destination) {
+            activity.count(activity.busyTarget);
+            return kIOReturnBusy;
+        }
+    }
     if (q->tiles) {
         // Snapshot the byte column and luma row from this command's slot.
         // All bounds and plane addresses still come from the held surface.
@@ -173,7 +178,10 @@ static IOReturn queueSample(Queue *q, Bytes command, const CodedBuffer &coded, c
     }
     unsigned i = 0;
     while (i < OutputBuffers && s->output[i].queued) ++i;
-    if (i == OutputBuffers) return kIOReturnBusy;
+    if (i == OutputBuffers) {
+        activity.count(activity.busyOutput);
+        return kIOReturnBusy;
+    }
     auto &out = s->output[i];
     const uint32_t prefix = q->first ? s->parameterSetsSize : 0;
     if (!out.bytes || out.length > UINT32_MAX || prefix >= out.length) return kIOReturnNoSpace;
@@ -181,7 +189,10 @@ static IOReturn queueSample(Queue *q, Bytes command, const CodedBuffer &coded, c
     if (!au.appendSample(sample.data, sample.size, s->nalLength)) return kIOReturnBadArgument;
     if (prefix) memcpy(out.bytes, s->parameterSets, prefix);
     const auto tag = q->frames.reserve(frame, surface);
-    if (!tag) return kIOReturnBusy;
+    if (!tag) {
+        activity.count(activity.busyReserve);
+        return kIOReturnBusy;
+    }
     V4l2Buffer b = {};
     b.type = TypeOutputMplane;
     b.index = i;
@@ -200,21 +211,6 @@ static IOReturn queueSample(Queue *q, Bytes command, const CodedBuffer &coded, c
     return kIOReturnSuccess;
 }
 
-// On TB710FU, the full capture allocation is wired by mapBuffer and
-// the entire held destination is prepared and mapped below. Synchronize
-// these kernel VAs with the same XNU PoC operation used for physical
-// segments, avoiding page walks and thousands of per-page barriers.
-static bool syncPicture(IOMemoryDescriptor *memory, const uint8_t *base, uint64_t bytes) {
-    if (!base || !bytes || bytes > memory->getLength()) return false;
-#if defined(KERNEL) && defined(__arm64__) && !defined(__ARM_COHERENT_IO__)
-    if (bytes >= (8u << 20)) {
-        FlushPoC_DcacheRegion(reinterpret_cast<vm_offset_t>(base), bytes);
-        return true;
-    }
-#endif
-    return !memory->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
-}
-
 static bool copyCapture(Queue *q, const ::Event &e, unsigned slot) {
     Session *s = &q->session;
     auto &src = s->capture[e.index];
@@ -224,13 +220,38 @@ static bool copyCapture(Queue *q, const ::Event &e, unsigned slot) {
     const uint64_t stride = s->captureStride, rows = s->captureHeight;
     const iris::Picture layout{src.length, {0, stride, rows},
                                {stride * rows, stride, (rows + 1) / 2}, s->captureP010};
-    if (!memory || !syncPicture(src.buffer, src.bytes, src.length) ||
-        memory->prepare() != kIOReturnSuccess) return false;
+    if (!memory || memory->prepare() != kIOReturnSuccess) return false;
+    // The VPU wrote the picture past this CPU's caches: drop anything the cache
+    // still holds of the capture buffer before reading it.
+    iris::cacheInvalidate(src.bytes, src.length);
     auto *map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
     auto *dst = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
-    const bool copied = dst && map->getLength() >= target.layout.bytes &&
-                        iris::copyPicture(s->width, s->height, layout, src.bytes, target.layout, dst) &&
-                        syncPicture(memory, dst, target.layout.bytes);
+    bool copied = dst && map->getLength() >= target.layout.bytes;
+    if (copied) {
+        // Banded copy+clean on the same core (XNU's IncoherentIOFlush is a no-op
+        // on this coherent-IO kernel while the compositor's GPU is not coherent).
+        constexpr uint32_t bandRows = 32;
+        const uint32_t width = s->width, height = s->height;
+        const auto &d = target.layout;
+        const uint64_t yBase = d.y.offset + (uint64_t)d.row * d.y.stride + d.column;
+        const uint64_t uvBase = d.uv.offset + (uint64_t)(d.row / 2) * d.uv.stride + d.column;
+        for (uint32_t r = 0; r < height && copied; r += bandRows) {
+            const uint32_t bh = height - r < bandRows ? height - r : bandRows;
+            disable_preemption();
+            copied = iris::copyPictureRange(width, height, layout, src.bytes, d, dst, r, bh);
+            if (copied) {
+                iris::cacheMaintainRange(reinterpret_cast<uintptr_t>(dst + yBase + (uint64_t)r * d.y.stride),
+                                         (uint64_t)bh * d.y.stride, iris::CacheOpClean);
+                const uint32_t chromaFirst = r / 2;
+                const uint32_t chromaRows = (r + bh + 1) / 2 - chromaFirst;
+                if (chromaRows) {
+                    iris::cacheMaintainRange(reinterpret_cast<uintptr_t>(dst + uvBase + (uint64_t)chromaFirst * d.uv.stride),
+                                             (uint64_t)chromaRows * d.uv.stride, iris::CacheOpClean);
+                }
+            }
+            enable_preemption();
+        }
+    }
     OSSafeReleaseNULL(map);
     const auto result = memory->complete();
     return copied && !result;
@@ -335,7 +356,10 @@ Step pump(Queue *q) {
         if (q->progressAt) {
             uint64_t timeout;
             nanoseconds_to_absolutetime(5000000000ull, &timeout);
-            if (mach_absolute_time() - q->progressAt >= timeout) return fail();
+            if (mach_absolute_time() - q->progressAt >= timeout) {
+                activity.count(activity.queueTimeout);
+                return fail();
+            }
         }
         return Step::Idle;
     }

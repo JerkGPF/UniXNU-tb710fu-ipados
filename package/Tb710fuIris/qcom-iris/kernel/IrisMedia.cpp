@@ -10,6 +10,7 @@
 #include <string.h>
 #include "QcomIrisDevice.h"
 #include "IrisMedia.h"
+#include "IrisCache.h"
 extern "C" {
 #include "QcomIrisBuffers.h"
 #include "QcomIrisSession.h"
@@ -107,10 +108,13 @@ uint32_t alignUp(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
 /* The VPU reads and writes memory past the CPU's caches: the lines over the first `length` bytes of a buffer are written back and
  * dropped before the VPU reads a bitstream the CPU wrote, and when memory is first given for pictures (so nothing of the CPU's is
- * written back over them later). A client that reads a picture drops its own lines over it first. Through the memory descriptor,
- * whose pages need not be mapped in the kernel (a client's surface). */
+ * written back over them later). XNU's IncoherentIOFlush is a no-op on this coherent-IO build, so issue the dc operations on the
+ * descriptor's DRAM pages directly. A client that reads a picture drops its own lines over it first. */
 void cacheSync(IOMemoryDescriptor *memory, uint64_t length) {
-    if (memory && length) memory->performOperation(kIOMemoryIncoherentIOFlush, 0, length);
+    if (memory && length) iris::cacheMaintainDescriptor(memory, 0, length, iris::CacheOpClean);
+}
+void cacheInvalidate(IOMemoryDescriptor *memory, uint64_t length) {
+    if (memory && length) iris::cacheMaintainDescriptor(memory, 0, length, iris::CacheOpCleanInvalidate);
 }
 
 /* The lock held: a note for the event thread. A full ring drops the note and fails the session, which the client then closes. */
@@ -527,7 +531,7 @@ int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemo
                         slot.mapped = true;
                         slot.memory = memory;
                         /* newly given memory: nothing of the CPU's may be written back over what the VPU writes later */
-                        if (!input) cacheSync(memory, need);
+                        if (!input) cacheInvalidate(memory, need);
                     }
                 }
                 if (!r) {

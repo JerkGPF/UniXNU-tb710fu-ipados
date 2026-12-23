@@ -243,12 +243,15 @@ struct Tb710fuBtVscShim {
             if (op == 0x2005u) hasRandomAddress = true;
             if (op == 0x0c03u) hasRandomAddress = false;
         }
+        /* Extended Inquiry Result (0x2f) fires continuously during discovery and used to
+         * consume the whole pair-event budget before the user pressed Pair, hiding every
+         * authentication event. Log only connection/pairing events here. */
         if ((event == 0x05u || event == 0x07u || event == 0x09u || event == 0x0au ||
              event == 0x0bu || event == 0x0cu || event == 0x0du || event == 0x16u ||
              event == 0x17u || event == 0x19u || event == 0x1bu || event == 0x1du ||
              event == 0x1fu || event == 0x22u || event == 0x23u || event == 0x2bu ||
-             event == 0x2cu || event == 0x2fu || event == 0x30u || event == 0x31u ||
-             event == 0x36u || event == 0x3bu || event == 0x3cu) && pairLogs < 160u) {
+             event == 0x2cu || event == 0x30u || event == 0x31u ||
+             event == 0x36u || event == 0x3bu || event == 0x3cu) && pairLogs < 240u) {
             uint8_t d[12] = {};
             const size_t n = len > 3u ? (len - 3u < sizeof(d) ? len - 3u : sizeof(d)) : 0u;
             for (size_t i = 0; i < n; ++i) d[i] = ev[3u + i];

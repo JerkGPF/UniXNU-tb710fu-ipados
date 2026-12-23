@@ -88,7 +88,9 @@ struct Connection {
         auto status = SequenceStatus::Invalid;
         uint32_t spsProfile = 0;
         if (!copyin(address, copy, length) && configuration(in, {copy, length}, config)) {
-            status = Stream::negotiateStatus(profile, in, config, stream, &spsProfile);
+            bool tileRejected = false;
+            status = Stream::negotiateStatus(profile, in, config, stream, &spsProfile, &tileRejected);
+            if (tileRejected) activity.count(activity.tileRejected);
             if (status == SequenceStatus::Ok) queue = openQueue(receiver, config, stream.height, stream.codec);
         }
         IOFree(copy, length);
@@ -178,7 +180,10 @@ struct Connection {
         if (!submission(in, frame)) return invalid(1);
         if (frame.status) return invalid(2);
         if (!frame.sampleBytes || frame.sampleBytes > queue->session.output[0].length) return invalid(3);
-        if (!queue->first && frame.sequence != nextSequence) return invalid(4);
+        if (!queue->first && frame.sequence != nextSequence) {
+            activity.count(activity.sequenceGap);
+            return invalid(4);
+        }
         Mapping *source = nullptr;
         Binding *dest = nullptr;
         for (auto &b : bindings) {

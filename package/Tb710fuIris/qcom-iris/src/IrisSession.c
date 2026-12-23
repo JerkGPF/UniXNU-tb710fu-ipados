@@ -610,8 +610,8 @@ static int config_param(struct qcom_iris_session *s, uint32_t type, bool input)
     }
     case HFI_PROP_CODED_FRAMES: s->src_subcr.coded_frames = HFI_BITMASK_FRAME_MBS_ONLY_FLAG;
         return property_u32(s, type, port, HFI_PAYLOAD_U32, HFI_BITMASK_FRAME_MBS_ONLY_FLAG);
-    case HFI_PROP_LUMA_CHROMA_BIT_DEPTH: s->src_subcr.bit_depth = BIT_DEPTH_8;
-        return property_u32(s, type, port, HFI_PAYLOAD_U32, BIT_DEPTH_8);
+    case HFI_PROP_LUMA_CHROMA_BIT_DEPTH: s->src_subcr.bit_depth = cap_value(s, QcomIrisCapBitDepth);
+        return property_u32(s, type, port, HFI_PAYLOAD_U32, s->src_subcr.bit_depth);
     case HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT: s->src_subcr.fw_min_count = s->output_min_count;
         return property_u32(s, type, port, HFI_PAYLOAD_U32, s->output_min_count);
     case HFI_PROP_PIC_ORDER_CNT_TYPE: s->src_subcr.pic_order_cnt = 0;

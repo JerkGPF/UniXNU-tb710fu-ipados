@@ -14,6 +14,19 @@ inline void copyLinear(uint8_t *dst, const uint8_t *src, uint64_t bytes) {
         dst += bulk;
         src += bulk;
         bytes -= bulk;
+        if (!bytes) return;
+    }
+    // Padded NV12 canvases can leave 1..63 active bytes at the end of
+    // every row. Only issue naturally aligned accesses on device mappings.
+    // Fixed size transfers plus volatile prevent a paired end-relative copy.
+    if (bytes >= 8 && !((uintptr_t(dst) | uintptr_t(src)) & 7)) {
+        using Word = uint64_t __attribute__((may_alias));
+        do {
+            *reinterpret_cast<volatile Word *>(dst) = *reinterpret_cast<const volatile Word *>(src);
+            dst += 8;
+            src += 8;
+            bytes -= 8;
+        } while (bytes >= 8);
     }
     volatile uint8_t *out = dst;
     const volatile uint8_t *in = src;
@@ -87,22 +100,51 @@ struct Picture {
     }
 };
 
+// NV12 to P010 on the little-endian VPU. The kernel is built without SIMD.
+// Expand four samples with one naturally aligned load and store. Shift the
+// original byte into the high eight bits and clear all low bits.
+inline void expandDepth(uint8_t *dst, const uint8_t *src, uint64_t samples) {
+    using Wide = uint64_t __attribute__((may_alias));
+    using Slim = uint32_t __attribute__((may_alias));
+    if (!(uintptr_t(dst) & 7) && !(uintptr_t(src) & 3)) {
+        while (samples >= 4) {
+            const uint64_t x = *reinterpret_cast<const volatile Slim *>(src);
+            const uint64_t pair = (x & 0xffffu) | ((x & 0xffff0000u) << 16);
+            *reinterpret_cast<volatile Wide *>(dst) =
+                ((pair & 0x000000ff000000ffull) << 8) | ((pair & 0x0000ff000000ff00ull) << 16);
+            src += 4;
+            dst += 8;
+            samples -= 4;
+        }
+    }
+    const volatile uint8_t *p = src;
+    volatile uint8_t *q = dst;
+    for (uint64_t x = 0; x < samples; ++x) {
+        q[2*x] = 0;
+        q[2*x+1] = p[x];
+    }
+}
+
 // Linear NV12/P010, little-endian. Only copy active pixels. Never expose
 // row padding or the VPU's extra scanlines through the destination.
-inline bool copyPicture(uint32_t width, uint32_t height,
-                        const Picture &src, const uint8_t *in,
-                        const Picture &dst, uint8_t *out) {
+// Copy rows [first, first + rows) of the picture (first even). The full picture
+// is copyPicture() below (first 0, rows height).
+inline bool copyPictureRange(uint32_t width, uint32_t height,
+                             const Picture &src, const uint8_t *in,
+                             const Picture &dst, uint8_t *out,
+                             uint32_t first, uint32_t rows) {
     if (!in || !out || src.packed10 || src.column || src.row ||
-        !src.fits(width, height) || !dst.fits(width, height)) return false;
-    auto copy = [&](Plane a, Plane b, uint64_t samples, uint64_t rows) {
+        !src.fits(width, height) || !dst.fits(width, height) ||
+        (first & 1u) || first > height || rows > height - first) return false;
+    auto copy = [&](Plane a, Plane b, uint64_t samples, uint64_t firstRow, uint64_t rowCount) {
         const uint64_t active = samples * (src.p010 ? 2u : 1u);
         if (!dst.packed10 && src.p010 == dst.p010 && a.stride == active && b.stride == active) {
-            copyLinear(out + b.offset, in + a.offset, rows * active);
+            copyLinear(out + b.offset + firstRow * b.stride, in + a.offset + firstRow * a.stride, rowCount * active);
             return;
         }
-        for (uint64_t row = 0; row < rows; ++row) {
-            const uint8_t *p = in + a.offset + row * a.stride;
-            uint8_t *q = out + b.offset + row * b.stride;
+        for (uint64_t row = 0; row < rowCount; ++row) {
+            const uint8_t *p = in + a.offset + (firstRow + row) * a.stride;
+            uint8_t *q = out + b.offset + (firstRow + row) * b.stride;
             if (dst.packed10) {
                 // Linear p420 packs three consecutive ten-bit components
                 // per little-endian word, including interleaved Cb/Cr.
@@ -140,18 +182,23 @@ inline bool copyPicture(uint32_t width, uint32_t height,
             } else if (src.p010) {
                 for (uint64_t x = 0; x < samples; ++x) q[x] = p[2*x+1];
             } else {
-                for (uint64_t x = 0; x < samples; ++x) {
-                    q[2*x] = 0;
-                    q[2*x+1] = p[x];
-                }
+                expandDepth(q, p, samples);
             }
         }
     };
     auto y = dst.y, uv = dst.uv;
     y.offset += dst.row * y.stride + dst.column;
     uv.offset += (dst.row / 2) * uv.stride + dst.column;
-    copy(src.y, y, width, height);
-    copy(src.uv, uv, (uint64_t(width) + 1) & ~uint64_t(1), (uint64_t(height) + 1) / 2);
+    if (rows) copy(src.y, y, width, first, rows);
+    const uint64_t chromaFirst = first / 2;
+    const uint64_t chromaRows = (uint64_t(first) + rows + 1) / 2 - chromaFirst;
+    if (chromaRows) copy(src.uv, uv, (uint64_t(width) + 1) & ~uint64_t(1), chromaFirst, chromaRows);
     return true;
+}
+
+inline bool copyPicture(uint32_t width, uint32_t height,
+                        const Picture &src, const uint8_t *in,
+                        const Picture &dst, uint8_t *out) {
+    return copyPictureRange(width, height, src, in, dst, out, 0, height);
 }
 }

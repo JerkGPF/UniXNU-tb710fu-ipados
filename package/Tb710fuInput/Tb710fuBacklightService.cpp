@@ -55,6 +55,7 @@ uint32_t gStarted;
 uint32_t gWakeSeq;
 unsigned gKeyLogs;
 unsigned gDiagLogs;
+unsigned gSliderLogs;
 
 }
 
@@ -228,6 +229,12 @@ public:
                        display ? (int)display->unsigned32BitValue() : -1,
                        cap ? (int)cap->unsigned32BitValue() : -1);
             }
+            if (slider && gSliderLogs < 32u) {
+                ++gSliderLogs;
+                printf("TB710FU BacklightSvc: slider#%u pos=%u keys=%u pub=%u\n",
+                       gSliderLogs, (unsigned)slider->unsigned32BitValue(),
+                       (unsigned)dictionary->getCount(), gLastPublished);
+            }
             return kIOReturnSuccess;
         }
         if (isNits) {
@@ -391,4 +398,5 @@ extern "C" void tb710fu_backlight_service_report(void)
            gSetCalls, gNitsCalls, gZeroCalls, (unsigned)gLastRaw, gLastGoal,
            gPublishCalls, gLastPublished, gPublishFail, gRequests, gPublished,
            gKeyLogs, gDiagLogs);
+    printf("TB710FU BacklightSvc: sliderLogs=%u\n", gSliderLogs);
 }

@@ -1081,9 +1081,9 @@ static void cdc_exec_pending_cmd(void)
     } else if (cmd == 22u) {
         cdc_log("TB710FU CDC: cmd=iris\n");
         if (tb710fu_iris33_report) {
-            static char iris_buf[768];
+            static char iris_buf[2048];
             iris_buf[0] = '\0';
-            if (tb710fu_iris33_report(iris_buf, sizeof(iris_buf))) cdc_log("%s", iris_buf);
+            if (tb710fu_iris33_report(iris_buf, sizeof(iris_buf))) cdc_log_text(iris_buf);
         } else cdc_log("TB710FU SHELL: iris unavailable\n");
         return;
     } else if (cmd >= 7u && cmd <= 10u) {

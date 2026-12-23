@@ -52,6 +52,7 @@ extern "C" kern_return_t iris_start_copy_thread(thread_continue_t, void *, threa
 #include "IrisMedia.h"
 #include "IrisAccessUnit.h"
 #include "IrisPicture.h"
+#include "IrisCache.h"
 #include "AvdQueue.h"
 #include "AvdDispatch.h"
 #include <libkern/copyio.h>
@@ -64,7 +65,6 @@ using namespace vtwire;
 extern "C" {
 
 int proc_selfpid(void);
-void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 ipc_space_t get_task_ipcspace(task_t task);
 kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 
@@ -620,6 +620,9 @@ bool mapBuffer(Session *s, uint32_t type, uint32_t index, Mapped &m) {
                                                            m.length, 16384);
     if (!m.buffer || m.buffer->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(m.buffer); failed(11, int32_t(m.length)); return false; }
     m.bytes = static_cast<uint8_t *>(m.buffer->getBytesNoCopy());
+    // Drop the dirty lines the VM's zero fill left in the cache before the VPU
+    // writes pictures into this buffer behind the CPU's back.
+    if (m.bytes) iris::cacheCleanInvalidate(m.bytes, m.length);
     if (!scatter(m, m.buffer)) { unmapBuffer(s, m); return false; }
     return true;
 }
@@ -807,7 +810,7 @@ bool takeSurface(Session *s, unsigned index) {
     }
     // The device writes the pages by DMA, past the guest's caches: whatever lines of them the guest holds dirty (the pool's own
     // clearing, an earlier frame's reader) go to memory now, before the device's frame would be overwritten by their eviction.
-    memory->performOperation(kIOMemoryIncoherentIOFlush, 0, m.length);
+    iris::cacheMaintainDescriptor(memory, 0, m.length, iris::CacheOpCleanInvalidate);
     m.bytes = reinterpret_cast<uint8_t *>(uintptr_t(view.base + view.plane[0].offset));   // echoed by the device, never read here
     memcpy(m.uuid, uuid, 16);
     return true;
@@ -917,6 +920,9 @@ bool copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
         failed(62, int32_t(to.format));
         return false;
     }
+    // The VPU wrote the picture past this CPU's caches: drop anything the cache
+    // still holds of the capture buffer before reading it.
+    iris::cacheInvalidate(from.bytes, from.length);
     // Wired and mapped for this frame only: the pool frees a surface it no longer needs, and one the kernel still wired (kept
     // from frame to frame) took the player down when it did.
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(to.base, to.size, kIODirectionInOut, s->client->task);
@@ -924,9 +930,31 @@ bool copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
     IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
     uint8_t *surface = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
     if (!surface) failed(61, 0);
-    const bool copied = iris::copyPicture(width, height, src, from.bytes, dst, surface);
+    bool copied = surface != nullptr;
     if (copied) {
-        memory->performOperation(kIOMemoryIncoherentIOFlush, 0, to.size);
+        // Copy and clean in bounded bands so each write and its cache clean run
+        // on the same core. XNU's IncoherentIOFlush is a no-op on this
+        // coherent-IO kernel while the compositor's GPU is not coherent with
+        // the CPU caches: without the clean the GPU reads stale zeros (green).
+        constexpr uint32_t bandRows = 32;
+        const uint64_t yBase = dst.y.offset + (uint64_t)dst.row * dst.y.stride + dst.column;
+        const uint64_t uvBase = dst.uv.offset + (uint64_t)(dst.row / 2) * dst.uv.stride + dst.column;
+        for (uint32_t r = 0; r < height && copied; r += bandRows) {
+            const uint32_t bh = height - r < bandRows ? height - r : bandRows;
+            disable_preemption();
+            copied = iris::copyPictureRange(width, height, src, from.bytes, dst, surface, r, bh);
+            if (copied) {
+                iris::cacheMaintainRange(reinterpret_cast<uintptr_t>(surface + yBase + (uint64_t)r * dst.y.stride),
+                                         (uint64_t)bh * dst.y.stride, iris::CacheOpClean);
+                const uint32_t chromaFirst = r / 2;
+                const uint32_t chromaRows = (r + bh + 1) / 2 - chromaFirst;
+                if (chromaRows) {
+                    iris::cacheMaintainRange(reinterpret_cast<uintptr_t>(surface + uvBase + (uint64_t)chromaFirst * dst.uv.stride),
+                                             (uint64_t)chromaRows * dst.uv.stride, iris::CacheOpClean);
+                }
+            }
+            enable_preemption();
+        }
     }
     OSSafeReleaseNULL(map);
     memory->complete();
@@ -962,7 +990,7 @@ bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused, bo
     if (s->direct) {
         // Decoded in place: the surface goes as it is, once no line the guest's caches hold of it (prefetched while the device
         // wrote) can stand in for what the device put there.
-        if (buffer.memory) buffer.memory->performOperation(kIOMemoryIncoherentIOFlush, 0, buffer.length);
+        if (buffer.memory) iris::cacheMaintainDescriptor(buffer.memory, 0, buffer.length, iris::CacheOpCleanInvalidate);
         const bool sync = syncFrame(s, frame);
         const uint64_t request = __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED);
         Writer e(message, sizeof message);
@@ -1001,11 +1029,6 @@ bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused, bo
     memcpy(pixelBuffer, s->replyUuid, 16);
     const SurfaceView surface = s->replySurface;
     if (bytesused) {
-        // The VPU wrote the picture past this CPU's caches: the lines an earlier frame's copy left over the buffer are dropped
-        // before it is read.
-        // The payload count can exclude the padding before UV. Sync the entire mapped
-        // capture allocation, including the chroma tail read by copyFrame.
-        if (buffer.buffer) buffer.buffer->performOperation(kIOMemoryIncoherentIOFlush, 0, buffer.length);
         if (!copyFrame(s, buffer, surface)) {
             forgetSurfaces(s, &pixelBuffer, 1);
             handOverDropped(s, frame);
@@ -1290,7 +1313,8 @@ bool feedInput(Session *s) {
     IOLockUnlock(s->lock);
     Mapped &out = s->output[index];
     const uint32_t size = input.size < out.length ? input.size : uint32_t(out.length);
-    memcpy(out.bytes, input.bytes, size);
+    // Clean the bitstream out of this CPU's caches for the VPU, on this core.
+    iris::copyAndClean(out.bytes, input.bytes, size);
     IOFree(input.bytes, input.capacity);
     V4l2Buffer b = {};
     b.index = index; b.type = TypeOutputMplane;
@@ -2814,11 +2838,21 @@ bool iris_avd_available(void) {
 int iris_avd_report(char *out, size_t cap) {
     const auto &a = avd26::activity;
     auto read = [](const uint32_t &value) { return __atomic_load_n(&value, __ATOMIC_RELAXED); };
-    return snprintf(out, cap, "TB710FU iris33-avd: opens=%u creates=%u maps=%u in=%u delivered=%u err=%u selector=%u status=%#x"
+    const int n = snprintf(out, cap, "TB710FU iris33-avd: opens=%u creates=%u maps=%u in=%u delivered=%u err=%u selector=%u status=%#x"
                     " surfaces=%u coded=%u map_fault=%u submit_fault=%u unsupported=%u invalid=%u rejected_profile=%u\n",
                     read(a.clients), read(a.creates), read(a.maps), read(a.accepted), read(a.delivered),
                     read(a.failures), read(a.selector), read(a.error), read(a.surfaces), read(a.coded),
                     read(a.mapFault), read(a.submitFault), read(a.unsupported), read(a.invalid), read(a.rejectedProfile));
+    // CDC has a smaller buffer than sysctl. Never truncate the original line
+    // to make room for the optional counters or publish a partial second line.
+    if (n <= 0 || size_t(n) >= cap) return n;
+    const int extra = snprintf(out + n, cap - size_t(n),
+        "TB710FU iris33-reject: tiles=%u target=%u output=%u reserve=%u gap=%u timeout=%u\n",
+        read(a.tileRejected), read(a.busyTarget), read(a.busyOutput),
+        read(a.busyReserve), read(a.sequenceGap), read(a.queueTimeout));
+    if (extra > 0 && size_t(extra) < cap - size_t(n)) return n + extra;
+    out[n] = 0;
+    return n;
 }
 
 void *vt_host_client_open(void *transport, bool (*send)(void *, const uint8_t *, uint32_t), task_t task, int pid) {

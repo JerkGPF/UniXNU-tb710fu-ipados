@@ -7,6 +7,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
+#include <kern/cpu_data.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
@@ -98,15 +99,26 @@ uint32_t rd(const Window &w, uint64_t at) { return *reinterpret_cast<volatile ui
 void wr(const Window &w, uint64_t at, uint32_t value) { *reinterpret_cast<volatile uint32_t *>(w.va + at) = value; barrier(); }
 uint64_t nowMs() { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000; }
 
+// Clean and invalidate to PoC with bounded preemption-disabled runs (64 pages
+// per DSB pair), matching the Adreno driver's cache maintenance on this kernel.
 void cleanToPoc(const volatile void *start, size_t length)
 {
+    if (!start || !length) return;
     uint64_t ctr;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
     const uintptr_t line = static_cast<uintptr_t>(4) << ((ctr >> 16) & 15);
-    for (uintptr_t a = reinterpret_cast<uintptr_t>(start) & ~(line - 1);
-         a < reinterpret_cast<uintptr_t>(start) + length; a += line)
-        __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
-    barrier();
+    if (!line || line > 4096u || (line & (line - 1u))) return;
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(start) & ~(line - 1u);
+    const uintptr_t end = (reinterpret_cast<uintptr_t>(start) + length + line - 1u) & ~(line - 1u);
+    for (uintptr_t a = begin; a < end;) {
+        const uintptr_t stop = (end - a) > 64u * 4096u ? a + 64u * 4096u : end;
+        disable_preemption();
+        __asm__ volatile("dsb sy" ::: "memory");
+        for (; a < stop; a += line)
+            __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+        __asm__ volatile("dsb sy" ::: "memory");
+        enable_preemption();
+    }
 }
 
 void fail(int step, int error) { tb710fu_video_stats[1] = error; tb710fu_video_stats[0] = -step; }
@@ -360,6 +372,10 @@ void powerOffController(void *)
     pad_iris_clock_controller_off(&v.ccIo, &v.cc);
 }
 
+// Counts firmware loads, not decoded frames or successful sessions.
+uint32_t firmwareAttempts;
+uint32_t firmwareSuccesses;
+
 int loadFirmwareImage()
 {
     for (uint64_t at = TB710FU_IRIS_REGION_BASE; at < (uint64_t)TB710FU_IRIS_REGION_BASE + TB710FU_IRIS_REGION_BYTES; at += PAGE_SIZE)
@@ -367,11 +383,9 @@ int loadFirmwareImage()
 
     Tb710fuIrisVfsFirmware *fw = IONewZero(Tb710fuIrisVfsFirmware, 1);
     if (!fw) return -ENOMEM;
+    // The shared media lock is held and the VPU is powered. Do not poll
+    // for a Data file here. A later session gets a fresh, validated read.
     int rc = tb710fu_iris_read_vfs_firmware(fw);
-    for (unsigned wait = 0; (rc == EAGAIN || rc == ENOENT) && wait < 150; ++wait) {
-        IOSleep(100);
-        rc = tb710fu_iris_read_vfs_firmware(fw);
-    }
     if (rc) {
         tb710fu_iris_release_vfs_firmware(fw);
         IODelete(fw, Tb710fuIrisVfsFirmware, 1);
@@ -472,6 +486,8 @@ int loadFirmware(void *)
 {
     const int rc = loadFirmwareImage();
     tb710fu_video_stats[10] = rc;
+    if (!rc) __atomic_fetch_add(&firmwareSuccesses, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&firmwareAttempts, 1u, __ATOMIC_RELEASE);
     return rc;
 }
 void unloadFirmware(void *) { scmCall(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, 1, QCOM_IRIS_PAS_ID); }
@@ -705,7 +721,7 @@ bool startPlatform()
             return false;
         }
         bzero(memory->getBytesNoCopy(), region);
-        memory->performOperation(kIOMemoryIncoherentIOFlush, 0, region);
+        cleanToPoc(memory->getBytesNoCopy(), region);
         uint32_t iova = 0;
         const int rc = mapPrepared(memory, 0, region, 1u << 20, &iova);
         if (rc) { memory->complete(); memory->release(); fail(StQueues, rc); return false; }
@@ -774,7 +790,7 @@ int QcomIrisDeviceAllocate(uint64_t bytes, QcomIrisBuffer *b)
     if (!memory) return -ENOMEM;
     if (memory->prepare() != kIOReturnSuccess) { memory->release(); return -ENOMEM; }
     bzero(memory->getBytesNoCopy(), (size_t)bytes);
-    memory->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
+    cleanToPoc(memory->getBytesNoCopy(), (size_t)bytes);
     uint32_t iova = 0;
     const int rc = mapPrepared(memory, 0, bytes, 4096, &iova);
     if (rc) { memory->complete(); memory->release(); return rc; }
@@ -838,18 +854,19 @@ void QcomIrisDeviceReleaseInternal(void *handle)
 extern "C" unsigned tb710fu_iris33_report(char *dst, size_t size)
 {
     const uint32_t p = __atomic_load_n(&startPhase, __ATOMIC_ACQUIRE);
+    const uint32_t attempts = __atomic_load_n(&firmwareAttempts, __ATOMIC_ACQUIRE);
     const uint32_t bank = (uint32_t)tb710fu_video_stats[2] & 0xffu;
     const uint32_t asid = ((uint32_t)tb710fu_video_stats[2] >> 8) & 0xffu;
     const uint32_t oas  = ((uint32_t)tb710fu_video_stats[2] >> 24) & 0xffu;
     int n = snprintf(dst, size,
-        "TB710FU iris33-video: phase=%u stage=%d err=%d cb=%u asid=%u oas=%u fault=%#x irqs=%d passes=%d core=%d sys_err=%#x susp=%d res=%d fw_rc=%d cc=%#x scm=(%d,%d) rpmh=%d bufs=%d pages=%d vtpv_rc=%d\n",
+        "TB710FU iris33-video: phase=%u stage=%d err=%d cb=%u asid=%u oas=%u fault=%#x irqs=%d passes=%d core=%d sys_err=%#x susp=%d res=%d fw_rc=%d cc=%#x scm=(%d,%d) rpmh=%d bufs=%d pages=%d vtpv_rc=%d fw_attempts=%u fw_ok=%u\n",
         p, tb710fu_video_stats[0], tb710fu_video_stats[1], bank, asid, oas,
         tb710fu_video_smmu_fault, tb710fu_video_stats[3], tb710fu_video_stats[4],
         tb710fu_video_stats[5], tb710fu_video_stats[6], tb710fu_video_stats[8],
         tb710fu_video_stats[9], tb710fu_video_stats[10],
         tb710fu_video_stats[11], tb710fu_video_stats[12], tb710fu_video_stats[13],
         tb710fu_video_stats[14], tb710fu_video_stats[17], tb710fu_video_stats[16],
-        tb710fu_vtpv_attach_rc);
+        tb710fu_vtpv_attach_rc, attempts, __atomic_load_n(&firmwareSuccesses, __ATOMIC_RELAXED));
     if (n <= 0 || static_cast<size_t>(n) >= size) return 0;
     if (&vt_paravirt_stage && &vt_host_sessions) {
         const size_t used = static_cast<size_t>(n);
