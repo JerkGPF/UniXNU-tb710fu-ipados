@@ -28,7 +28,8 @@ SOURCES = [PACKAGE / name for name in (
     'Tb710fuWifiBoard.c', 'Tb710fuWifiMhi.c', 'Tb710fuWifiManifest.c', 'Tb710fuWifiProto.c')]
 HEADERS = [PACKAGE / name for name in (
     'Tb710fuWifiRegs.h', 'Tb710fuWifiBoard.h', 'Tb710fuWifiMhi.h', 'Tb710fuWifiManifest.h',
-    'Tb710fuWifiProto.h', 'Tb710fuWifiFirmware.h', 'Tb710fuWifiPcieTables.h')]
+    'Tb710fuWifiProto.h', 'Tb710fuWifiFirmware.h', 'Tb710fuWifiPcieTables.h',
+    'WifiScan.h', 'WifiScanPolicy.h')]
 CFLAGS = ['-std=c11', '-O2', '-Wall', '-Wextra', '-Werror']
 
 
