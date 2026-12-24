@@ -1039,9 +1039,9 @@ extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {return 0;}
 extern "C" void sheng_gpu_note_display_wait(void) {}
 extern "C" void sheng_display_standby_notify(bool) {}
 extern "C" void sheng_display_standby_wait_awake(void) {}
-extern "C" bool native_adreno_ring_done_lockfree(uint32_t *,uint32_t *) {return false;}
-extern "C" bool native_adreno_both_rings_fences(uint32_t *,uint32_t *,uint32_t *,uint32_t *) {return false;}
-extern "C" void native_adreno_scanout_released(void) {}
+/* native_adreno_ring_done_lockfree(), native_adreno_both_rings_fences() and
+ * native_adreno_scanout_released() are now strong exports of Adreno740 0bd6c5e
+ * (NativeAdrenoPublish.cpp); defining fallbacks here duplicates them in the XNU link. */
 extern "C" bool native_dpu_ubwc_ready(void) {return false;}
 extern "C" void native_dpu_set_scanout_slot(unsigned,uint64_t) {}
 extern "C" bool native_dpu_retain_ubwc_companion(uint64_t,IOMemoryDescriptor **,uint32_t *,uint32_t *,uint32_t *,uint32_t *) {return false;}
