@@ -437,7 +437,7 @@ diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      bool captureP010 = false;   // CAPTURE is P010 (16 bits a sample, the value in the top 10), not NV12: a 10-bit stream on the reference decoder
      // P3: the CAPTURE buffers are the guest's own pool surfaces, taken ahead with Dbuf (which the guest answers from the pool,
      // whatever the frame), the device decoding into them in place: a decoded frame goes over with its buffer's UUID, no copy,
-@@ -1821,15 +1822,18 @@
+@@ -1901,15 +1901,18 @@
      const int64_t frame = f->frame;
      IOLockUnlock(s->lock);
      Mapped &out = s->output[index];
@@ -447,18 +447,18 @@ diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
 +    const uint32_t scanline = s->encScanline ? s->encScanline : h;
 +    const uint32_t need = stride * scanline * 3 / 2;
      IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
-     IOMemoryMap *map = memory && memory->prepare() == kIOReturnSuccess ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
-     const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
-     if (surface && need <= out.length) {
-         for (uint32_t y = 0; y < h && y < view.plane[0].height; ++y)
--            memcpy(out.bytes + uint64_t(y) * w, surface + view.plane[0].offset + y * view.plane[0].bytesPerRow, w);
-+            memcpy(out.bytes + uint64_t(y) * stride, surface + view.plane[0].offset + y * view.plane[0].bytesPerRow, w);
-         for (uint32_t y = 0; y < h / 2 && y < view.plane[1].height; ++y)
--            memcpy(out.bytes + uint64_t(w) * h + uint64_t(y) * w, surface + view.plane[1].offset + y * view.plane[1].bytesPerRow, w);
-+            memcpy(out.bytes + uint64_t(stride) * scanline + uint64_t(y) * stride, surface + view.plane[1].offset + y * view.plane[1].bytesPerRow, w);
-     } else {
-         failed(84, int32_t(need));
+     bool copied = memory && memory->prepare() == kIOReturnSuccess && out.buffer && need <= out.length;
+     if (copied) {
+         for (uint32_t y = 0; y < h && y < view.plane[0].height && copied; ++y)
+-            copied = iris::copyDescriptorToDescriptor(out.buffer, uint64_t(y) * w, memory,
++            copied = iris::copyDescriptorToDescriptor(out.buffer, uint64_t(y) * stride, memory,
+                                                       view.plane[0].offset + uint64_t(y) * view.plane[0].bytesPerRow, w);
+         for (uint32_t y = 0; y < h / 2 && y < view.plane[1].height && copied; ++y)
+-            copied = iris::copyDescriptorToDescriptor(out.buffer, uint64_t(w) * h + uint64_t(y) * w, memory,
++            copied = iris::copyDescriptorToDescriptor(out.buffer, uint64_t(stride) * scanline + uint64_t(y) * stride, memory,
+                                                       view.plane[1].offset + uint64_t(y) * view.plane[1].bytesPerRow, w);
      }
+     if (!copied) failed(84, int32_t(need));
 @@ -2057,6 +2061,8 @@
      f.planes[0].sizeimage = width * height * 3 / 2;
      r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
