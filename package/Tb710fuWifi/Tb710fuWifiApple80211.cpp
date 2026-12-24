@@ -796,7 +796,7 @@ int apple80211(bool set, apple80211req &rq) {
       bool five = false;
       for (uint32_t i = 0; i < frequencies; ++i) if (mhz[i] >= 4900) { five = true; break; }
       bool promoted = false;
-      if (!ssid && !ssidLength && (!frequencies || !five)) {
+      if (!ssidLength && (!frequencies || !five)) {
         static const uint32_t both[] = {2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462,
                                         5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825};
         frequencies = sizeof(both) / sizeof(both[0]);
@@ -811,9 +811,19 @@ int apple80211(bool set, apple80211req &rq) {
       // If every held entry is older than the policy allows, serve a real scan instead: otherwise the UI
       // reads EIO from kScanResult forever while airportd keeps asking the cached type.
       if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) {
+        // FAST scan (3) may be answered from held results only when they were heard
+        // on the channels/SSID this request asks for; otherwise the 2.4 GHz scans
+        // kept answering the 5 GHz requests from cache and 5 GHz results went stale.
         bool fresh = false; nw_bss_info heldBss;
-        for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i) {
-          if (!nw_wifi_bss_get(i, &heldBss) && !sheng_wifi_held_stale(heldBss.age_ms)) { fresh = true; break; }
+        for (int i = 0, n = nw_wifi_bss_count(); i < n && !fresh; ++i) {
+          if (nw_wifi_bss_get(i, &heldBss) || sheng_wifi_held_stale(heldBss.age_ms)) continue;
+          if (ssidLength && (heldBss.ssid_len != ssidLength || memcmp(heldBss.ssid, ssid, ssidLength))) continue;
+          if (frequencies) {
+            bool asked = false;
+            for (uint32_t k = 0; k < frequencies; ++k) if (heldBss.freq_mhz == mhz[k]) { asked = true; break; }
+            if (!asked) continue;
+          }
+          fresh = true;
         }
         if (fresh) { gScanCursor = 0; gResultsShown = 24; return 0; }
         scanType = 0;
@@ -994,7 +1004,7 @@ int apple80211(bool set, apple80211req &rq) {
           nw_bss_info x;
           if (!nw_wifi_bss_get(i, &x) && !sheng_wifi_held_stale(x.age_ms)) anyFresh = true;
         }
-        if (!anyFresh) kick_quick_scan(beacon ? "beacon-cache" : "scan-result");
+        if (!anyFresh || skipped) kick_quick_scan(beacon ? "beacon-cache" : "scan-result");
         static unsigned endLogs;
         if (endLogs++ < 24) log(6, "wifi-net: scan result end count=%d skipped_stale=%u beacon=%d fresh=%d", count, skipped, beacon ? 1 : 0, anyFresh ? 1 : 0);
         return EIO;   // after the last record

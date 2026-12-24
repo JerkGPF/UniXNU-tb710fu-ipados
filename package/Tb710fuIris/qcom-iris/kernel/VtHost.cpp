@@ -85,6 +85,11 @@ volatile uint32_t vt_host_trace_count;
 int vt_host_ycbcr_mode = 1;
 // 1 asks VideoToolbox for 32BGRA pool surfaces instead of 420v (new sessions only).
 int vt_host_request_bgra = 0;
+// The fake-YCbCr encoding leaves G/B in the half-resolution chroma plane, which
+// blurs luminance detail. Asking the guest for a 2x sized 420v surface puts one
+// full source pixel per chroma sample (G/B stay at source resolution while the
+// player scales the surface back down). 0 = auto (2x up to 960x576), 1 = off, 2 = force.
+int vt_host_supersample = 0;
 }
 
 namespace {
@@ -754,6 +759,12 @@ int directMode() {
     }
     return mode;
 }
+static int videoOutputScale(uint32_t w, uint32_t h) {
+    if (vt_host_ycbcr_mode <= 0 || vt_host_request_bgra) return 1;
+    if (vt_host_supersample == 1) return 1;
+    if (vt_host_supersample >= 2) return 2;
+    return (w <= 960u && h <= 576u) ? 2 : 1;
+}
 bool directAllowed() { return directMode() == 1 && vt_host_ycbcr_mode == 0 && !vt_host_request_bgra; }
 bool directLayout() { return directMode() != 0; }
 
@@ -986,12 +997,65 @@ bool copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
     if (dst.packed10) { memory->complete(); memory->release(); failed(62, int32_t(to.format)); return false; }
     const bool fakeYcbcr = !dstBGRA && !wide && !src.p010 && !dst.p010 &&
                            (to.format == cc("420v") || to.format == cc("420f")) && vt_host_ycbcr_mode > 0;
+    int dstScale = 1;
+    if (fakeYcbcr && to.plane[0].width > width && to.plane[0].width % width == 0) {
+        const uint64_t sc = to.plane[0].width / width;
+        if (sc == 2 && to.plane[0].bytesPerRow >= uint64_t(width) * 2u && to.plane[0].height >= uint64_t(height) * 2u &&
+            to.plane[1].bytesPerRow >= uint64_t(width) * 2u && to.plane[1].height >= height &&
+            to.plane[0].offset + uint64_t(height) * 2u * to.plane[0].bytesPerRow <= to.size &&
+            to.plane[1].offset + uint64_t(height) * to.plane[1].bytesPerRow <= to.size)
+            dstScale = 2;
+    }
     if (dstBGRA || fakeYcbcr) {
         static unsigned convLogs;
         if (convLogs++ < 4u)
-            IOLog("vt %u output %s mode=%d %ux%u planes=%u p0bpr=%llu\n", s->v4l2,
-                  dstBGRA ? "BGRA" : "fakeYcbcr", vt_host_ycbcr_mode, width, height, to.planes,
+            IOLog("vt %u output %s mode=%d scale=%d %ux%u planes=%u p0bpr=%llu\n", s->v4l2,
+                  dstBGRA ? "BGRA" : "fakeYcbcr", vt_host_ycbcr_mode, dstScale, width, height, to.planes,
                   (unsigned long long)to.plane[0].bytesPerRow);
+        const bool m601 = vt_host_ycbcr_mode == 3 || vt_host_ycbcr_mode == 4;
+        const bool linear = vt_host_ycbcr_mode == 2 || vt_host_ycbcr_mode == 4;
+        if (!dstBGRA && dstScale == 2) {
+            // 2x surface: one chroma sample per source pixel, so G/B keep full source
+            // resolution (the player scales the surface down to the video rect).
+            const uint64_t uvActive = (uint64_t(width) + 1) & ~UINT64_C(1);
+            const size_t yin = (size_t(width) + 15u) & ~size_t(15u);
+            const size_t uin = (size_t(uvActive) + 15u) & ~size_t(15u);
+            const size_t olen = size_t(width) * 2u;
+            const size_t total = yin + uin + olen + 64u;
+            uint8_t *work = static_cast<uint8_t *>(IOMallocData(total));
+            if (!work) { memory->complete(); memory->release(); failed(66, 0); return false; }
+            uint8_t *yrow = work;
+            uint8_t *urow = work + yin;
+            uint8_t *orow = work + yin + uin;
+            bool ok = true;
+            for (uint32_t r = 0; r < height && ok; ++r) {
+                if (!iris::copyDescriptorToMemory(from.buffer, src.y.offset + uint64_t(r) * src.y.stride, yrow, width) ||
+                    ((r & 1u) == 0 && !iris::copyDescriptorToMemory(from.buffer, src.uv.offset + uint64_t(r / 2u) * src.uv.stride,
+                                                                    urow, uvActive))) {
+                    ok = false; break;
+                }
+                for (uint32_t x = 0; x < width; ++x) {
+                    const uint32_t p = x & ~1u;
+                    const uint8_t rr = nv12YToR(yrow[x], urow[p + 1], m601, linear);
+                    orow[x * 2u] = rr; orow[x * 2u + 1u] = rr;
+                }
+                const uint64_t off0 = dst.y.offset + (uint64_t(dst.row) + uint64_t(r) * 2u) * dst.y.stride + dst.column;
+                if (!iris::copyMemoryToDescriptor(memory, off0, orow, olen) ||
+                    !iris::copyMemoryToDescriptor(memory, off0 + dst.y.stride, orow, olen)) { ok = false; break; }
+                for (uint32_t x = 0; x < width; ++x) {
+                    const uint32_t p = x & ~1u;
+                    uint8_t g8, b8;
+                    nv12ToGB(yrow[x], urow[p], urow[p + 1], m601, linear, &g8, &b8);
+                    orow[x * 2u] = g8; orow[x * 2u + 1u] = b8;
+                }
+                const uint64_t uoff = dst.uv.offset + (uint64_t(dst.row / 2u) + r) * dst.uv.stride + dst.column;
+                if (!iris::copyMemoryToDescriptor(memory, uoff, orow, olen)) { ok = false; break; }
+            }
+            IOFreeData(work, total);
+            memory->complete(); memory->release();
+            if (!ok) failed(67, 0);
+            return ok;
+        }
         const uint64_t uvActive = (uint64_t(width) + 1) & ~UINT64_C(1);
         const size_t ystride = (size_t(width) + 15u) & ~size_t(15u);
         const size_t ustride = (size_t(uvActive) + 15u) & ~size_t(15u);
@@ -1003,8 +1067,6 @@ bool copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
         uint8_t *yrow1 = work + ystride;
         uint8_t *urow = work + ystride * 2u;
         uint8_t *orow = work + ystride * 2u + ustride;
-        const bool m601 = vt_host_ycbcr_mode == 3 || vt_host_ycbcr_mode == 4;
-        const bool linear = vt_host_ycbcr_mode == 2 || vt_host_ycbcr_mode == 4;
         bool ok = true;
         for (uint32_t r = 0; r < height && ok; r += 2) {
             const uint32_t rr = r / 2;
@@ -2580,6 +2642,7 @@ void pixelBufferAttributes(Session *s) {
     if (!p) return;
     // '420v', or 'x420' for a 10-bit stream: the player of a 10-bit (HDR) video takes nothing else and drops 420v frames
     // unseen (the lock screen's aerials stayed black), so the device's 8 bits are widened into it (copyFrame).
+    const int scale = s->tenBit ? 1 : videoOutputScale(s->width, s->height);
     const int format = p->integer(s->tenBit ? int64_t(cc("x420")) : (vt_host_request_bgra ? int64_t(cc("BGRA")) : 875704438));
     // A 10-bit stream's surfaces as tall as the device's padded rows (P3): the reference decoder's P010 puts the chroma right after a luma
     // plane of the height aligned to 32 (2176 for 2160). The device's own number once its CAPTURE format is known
@@ -2588,11 +2651,12 @@ void pixelBufferAttributes(Session *s) {
                          p->string("PlaneAlignment"), p->string("IOSurfaceProperties"), p->string("ExtendedPixelsBottom")};
     // Planes aligned to the host's pages for P3: CoreVideo puts the luma 512 bytes into the surface at 256, and the device takes
     // only page-aligned guest memory (udmabuf); at 4096 the luma starts at 4096 and the chroma right after its padded rows.
-    const int values[7] = {p->integer(s->width), p->integer(s->height), p->array(&format, 1),
-                           p->integer((s->tenBit || vt_host_request_bgra) ? 64 : 128),
-                           p->integer(vt_host_request_bgra ? 64 : (directLayout() ? 4096 : 256)),
-                           p->dict(nullptr, nullptr, 0), p->integer(vt_host_request_bgra ? 0 : s->extendBottom)};
-    const int attributes = p->dict(keys, values, (s->extendBottom && !vt_host_request_bgra) ? 7 : 6);
+    const int values[7] = {p->integer(int64_t(s->width) * scale), p->integer(int64_t(s->height) * scale), p->array(&format, 1),
+                           p->integer((s->tenBit || vt_host_request_bgra || scale > 1) ? 64 : 128),
+                           p->integer(vt_host_request_bgra ? 64 : (scale > 1 ? 256 : (directLayout() ? 4096 : 256))),
+                           p->dict(nullptr, nullptr, 0),
+                           p->integer((vt_host_request_bgra || scale > 1) ? 0 : s->extendBottom)};
+    const int attributes = p->dict(keys, values, (s->extendBottom && !vt_host_request_bgra && scale == 1) ? 7 : 6);
     Writer w(buffer, sizeof buffer);
     w.header(cc("Dpba"), 0, s->uuid, 0);
     w.plist(cc(",pba"), *p, attributes);
@@ -3296,8 +3360,14 @@ void vt_host_command(const char *arg) {
         const char *p = arg + 4;
         while (*p == ' ') ++p;
         vt_host_request_bgra = (*p == '1') ? 1 : 0;
+    } else if (!strncmp(arg, "scale", 5)) {
+        const char *p = arg + 5;
+        while (*p == ' ') ++p;
+        int v = 0; bool any = false;
+        while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); ++p; any = true; }
+        if (any && v >= 0 && v <= 2) vt_host_supersample = v;
     }
-    IOLog("vt: output ycbcr mode=%d request_bgra=%d\n", vt_host_ycbcr_mode, vt_host_request_bgra);
+    IOLog("vt: output ycbcr mode=%d request_bgra=%d scale=%d\n", vt_host_ycbcr_mode, vt_host_request_bgra, vt_host_supersample);
 }
 
 }  // extern "C"
