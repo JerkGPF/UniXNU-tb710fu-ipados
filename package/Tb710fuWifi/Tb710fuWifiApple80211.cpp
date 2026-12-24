@@ -205,11 +205,41 @@ uint64_t gLinkUpMs;
 uint64_t continuous_ms() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &ns); return ns / 1000000; }
 bool gUserJoin;   // the wireless daemon joined, left or switched the radio itself: the unattended test join steps aside
 uint32_t gLogged[256 / 32];
+// Per-request diagnostics for the settings/join path (CDC "wifi req" / "wifi trace"):
+// counts per type, errors, and a ring of the most recent requests with their results.
+uint32_t gReqTypeCount[512], gReqErrCount[512];
+volatile int gReqTraceAll;
+struct WifiReqRecord { uint32_t ms, type, len, val, ret, rlen, rval; uint8_t set; };
+WifiReqRecord gReqRing[128];
+volatile uint32_t gReqRingSeq;
 
 void log(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void log(int level, const char *fmt, ...) {
   char line[160]; va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
   native_wifi_logf(level, "%s", line);
+}
+extern "C" void tb710fu_wifi_trace(int on) {
+  __atomic_store_n(&gReqTraceAll, on ? 1 : 0, __ATOMIC_RELEASE);
+  log(6, "wifi-net: request trace %s", on ? "on" : "off");
+}
+extern "C" void tb710fu_wifi_request_report(void) {
+  uint32_t total = 0, shown = 0;
+  char line[150]; int at = 0;
+  for (uint32_t t = 0; t < 512; ++t) total += gReqTypeCount[t];
+  at += snprintf(line + at, sizeof line - at, "wifi-net: requests total=%u", total);
+  for (uint32_t t = 0; t < 512 && at < 110; ++t) {
+    if (!gReqTypeCount[t]) continue;
+    at += snprintf(line + at, sizeof line - at, " %u=%u/%u", t, gReqTypeCount[t], gReqErrCount[t]);
+    if (++shown >= 24) break;
+  }
+  log(6, "%s%s", line, shown >= 24 ? " ..." : "");
+  const uint32_t seq = __atomic_load_n(&gReqRingSeq, __ATOMIC_ACQUIRE);
+  const uint32_t first = seq > 40 ? seq - 40 : 0;
+  for (uint32_t i = first; i < seq; ++i) {
+    const WifiReqRecord &r = gReqRing[i % 128];
+    log(6, "wifi-net: req#%u t=%ums %s type %u len %u val %d -> %d (len %u val %d)",
+        i + 1, r.ms, r.set ? "set" : "get", r.type, r.len, int32_t(r.val), int32_t(r.ret), r.rlen, int32_t(r.rval));
+  }
 }
 
 // ---- events to the framework: class IEEE 802.11 (6), subclass 1, data starting with the interface name ----
@@ -566,7 +596,9 @@ int ethernet_output(mbuf_t m) { return if_output(gIf, m); }
 // ---- Apple80211 ----
 void fill_channel(channel &c, uint32_t mhz) {
   c.version = 1;
-  if (mhz >= 4900) { c.channel = (mhz - 5000) / 5; c.flags = 0x2 | 0x10; } else { c.channel = mhz == 2484 ? 14 : (mhz - 2407) / 5; c.flags = 0x2 | 0x8; }
+  if (mhz >= 5925) { c.channel = mhz == 5935 ? 2 : (mhz - 5950) / 5; c.flags = 0x2 | 0x2000; }
+  else if (mhz >= 4900) { c.channel = (mhz - 5000) / 5; c.flags = 0x2 | 0x10; }
+  else { c.channel = mhz == 2484 ? 14 : (mhz - 2407) / 5; c.flags = 0x2 | 0x8; }
 }
 void fill_result(scan_result &r, const nw_bss_info &b, uint32_t requestBytes) {
   memset(&r, 0, sizeof r); r.version = 1; fill_channel(r.ch, b.freq_mhz); r.noise_known = 1; r.noise = -95; r.rssi = b.signal_dbm; r.snr = b.signal_dbm + 95;
@@ -756,7 +788,25 @@ int apple80211(bool set, apple80211req &rq) {
           scanType = names->scan_type; sheng_wifi_scan_multiple_target(names, &ssid, &ssidLength);
         }
       }
-      { static unsigned said; if (said++ < 64) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d networks held", scanType, ssidLength, nw_wifi_bss_count()); }
+      // The Settings list asks for a wildcard scan. iPadOS 27's request sometimes carries only
+      // the 2.4 GHz channels here (observed as wmi scan channels=11 five=0), which made the
+      // refreshed list lose every 5 GHz network even though the radio supports them. Unless
+      // the caller named a specific SSID, promote a wildcard scan that lacks 5 GHz to the
+      // same 20-channel 2.4+5 GHz set the quick rescan uses.
+      bool five = false;
+      for (uint32_t i = 0; i < frequencies; ++i) if (mhz[i] >= 4900) { five = true; break; }
+      bool promoted = false;
+      if (!ssid && !ssidLength && (!frequencies || !five)) {
+        static const uint32_t both[] = {2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462,
+                                        5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825};
+        frequencies = sizeof(both) / sizeof(both[0]);
+        memcpy(mhz, both, sizeof both);
+        five = true;
+        promoted = true;
+      }
+      { static unsigned said; if (said++ < 64) log(6, "wifi-net: scan request: %s scan type %u ssid %u channels %u five %u%s held %d",
+          type == kScanReq ? "kScanReq" : "kScanReqMultiple", scanType, ssidLength, frequencies, five ? 1u : 0u,
+          promoted ? " promoted" : "", nw_wifi_bss_count()); }
       // The held results are asked for: the list is read from its start and no scan runs (none held yet: a scan, as for the other types).
       // If every held entry is older than the policy allows, serve a real scan instead: otherwise the UI
       // reads EIO from kScanResult forever while airportd keeps asking the cached type.
@@ -890,7 +940,8 @@ int apple80211(bool set, apple80211req &rq) {
   case kCardCaps:   // bitmap (WifiScan.h): named scans (22) and the scan-done event (46), plus the WPA/WPA2/MFP/SAE capabilities.
     sheng_wifi_caps_fill(out.raw);
     return answer_bytes(rq, out.raw, SHENG_WIFI_CAPS_BYTES);
-  case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12);
+  case kPhyMode: w[0] = 1; w[1] = 0x1u | 0x2u | 0x4u | 0x8u | 0x10u | 0x80u | 0x100u | 0x200u;
+    w[2] = st.state == NW_STA_UP ? (st.freq_mhz >= 4900 ? 0x80u : 0x8u) : 0u; return copy_out(rq, w, 12);
   case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len);
   case kBssid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.bssid, 6);
   case kChannel: if (st.state < NW_STA_AUTH) return ENOENT; w[0] = 1; fill_channel(*reinterpret_cast<channel *>(out.raw + 4), st.freq_mhz); return copy_out(rq, w, 16);
@@ -916,7 +967,15 @@ int apple80211(bool set, apple80211req &rq) {
   case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult));
   case kSupportedChannels: case kHwSupportedChannels: {
     out.chans.version = 1; unsigned n = 0;
-    static const uint16_t known[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825 };
+    // The full 2.4/5 GHz set the reference (sheng WifiLink.h sheng_wifi_supported_frequencies) reports:
+    // 2.4 GHz 1-13 plus 5 GHz UNII-1/2A/2C/3. The UI uses this list to decide which scanned BSS
+    // are displayable; the old 20-channel subset omitted UNII-2/2C and hid 5 GHz entries.
+    static const uint16_t known[] = {
+      2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
+      5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320,
+      5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
+      5745, 5765, 5785, 5805, 5825,
+    };
     for (uint16_t f : known) { fill_channel(*reinterpret_cast<channel *>(&out.chans.list[n]), f); out.chans.list[n].flags |= 0x80; n++; }
     out.chans.count = n; return copy_out(rq, &out.chans, sizeof out.chans); }
   case kScanResult: case kBeaconScanCache: {
@@ -945,7 +1004,14 @@ int apple80211(bool set, apple80211req &rq) {
       break;
     }
     fill_result(out.res, b, rq.req_len);
-    if (!beacon && gResultsShown < 24) { ++gResultsShown; log(6, "wifi-net: scan result %u: %u MHz, %d dBm, %.*s", cursor, b.freq_mhz, b.signal_dbm, b.ssid_len, reinterpret_cast<const char *>(b.ssid)); }
+    if (!beacon && gResultsShown < 24) {
+      uint8_t secured = 0;
+      for (unsigned o = 0; o + 2 <= b.ie_len && o + 2 + b.ie[o + 1] <= b.ie_len; o += 2 + b.ie[o + 1]) {
+        if (b.ie[o] == 48 || (b.ie[o] == 221 && b.ie[o + 1] >= 4)) { secured = 1; break; }
+      }
+      ++gResultsShown;
+      log(6, "wifi-net: scan result %u: %u MHz, %d dBm, ie=%u rsn=%u, %.*s", cursor, b.freq_mhz, b.signal_dbm, b.ie_len, secured, b.ssid_len, reinterpret_cast<const char *>(b.ssid));
+    }
     return copy_out(rq, &out.res, sizeof out.res); }
   case kCurrentNetwork: {
     if (st.state < NW_STA_ASSOC) return ENOENT;
@@ -986,22 +1052,67 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
     apple80211req *rq = static_cast<apple80211req *>(data);
     if (ifp != kKernelRequest) rq->req_kernel = 0;   // the caller of an ioctl owns those bytes
     const uint32_t len = rq->req_len; const int32_t val = rq->req_val;
-    int e = apple80211(cmd == SIOCSA80211, *rq);
-    // every request with its answer, for the first few hundred; then a type's first one only
-    static unsigned shown; const int type = rq->req_type; const bool first = type >= 0 && type < 256 && !(gLogged[type / 32] & (1u << (type % 32)));
+    const bool set = cmd == SIOCSA80211;
+    int e = apple80211(set, *rq);
+    const int type = rq->req_type;
+    static unsigned shown;
+    const bool first = type >= 0 && type < 256 && !(gLogged[type / 32] & (1u << (type % 32)));
     if (type >= 0 && type < 256) gLogged[type / 32] |= 1u << (type % 32);
+    if (type >= 0 && type < 512) { ++gReqTypeCount[type]; if (e) ++gReqErrCount[type]; }
+    // Scan-result reads happen per record on every UI refresh; they stay out of the
+    // ring/per-request lines unless they fail (or tracing is on), but every type is counted.
+    const bool quiet = (type == kScanResult || type == kBeaconScanCache) && !gReqTraceAll && !e && !first;
+    if (!quiet) {
+      const uint32_t seq = __atomic_load_n(&gReqRingSeq, __ATOMIC_ACQUIRE);
+      WifiReqRecord &r = gReqRing[seq % 128];
+      r.ms = static_cast<uint32_t>(continuous_ms());
+      r.type = static_cast<uint32_t>(type); r.set = set ? 1u : 0u;
+      r.len = len; r.val = static_cast<uint32_t>(val); r.ret = static_cast<uint32_t>(e);
+      r.rlen = rq->req_len; r.rval = static_cast<uint32_t>(rq->req_val);
+      __atomic_store_n(&gReqRingSeq, seq + 1, __ATOMIC_RELEASE);
+    }
     // airportd polls this result repeatedly during a join. Keep the first reply, errors and
     // the association completion event. Detailed Wi-Fi tracing keeps every poll available.
-    if (type == kAssociateResult && cmd == SIOCGA80211 && !e && !first && !gRxProfile) return e;
-    const bool joinState = type == kAssociate || type == kDisassociate || (gRxProfile && (type == kAssociateResult || type == kAuthType || type == kState));
+    if (type == kAssociateResult && !set && !e && !first && !gRxProfile && !gReqTraceAll) return e;
+    const bool joinState = type == kAssociate || type == kDisassociate ||
+                           (gRxProfile && (type == kAssociateResult || type == kAuthType || type == kState));
+    if (quiet) return e;
+    static int lastType = -1, lastSet = -1; static uint32_t lastLen, lastVal, lastRet, lastExtra;
+    static uint64_t lastLogMs; static unsigned same;
+    const uint64_t now = continuous_ms();
+    uint32_t sigExtra = 0;
+    if (joinState) {
+      nw_wifi_status cur; visible_status(cur);
+      sigExtra = (cur.state & 0xffu) |
+                 (uint32_t(__atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE)) & 0xffu) << 8 |
+                 (uint32_t(gAssocResult) & 0xffu) << 16 |
+                 (uint32_t(static_cast<uint8_t>(cur.signal_dbm)) << 24);
+    }
+    const bool identical = type == lastType && set == (lastSet != 0) && len == lastLen &&
+                           static_cast<uint32_t>(val) == lastVal && static_cast<uint32_t>(e) == lastRet &&
+                           sigExtra == lastExtra;
+    if (identical && now - lastLogMs < 1000u && !gReqTraceAll) {
+      ++same;
+      return e;
+    }
+    char extra[32]; extra[0] = '\0';
+    if (same) snprintf(extra, sizeof extra, " (+%u same)", same);
     if (joinState) {
       nw_wifi_status current; visible_status(current);
-      log(6, "wifi-net: state op %d %c ret %d sta %u pending %u res %d rssi %d", type,
-          cmd == SIOCSA80211 ? 'S' : 'G', e, current.state,
-          __atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE), gAssocResult, current.signal_dbm);
+      log(6, "wifi-net: state op %d %c ret %d sta %u pending %u res %d rssi %d%s", type,
+          set ? 'S' : 'G', e, current.state,
+          __atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE), gAssocResult, current.signal_dbm, extra);
     }
     // (uc: through the interface's user client, which hands the caller this result; ioctl: the caller sees -1 and errno)
-    if (gRxProfile || shown < 32 || first || joinState) { ++shown; log(6, "wifi-net: request %u: %s type %d %s len %u val %d -> %d (len %u val %d)", shown, ifp == kKernelRequest ? "uc" : "ioctl", type, cmd == SIOCSA80211 ? "set" : "get", len, val, e, rq->req_len, rq->req_val); }
+    if (gReqTraceAll || gRxProfile || shown < 600 || first || joinState || set || e) {
+      if (shown < 6000) {
+        ++shown;
+        log(6, "wifi-net: request %u: %s type %d %s len %u val %d -> %d (len %u val %d)%s", shown,
+            ifp == kKernelRequest ? "uc" : "ioctl", type, set ? "set" : "get", len, val, e, rq->req_len, rq->req_val, extra);
+      }
+    }
+    lastType = type; lastSet = set ? 1 : 0; lastLen = len; lastVal = static_cast<uint32_t>(val); lastRet = static_cast<uint32_t>(e);
+    lastExtra = sigExtra; lastLogMs = now; same = 0;
     return e;
   }
   case SIOCGIFMEDIA: {

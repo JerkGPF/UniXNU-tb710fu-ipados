@@ -896,6 +896,12 @@ extern "C" unsigned tb710fu_iris33_report(char *dst, size_t size)
     return static_cast<unsigned>(n);
 }
 
+extern "C" void vt_host_command(const char *arg);
+extern "C" void tb710fu_iris33_command(const char *arg)
+{
+    if (arg) vt_host_command(arg);
+}
+
 extern "C" int tb710fu_iris33_trigger(int start)
 {
     if (!start) return __atomic_load_n(&iris33StartFlag, __ATOMIC_ACQUIRE);

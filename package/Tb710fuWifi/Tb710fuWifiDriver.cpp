@@ -1872,6 +1872,8 @@ void wifiWorker(void *, wait_result_t)
 
 } /* namespace */
 
+extern "C" void tb710fu_wifi_request_report(void);
+extern "C" void tb710fu_wifi_trace(int on);
 extern "C" void tb710fu_wifi_cdc_command(const char *arg)
 {
     if (!gAth12kActive) {
@@ -1915,6 +1917,16 @@ extern "C" void tb710fu_wifi_cdc_command(const char *arg)
         printf("TB710FU Wifi: disconnect queued\n");
         return;
     }
+    if (strcmp(arg, "req") == 0) {
+        tb710fu_wifi_request_report();
+        return;
+    }
+    if (strncmp(arg, "trace", 5) == 0) {
+        const char *p = arg + 5;
+        while (*p == ' ') ++p;
+        tb710fu_wifi_trace(strcmp(p, "off") != 0);
+        return;
+    }
     if (strncmp(arg, "join ", 5) == 0) {
         const char *p = arg + 5;
         while (*p == ' ') ++p;
@@ -1939,7 +1951,7 @@ extern "C" void tb710fu_wifi_cdc_command(const char *arg)
         printf("TB710FU Wifi: join \"%s\" (%s) rc=%d\n", ssid, pass ? "psk" : "open", rc);
         return;
     }
-    printf("TB710FU Wifi: usage: wifi [status|scan|join <ssid> [pass]|disconnect]\n");
+    printf("TB710FU Wifi: usage: wifi [status|scan|join <ssid> [pass]|disconnect|req|trace on|off]\n");
 }
 
 extern "C" void tb710fu_wifi_probe(void)

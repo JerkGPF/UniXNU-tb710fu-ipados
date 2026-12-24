@@ -82,6 +82,7 @@ extern void tb710fu_adsp_report(void)
     __attribute__((weak_import));
 extern void tb710fu_audio_report(void)
     __attribute__((weak_import));
+extern void tb710fu_iris33_command(const char *arg) __attribute__((weak_import));
 extern unsigned tb710fu_iris33_report(char *dst, size_t size)
     __attribute__((weak_import));
 extern void tb710fu_wifi_cdc_command(const char *arg)
@@ -1080,6 +1081,10 @@ static void cdc_exec_pending_cmd(void)
         return;
     } else if (cmd == 22u) {
         cdc_log("TB710FU CDC: cmd=iris\n");
+        if (gRxArg[0] != '\0' && tb710fu_iris33_command) {
+            tb710fu_iris33_command(gRxArg);
+            return;
+        }
         if (tb710fu_iris33_report) {
             static char iris_buf[2048];
             iris_buf[0] = '\0';

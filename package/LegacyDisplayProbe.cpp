@@ -11,6 +11,8 @@
 #include <libkern/c++/OSData.h>
 #include <kern/task.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
+#include <kern/clock.h>
 #include <sys/proc.h>
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
@@ -310,13 +312,32 @@ volatile uint32_t native_legacy_frame_kind[NATIVE_LEGACY_FRAMES];
 volatile uint32_t native_legacy_frame_time[NATIVE_LEGACY_FRAMES];
 volatile uint64_t native_legacy_frame_stats[NATIVE_LEGACY_FRAMES][5];
 static uint64_t frameEpoch;
+// Boot emits a few lone blank swaps while SpringBoard/backboardd start; powering the
+// panel off on each of them made the screen flash off/on four times before settling.
+// Delay the blank->off edge; a normal frame within the window cancels it, while a real
+// sleep keeps producing blank frames and reaches off after the debounce.
+static thread_call_t gPanelOffTimer;
+static void panelOffTimerFired(thread_call_param_t, thread_call_param_t) {
+    if (__atomic_load_n(&native_legacy_panel_blanked, __ATOMIC_ACQUIRE) && tb710fu_backlight_power)
+        (void)tb710fu_backlight_power(false);
+}
+static void schedulePanelOff(void) {
+    if (!gPanelOffTimer) gPanelOffTimer = thread_call_allocate(panelOffTimerFired, nullptr);
+    if (!gPanelOffTimer) {
+        if (tb710fu_backlight_power) (void)tb710fu_backlight_power(false);
+        return;
+    }
+    uint64_t at = 0;
+    clock_interval_to_deadline(600, kMillisecondScale, &at);
+    thread_call_enter_delayed(gPanelOffTimer, at);
+}
 void native_legacy_frame_observed(unsigned kind,uint64_t count,uint64_t minx,uint64_t miny,uint64_t maxx,uint64_t maxy) {
     const uint32_t wasBlanked = __atomic_exchange_n(&native_legacy_panel_blanked, kind ? 1u : 0u, __ATOMIC_ACQ_REL);
     /* iPadOS blanks the panel through the compositor (a blank swap) when it sleeps the display. Extinguish the
      * SY7758 backlight with it, otherwise the screen stays lit black and the power key sees an inconsistent
      * "asleep" state. A normal frame after a blank (iOS-initiated wake) lights it again in copy_timing_observed. */
     if (kind && !wasBlanked && tb710fu_backlight_power) {
-        (void)tb710fu_backlight_power(false);
+        schedulePanelOff();
     }
     uint32_t n=native_legacy_frame_count;
     uint64_t now,frequency;

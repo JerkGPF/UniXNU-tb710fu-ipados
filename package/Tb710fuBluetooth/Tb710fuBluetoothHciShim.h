@@ -75,6 +75,12 @@ struct Tb710fuBtVscShim {
     uint8_t  evCap[64];
     uint8_t  evCapLen;
 
+    // L2CAP/ACL diagnostics: whether profiles (AVDTP 0x0019, AVCTP 0x0017) open
+    // channels, which is what A2DP/AVRCP need, and whether audio data flows.
+    uint32_t aclTx, aclRx, l2capLogs, sigLogs, avdtpReqs, avctpReqs, cidSeenCount;
+    uint16_t cidSeen[24];
+    uint8_t  cidDir[24];
+
     void reset() {
         txHave = 0;
         txNeed = 0;
@@ -105,6 +111,57 @@ struct Tb710fuBtVscShim {
         peerAddr[3] = peerAddr[4] = peerAddr[5] = 0;
         peerAddrKind = 0;
         evCapLen = 0;
+        aclTx = aclRx = l2capLogs = sigLogs = avdtpReqs = avctpReqs = cidSeenCount = 0;
+        for (unsigned i = 0; i < sizeof(cidSeen) / sizeof(cidSeen[0]); ++i) { cidSeen[i] = 0; cidDir[i] = 0; }
+    }
+
+    void noteAcl(bool tx, const uint8_t *f, size_t captured, size_t total) {
+        if (tx) ++aclTx; else ++aclRx;
+        if (captured < 9u || total < 9u) return;
+        const uint8_t pb = (f[1] >> 4) & 3u;
+        if (pb == 1u) return;   // continuation fragment has no L2CAP header
+        const uint16_t l2len = uint16_t(f[5]) | (uint16_t(f[6]) << 8);
+        const uint16_t cid = uint16_t(f[7]) | (uint16_t(f[8]) << 8);
+        if (!l2len) return;
+        if (cid == 0x0001u) {
+            if (captured < 13u) return;
+            const uint8_t code = f[9], id = f[10];
+            const uint16_t slen = uint16_t(f[11]) | (uint16_t(f[12]) << 8);
+            if (code == 0x02u && slen >= 4u && captured >= 17u) {
+                const uint16_t psm = uint16_t(f[13]) | (uint16_t(f[14]) << 8);
+                const uint16_t scid = uint16_t(f[15]) | (uint16_t(f[16]) << 8);
+                if (psm == 0x0019u) ++avdtpReqs;
+                else if (psm == 0x0017u) ++avctpReqs;
+                if (sigLogs < 48u) {
+                    ++sigLogs;
+                    printf("TB710FU BT: l2cap %s conn_req psm=0x%04x scid=0x%04x id=%u\n", tx ? "tx" : "rx", psm, scid, id);
+                }
+            } else if (code == 0x03u && slen >= 8u && captured >= 21u) {
+                const uint16_t dcid = uint16_t(f[13]) | (uint16_t(f[14]) << 8);
+                const uint16_t scid = uint16_t(f[15]) | (uint16_t(f[16]) << 8);
+                const uint16_t result = uint16_t(f[17]) | (uint16_t(f[18]) << 8);
+                if (sigLogs < 48u) {
+                    ++sigLogs;
+                    printf("TB710FU BT: l2cap %s conn_rsp dcid=0x%04x scid=0x%04x result=0x%04x\n", tx ? "tx" : "rx", dcid, scid, result);
+                }
+            } else if (sigLogs < 48u) {
+                ++sigLogs;
+                printf("TB710FU BT: l2cap %s sig code=0x%02x id=%u len=%u\n", tx ? "tx" : "rx", code, id, slen);
+            }
+            return;
+        }
+        const uint8_t dir = tx ? 1u : 0u;
+        for (uint32_t i = 0; i < cidSeenCount; ++i)
+            if (cidSeen[i] == cid && cidDir[i] == dir) return;
+        if (cidSeenCount < sizeof(cidSeen) / sizeof(cidSeen[0])) {
+            cidSeen[cidSeenCount] = cid; cidDir[cidSeenCount] = dir; ++cidSeenCount;
+        }
+        if (l2capLogs < 48u) {
+            ++l2capLogs;
+            printf("TB710FU BT: l2cap %s cid=0x%04x len=%u head=%02x%02x%02x%02x%02x%02x%02x%02x\n", tx ? "tx" : "rx", cid, l2len,
+                   captured > 9 ? f[9] : 0u, captured > 10 ? f[10] : 0u, captured > 11 ? f[11] : 0u, captured > 12 ? f[12] : 0u,
+                   captured > 13 ? f[13] : 0u, captured > 14 ? f[14] : 0u, captured > 15 ? f[15] : 0u, captured > 16 ? f[16] : 0u);
+        }
     }
 
     void sanitizeStandardCmd(uint16_t opcode, uint8_t *params, uint8_t plen) {
@@ -367,6 +424,8 @@ struct Tb710fuBtVscShim {
         printf("TB710FU BT: reconnect summary scan=0x%02x page_scan=0x%02x adv=%u classic_conn=%u conn_req=%u "
                "le_conn=%u vsc=%u sanitized=%u\n", (unsigned)leScanOn, (unsigned)lastScanEnable,
                leAdvReports, classicConnects, connRequests, leConnects, vscCount, leSanitizedCount);
+        printf("TB710FU BT: l2cap summary acl_tx=%u acl_rx=%u avdtp=%u avctp=%u cids=%u logs=%u\n",
+               aclTx, aclRx, avdtpReqs, avctpReqs, cidSeenCount, l2capLogs + sigLogs);
     }
 
     uint8_t filterRxByte(RxFramer &f, uint8_t b, bool logPatch) {
@@ -388,7 +447,7 @@ struct Tb710fuBtVscShim {
             // has consumed. Letting it touch evCap would zero the capture of a frame that straddles
             // two chunks, which is most of them at 3 Mbaud.
             if (logPatch) {
-                evCapLen = (f.hdr[0] == 0x04u) ? 1u : 0u;
+                evCapLen = (f.hdr[0] == 0x04u || f.hdr[0] == 0x02u) ? 1u : 0u;
                 if (evCapLen) evCap[0] = b;
             }
             return b;
@@ -446,7 +505,8 @@ struct Tb710fuBtVscShim {
         }
         ++f.pos;
         if (f.pos >= f.total) {
-            if (logPatch && evCapLen >= 3u) noteEvent(evCap, evCapLen);
+            if (logPatch && f.hdr[0] == 0x02u && evCapLen >= 5u) noteAcl(true, evCap, evCapLen, f.total);
+            else if (logPatch && evCapLen >= 3u) noteEvent(evCap, evCapLen);
             f.pos = 0;
             f.total = 0;
             f.patchCmdMask = false;
@@ -654,6 +714,7 @@ struct Tb710fuBtVscShim {
                 }
                 sanitizeStandardCmd(opcode, txBuf + 4, txBuf[3]);
             }
+            if (txStreamRemain == 0 && txBuf[0] == 0x02u) noteAcl(false, txBuf, txNeed, txNeed);
             txReady = true;
             return 1;
         }

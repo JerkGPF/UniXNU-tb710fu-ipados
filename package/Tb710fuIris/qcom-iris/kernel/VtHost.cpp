@@ -78,6 +78,13 @@ volatile uint32_t vt_host_replies, vt_host_unknown, vt_host_last_unknown;
 // The host's last diagnostic lines, a ring of 64 (the kernel's message buffer turns over too fast to keep them).
 char vt_host_trace[64][112];
 volatile uint32_t vt_host_trace_count;
+// Adreno samples a bi-planar YCbCr texture as raw (Y, Cb, Cr) in R,G,B; CoreAnimation
+// expects the texture unit to have converted to R'G'B'.  Mode selects how copyFrame
+// compensates: 0 raw NV12 copy, 1 BT.709 gamma RGB, 2 BT.709 linear RGB,
+// 3 BT.601 gamma RGB, 4 BT.601 linear RGB.  Changeable from the CDC "iris" verb.
+int vt_host_ycbcr_mode = 1;
+// 1 asks VideoToolbox for 32BGRA pool surfaces instead of 420v (new sessions only).
+int vt_host_request_bgra = 0;
 }
 
 namespace {
@@ -299,7 +306,8 @@ bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserC
             const uint32_t at = 0x88 + p * 0x98;
             view.plane[p] = {u64(at), u64(at + 0x08), u64(at + 0x18), u64(at + 0x20)};
         }
-        good = view.id == id && view.base && view.size && view.planes == 2;
+        const bool bgra = view.format == cc("BGRA");
+        good = view.id == id && view.base && view.size && (view.planes == 2 || (view.planes == 1 && bgra));
         if (!good) failed(40, int32_t(view.planes));
     } else {
         failed(41, status);
@@ -746,7 +754,7 @@ int directMode() {
     }
     return mode;
 }
-bool directAllowed() { return directMode() == 1; }
+bool directAllowed() { return directMode() == 1 && vt_host_ycbcr_mode == 0 && !vt_host_request_bgra; }
 bool directLayout() { return directMode() != 0; }
 
 // Whether a pool surface lies as the device's CAPTURE layout does: one plane of `length` bytes from the luma's first byte, the
@@ -836,7 +844,7 @@ void giveSurfacesBack(Session *s) {
 // leaves the session copying into buffers of its own.
 bool setUpDirect(Session *s) {
     // The device's P010 into a 10-bit stream's x420 surfaces, its NV12 into an 8-bit stream's 420v ones.
-    if (s->captureP010 != s->tenBit || !directAllowed()) return false;
+    if (vt_host_request_bgra || s->captureP010 != s->tenBit || !directAllowed()) return false;
     const uint32_t extend = s->captureHeight > s->height ? s->captureHeight - s->height : 0;
     if (extend != s->extendBottom) {
         IOLog("vt %u pixel buffers again: bottom %u, not %u\n", s->v4l2, extend, s->extendBottom);
@@ -905,8 +913,42 @@ bool setUpCapture(Session *s, bool allowDirect = true) {
     return true;
 }
 
+// NV12 video range -> R'G'B' in integer math. Adreno's TPL1 returns raw (Y,Cb,Cr)
+// for a bi-planar YCbCr texture; CoreAnimation treats the sample as converted RGB.
+static inline uint8_t nv12YToR(uint8_t y, uint8_t v, bool m601, bool linear) {
+    const int c = int(y) - 16, e = int(v) - 128;
+    int r = (298 * c + (m601 ? 409 : 459) * e + 128) >> 8;
+    if (r < 0) r = 0; else if (r > 255) r = 255;
+    if (linear) r = (r * r + 127) / 255;
+    return uint8_t(r);
+}
+static inline void nv12ToGB(uint8_t y, uint8_t u, uint8_t v, bool m601, bool linear, uint8_t *g, uint8_t *b) {
+    const int c = int(y) - 16, d = int(u) - 128, e = int(v) - 128;
+    int gv, bv;
+    if (m601) {
+        gv = (298 * c - 100 * d - 208 * e + 128) >> 8;
+        bv = (298 * c + 516 * d + 128) >> 8;
+    } else {
+        gv = (298 * c - 55 * d - 136 * e + 128) >> 8;
+        bv = (298 * c + 541 * d + 128) >> 8;
+    }
+    if (gv < 0) gv = 0; else if (gv > 255) gv = 255;
+    if (bv < 0) bv = 0; else if (bv > 255) bv = 255;
+    if (linear) {
+        gv = (gv * gv + 127) / 255;
+        bv = (bv * bv + 127) / 255;
+    }
+    *g = uint8_t(gv); *b = uint8_t(bv);
+}
+static inline void nv12ToRGB(uint8_t y, uint8_t u, uint8_t v, bool m601, bool linear,
+                             uint8_t *r, uint8_t *g, uint8_t *b) {
+    *r = nv12YToR(y, v, m601, linear);
+    nv12ToGB(y, u, v, m601, linear, g, b);
+}
+
 bool copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
     const bool wide = to.format == cc("x420") || to.format == cc("xf20");
+    const bool dstBGRA = to.format == cc("BGRA") && to.planes == 1;
     const uint32_t width = s->width, height = s->height;
     const uint64_t stride = s->captureStride, rows = s->captureHeight;
     const iris::Picture src{from.length, {0, stride, rows},
@@ -914,9 +956,11 @@ bool copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
     const iris::Picture dst{to.size,
                             {to.plane[0].offset, to.plane[0].bytesPerRow, to.plane[0].height},
                             {to.plane[1].offset, to.plane[1].bytesPerRow, to.plane[1].height}, wide};
-    if (!from.bytes || to.planes != 2 ||
-        (!wide && to.format != cc("420v") && to.format != cc("420f")) ||
-        !src.fits(width, height) || !dst.fits(width, height)) {
+    if (!from.bytes || (!dstBGRA && to.planes != 2) ||
+        (!dstBGRA && !wide && to.format != cc("420v") && to.format != cc("420f")) ||
+        !src.fits(width, height) || (!dstBGRA && !dst.fits(width, height)) ||
+        (dstBGRA && (to.plane[0].bytesPerRow < uint64_t(width) * 4u || to.plane[0].width < width ||
+                     to.plane[0].height < height || to.plane[0].offset + uint64_t(height) * to.plane[0].bytesPerRow > to.size))) {
         failed(62, int32_t(to.format));
         return false;
     }
@@ -940,6 +984,86 @@ bool copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(to.base, to.size, kIODirectionInOut, s->client->task);
     if (!memory || memory->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(memory); failed(60, 0); return false; }
     if (dst.packed10) { memory->complete(); memory->release(); failed(62, int32_t(to.format)); return false; }
+    const bool fakeYcbcr = !dstBGRA && !wide && !src.p010 && !dst.p010 &&
+                           (to.format == cc("420v") || to.format == cc("420f")) && vt_host_ycbcr_mode > 0;
+    if (dstBGRA || fakeYcbcr) {
+        static unsigned convLogs;
+        if (convLogs++ < 4u)
+            IOLog("vt %u output %s mode=%d %ux%u planes=%u p0bpr=%llu\n", s->v4l2,
+                  dstBGRA ? "BGRA" : "fakeYcbcr", vt_host_ycbcr_mode, width, height, to.planes,
+                  (unsigned long long)to.plane[0].bytesPerRow);
+        const uint64_t uvActive = (uint64_t(width) + 1) & ~UINT64_C(1);
+        const size_t ystride = (size_t(width) + 15u) & ~size_t(15u);
+        const size_t ustride = (size_t(uvActive) + 15u) & ~size_t(15u);
+        const size_t obytes = dstBGRA ? size_t(width) * 4u : size_t(uvActive);
+        const size_t total = ystride * 2u + ustride + obytes + 64u;
+        uint8_t *work = static_cast<uint8_t *>(IOMallocData(total));
+        if (!work) { memory->complete(); memory->release(); failed(64, 0); return false; }
+        uint8_t *yrow0 = work;
+        uint8_t *yrow1 = work + ystride;
+        uint8_t *urow = work + ystride * 2u;
+        uint8_t *orow = work + ystride * 2u + ustride;
+        const bool m601 = vt_host_ycbcr_mode == 3 || vt_host_ycbcr_mode == 4;
+        const bool linear = vt_host_ycbcr_mode == 2 || vt_host_ycbcr_mode == 4;
+        bool ok = true;
+        for (uint32_t r = 0; r < height && ok; r += 2) {
+            const uint32_t rr = r / 2;
+            if (!iris::copyDescriptorToMemory(from.buffer, src.uv.offset + uint64_t(rr) * src.uv.stride, urow, uvActive) ||
+                !iris::copyDescriptorToMemory(from.buffer, src.y.offset + uint64_t(r) * src.y.stride, yrow0, width)) {
+                ok = false; break;
+            }
+            const bool two = r + 1 < height;
+            if (two && !iris::copyDescriptorToMemory(from.buffer, src.y.offset + uint64_t(r + 1) * src.y.stride, yrow1, width)) {
+                ok = false; break;
+            }
+            if (dstBGRA) {
+                for (uint32_t k = 0; k < (two ? 2u : 1u) && ok; ++k) {
+                    const uint8_t *yr = k ? yrow1 : yrow0;
+                    for (uint32_t x = 0; x < width; ++x) {
+                        const uint32_t p = x & ~1u;
+                        uint8_t r8, g8, b8;
+                        nv12ToRGB(yr[x], urow[p], urow[p + 1], false, false, &r8, &g8, &b8);
+                        orow[x * 4u + 0u] = b8; orow[x * 4u + 1u] = g8;
+                        orow[x * 4u + 2u] = r8; orow[x * 4u + 3u] = 255u;
+                    }
+                    const uint64_t off = to.plane[0].offset + uint64_t(r + k) * to.plane[0].bytesPerRow;
+                    if (!iris::copyMemoryToDescriptor(memory, off, orow, size_t(width) * 4u)) { ok = false; break; }
+                }
+                continue;
+            }
+            for (uint32_t k = 0; k < (two ? 2u : 1u) && ok; ++k) {
+                const uint8_t *yr = k ? yrow1 : yrow0;
+                for (uint32_t x = 0; x < width; ++x) {
+                    const uint32_t p = x & ~1u;
+                    orow[x] = nv12YToR(yr[x], urow[p + 1], m601, linear);
+                }
+                const uint64_t off = dst.y.offset + uint64_t(dst.row + r + k) * dst.y.stride + dst.column;
+                if (!iris::copyMemoryToDescriptor(memory, off, orow, width)) { ok = false; break; }
+            }
+            if (!ok) break;
+            const uint64_t pairs = uvActive / 2u;
+            for (uint64_t cx = 0; cx < pairs; ++cx) {
+                const uint8_t u = urow[cx * 2u], v = urow[cx * 2u + 1u];
+                const uint32_t x0 = uint32_t(cx * 2u), x1 = x0 + 1u;
+                uint32_t sg = 0, sb = 0, n = 0;
+                for (uint32_t k = 0; k < (two ? 2u : 1u); ++k) {
+                    const uint8_t *yr = k ? yrow1 : yrow0;
+                    uint8_t g8, b8;
+                    nv12ToGB(yr[x0], u, v, m601, linear, &g8, &b8);
+                    sg += g8; sb += b8; ++n;
+                    if (x1 < width) { nv12ToGB(yr[x1], u, v, m601, linear, &g8, &b8); sg += g8; sb += b8; ++n; }
+                }
+                orow[cx * 2u] = uint8_t((sg + n / 2u) / n);
+                orow[cx * 2u + 1u] = uint8_t((sb + n / 2u) / n);
+            }
+            const uint64_t off = dst.uv.offset + uint64_t(dst.row / 2u + rr) * dst.uv.stride + dst.column;
+            if (!iris::copyMemoryToDescriptor(memory, off, orow, size_t(uvActive))) { ok = false; break; }
+        }
+        IOFreeData(work, total);
+        memory->complete(); memory->release();
+        if (!ok) failed(65, 0);
+        return ok;
+    }
     // Pageable capture/output buffers cannot be touched through their kernel
     // virtual mapping here; copy rows between the two descriptors' physical
     // aliases, invalidating the source and cleaning the surface per chunk on
@@ -2456,7 +2580,7 @@ void pixelBufferAttributes(Session *s) {
     if (!p) return;
     // '420v', or 'x420' for a 10-bit stream: the player of a 10-bit (HDR) video takes nothing else and drops 420v frames
     // unseen (the lock screen's aerials stayed black), so the device's 8 bits are widened into it (copyFrame).
-    const int format = p->integer(s->tenBit ? int64_t(cc("x420")) : 875704438);
+    const int format = p->integer(s->tenBit ? int64_t(cc("x420")) : (vt_host_request_bgra ? int64_t(cc("BGRA")) : 875704438));
     // A 10-bit stream's surfaces as tall as the device's padded rows (P3): the reference decoder's P010 puts the chroma right after a luma
     // plane of the height aligned to 32 (2176 for 2160). The device's own number once its CAPTURE format is known
     // (setUpCapture sends Dpba again if it differs), this guess till then.
@@ -2464,10 +2588,11 @@ void pixelBufferAttributes(Session *s) {
                          p->string("PlaneAlignment"), p->string("IOSurfaceProperties"), p->string("ExtendedPixelsBottom")};
     // Planes aligned to the host's pages for P3: CoreVideo puts the luma 512 bytes into the surface at 256, and the device takes
     // only page-aligned guest memory (udmabuf); at 4096 the luma starts at 4096 and the chroma right after its padded rows.
-    const int values[7] = {p->integer(s->width), p->integer(s->height), p->array(&format, 1), p->integer(s->tenBit ? 64 : 128),
-                           p->integer(directLayout() ? 4096 : 256),
-                           p->dict(nullptr, nullptr, 0), p->integer(s->extendBottom)};
-    const int attributes = p->dict(keys, values, s->extendBottom ? 7 : 6);
+    const int values[7] = {p->integer(s->width), p->integer(s->height), p->array(&format, 1),
+                           p->integer((s->tenBit || vt_host_request_bgra) ? 64 : 128),
+                           p->integer(vt_host_request_bgra ? 64 : (directLayout() ? 4096 : 256)),
+                           p->dict(nullptr, nullptr, 0), p->integer(vt_host_request_bgra ? 0 : s->extendBottom)};
+    const int attributes = p->dict(keys, values, (s->extendBottom && !vt_host_request_bgra) ? 7 : 6);
     Writer w(buffer, sizeof buffer);
     w.header(cc("Dpba"), 0, s->uuid, 0);
     w.plist(cc(",pba"), *p, attributes);
@@ -3153,6 +3278,26 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
     }
     IOLockUnlock(c->lock);
     return 0;
+}
+
+// CDC "iris <arg>": tune the video output path without rebuilding.  "mode N"
+// selects the copyFrame compensation (0 raw .. 4 BT.601 linear), "bgra 1"
+// asks VideoToolbox for 32BGRA pool surfaces in sessions opened afterwards.
+void vt_host_command(const char *arg) {
+    if (!arg) arg = "";
+    while (*arg == ' ') ++arg;
+    if (!strncmp(arg, "mode", 4)) {
+        const char *p = arg + 4;
+        while (*p == ' ') ++p;
+        int v = 0; bool any = false;
+        while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); ++p; any = true; }
+        if (any && v >= 0 && v <= 4) vt_host_ycbcr_mode = v;
+    } else if (!strncmp(arg, "bgra", 4)) {
+        const char *p = arg + 4;
+        while (*p == ' ') ++p;
+        vt_host_request_bgra = (*p == '1') ? 1 : 0;
+    }
+    IOLog("vt: output ycbcr mode=%d request_bgra=%d\n", vt_host_ycbcr_mode, vt_host_request_bgra);
 }
 
 }  // extern "C"
