@@ -1113,25 +1113,37 @@ extern "C" bool tb710fu_backlight_auto_override(uint32_t requested, uint32_t *ou
      * matching the auto goal/published level are CoreBrightness echoes and keep the ALS goal. */
     if (gAutoEnabled && gAutoHasLux && gAutoGoalLevel &&
         panel_level_supported() && !tb710fu_backlight_is_off()) {
-        const int32_t req = (int32_t)requested;
-        const int32_t goal = (int32_t)gAutoGoalLevel;
-        const int32_t pub = (int32_t)gAutoLastPublishLevel;
-        const bool nearGoal = req >= goal - 40 && req <= goal + 40;
-        const bool nearPub = pub > 0 && req >= pub - 40 && req <= pub + 40;
-        if (nearGoal || nearPub) {
+        /* CoreBrightness ramps its own model on boot, wake, publish echoes and
+         * fades without any finger on the slider. Accepting those writes as
+         * manual trims made gAutoGoalLevel chase the incoming ramp (a strong
+         * light made the panel go dim after a fade storm). The ALS loop owns
+         * the panel while auto is on; only a genuine slider drag (recent
+         * touch) may update the trim. Ignored writes leave outLevel at 0 so
+         * BacklightSvc does not publish back and feed the loop. */
+        const bool touching = auto_recent_touch(400000000ull);
+        if (!touching) {
             override = true;
-            level = gAutoGoalLevel;
         } else {
-            const uint64_t nowNs = auto_now_ns();
-            int32_t delta = req - (int32_t)gAutoBaseLevel;
-            if (delta < -2400) delta = -2400;
-            if (delta > 2400) delta = 2400;
-            gAutoTrim = delta;
-            gAutoGoalLevel = clamp_auto_level((int32_t)gAutoBaseLevel + gAutoTrim);
-            gAutoLastPublishLevel = requested;
-            gAutoLastPublishNs = nowNs;
-            gAutoHoldUntilNs = nowNs + 1000000000ull;
-            ++gAutoTrimUpdates;
+            const int32_t req = (int32_t)requested;
+            const int32_t goal = (int32_t)gAutoGoalLevel;
+            const int32_t pub = (int32_t)gAutoLastPublishLevel;
+            const bool nearGoal = req >= goal - 40 && req <= goal + 40;
+            const bool nearPub = pub > 0 && req >= pub - 40 && req <= pub + 40;
+            if (nearGoal || nearPub) {
+                override = true;
+                level = gAutoGoalLevel;
+            } else {
+                const uint64_t nowNs = auto_now_ns();
+                int32_t delta = req - (int32_t)gAutoBaseLevel;
+                if (delta < -2400) delta = -2400;
+                if (delta > 2400) delta = 2400;
+                gAutoTrim = delta;
+                gAutoGoalLevel = clamp_auto_level((int32_t)gAutoBaseLevel + gAutoTrim);
+                gAutoLastPublishLevel = requested;
+                gAutoLastPublishNs = nowNs;
+                gAutoHoldUntilNs = nowNs + 1000000000ull;
+                ++gAutoTrimUpdates;
+            }
         }
     }
     IOLockUnlock(lock);

@@ -63,7 +63,9 @@ struct Tb710fuBtVscShim {
     uint32_t classicConnectLogs;
     uint32_t connRequests;      // Connection Request (0x04) events: the device paged us
     uint32_t leConnects;        // LE Connection Complete (0x3e/0x01) events, any status
-    uint32_t pairLogs;          // bounded classic pairing/authentication command and event lines
+    uint32_t pairLogs;          // bounded classic pairing/authentication event lines
+    uint32_t cmdLogs;           // bounded OGF=1 command lines, independent of pairLogs
+    uint32_t cmdDoneLogs;       // bounded OGF=1 command complete/status lines
     uint8_t  peerAddr[6];       // peer of the last connection event, for the summary line
     uint8_t  peerAddrKind;      // 0 = BR/EDR, 1 = LE
 
@@ -97,6 +99,8 @@ struct Tb710fuBtVscShim {
         connRequests = 0;
         leConnects = 0;
         pairLogs = 0;
+        cmdLogs = 0;
+        cmdDoneLogs = 0;
         peerAddr[0] = peerAddr[1] = peerAddr[2] = 0;
         peerAddr[3] = peerAddr[4] = peerAddr[5] = 0;
         peerAddrKind = 0;
@@ -104,8 +108,8 @@ struct Tb710fuBtVscShim {
     }
 
     void sanitizeStandardCmd(uint16_t opcode, uint8_t *params, uint8_t plen) {
-        if ((opcode >> 10) == 1u && pairLogs < 64u) {
-            ++pairLogs;
+        if ((opcode >> 10) == 1u && cmdLogs < 128u) {
+            ++cmdLogs;
             printf("TB710FU BT shim: link ctrl cmd op=0x%04x plen=%u p0=%02x p1=%02x p2=%02x p3=%02x p4=%02x p5=%02x\n",
                    opcode, plen, plen > 0 ? params[0] : 0u, plen > 1 ? params[1] : 0u,
                    plen > 2 ? params[2] : 0u, plen > 3 ? params[3] : 0u,
@@ -242,6 +246,23 @@ struct Tb710fuBtVscShim {
             const uint16_t op = uint16_t(ev[4]) | (uint16_t(ev[5]) << 8);
             if (op == 0x2005u) hasRandomAddress = true;
             if (op == 0x0c03u) hasRandomAddress = false;
+        }
+        /* Pairing diagnostics: a failed Authentication Requested or SSP reply can
+         * make bluetoothd drop the link before any pair event appears. Log the
+         * status of every OGF=1 command that completes (Inquiry and Remote Name
+         * excluded: they repeat during discovery). */
+        if (event == 0x0eu && len >= 7u) {
+            const uint16_t op = uint16_t(ev[4]) | (uint16_t(ev[5]) << 8);
+            if ((op >> 10) == 1u && op != 0x0401u && op != 0x0402u && op != 0x0419u && cmdDoneLogs < 128u) {
+                ++cmdDoneLogs;
+                printf("TB710FU BT: cc op=0x%04x status=0x%02x\n", op, ev[6]);
+            }
+        } else if (event == 0x0fu && len >= 7u) {
+            const uint16_t op = uint16_t(ev[5]) | (uint16_t(ev[6]) << 8);
+            if ((op >> 10) == 1u && op != 0x0401u && op != 0x0402u && op != 0x0419u && cmdDoneLogs < 128u) {
+                ++cmdDoneLogs;
+                printf("TB710FU BT: cs op=0x%04x status=0x%02x\n", op, ev[3]);
+            }
         }
         /* Extended Inquiry Result (0x2f) fires continuously during discovery and used to
          * consume the whole pair-event budget before the user pressed Pair, hiding every

@@ -922,42 +922,69 @@ bool copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
     }
     // The VPU wrote the picture past this CPU's caches: drop anything the cache
     // still holds of the capture buffer before reading it.
-    if (from.buffer) iris::cacheMaintainDescriptor(from.buffer, 0, from.length, iris::CacheOpInvalidate);
-    else iris::cacheInvalidate(from.bytes, from.length);
-    // Wired and mapped for this frame only: the pool frees a surface it no longer needs, and one the kernel still wired (kept
+    if (!from.buffer) { failed(61, 0); return false; }
+    iris::cacheMaintainDescriptor(from.buffer, 0, from.length, iris::CacheOpInvalidate);
+    // Wired for this frame only: the pool frees a surface it no longer needs, and one the kernel still wired (kept
     // from frame to frame) took the player down when it did.
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(to.base, to.size, kIODirectionInOut, s->client->task);
     if (!memory || memory->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(memory); failed(60, 0); return false; }
-    IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
-    uint8_t *surface = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
-    if (!surface) failed(61, 0);
-    bool copied = surface != nullptr;
-    if (copied) {
-        // Copy and clean in bounded bands so each write and its cache clean run
-        // on the same core. XNU's IncoherentIOFlush is a no-op on this
-        // coherent-IO kernel while the compositor's GPU is not coherent with
-        // the CPU caches: without the clean the GPU reads stale zeros (green).
-        constexpr uint32_t bandRows = 32;
-        const uint64_t yBase = dst.y.offset + (uint64_t)dst.row * dst.y.stride + dst.column;
-        const uint64_t uvBase = dst.uv.offset + (uint64_t)(dst.row / 2) * dst.uv.stride + dst.column;
-        for (uint32_t r = 0; r < height && copied; r += bandRows) {
-            const uint32_t bh = height - r < bandRows ? height - r : bandRows;
-            disable_preemption();
-            copied = iris::copyPictureRange(width, height, src, from.bytes, dst, surface, r, bh);
-            if (copied) {
-                iris::cacheMaintainDescriptor(memory, yBase + (uint64_t)r * dst.y.stride,
-                                              (uint64_t)bh * dst.y.stride, iris::CacheOpClean);
-                const uint32_t chromaFirst = r / 2;
-                const uint32_t chromaRows = (r + bh + 1) / 2 - chromaFirst;
-                if (chromaRows) {
-                    iris::cacheMaintainDescriptor(memory, uvBase + (uint64_t)chromaFirst * dst.uv.stride,
-                                                  (uint64_t)chromaRows * dst.uv.stride, iris::CacheOpClean);
-                }
-            }
-            enable_preemption();
+    if (dst.packed10) { memory->complete(); memory->release(); failed(62, int32_t(to.format)); return false; }
+    // Pageable capture/output buffers cannot be touched through their kernel
+    // virtual mapping here; copy rows between the two descriptors' physical
+    // aliases, invalidating the source and cleaning the surface per chunk on
+    // the same core. XNU's IncoherentIOFlush is a no-op on this coherent-IO
+    // kernel while the compositor's GPU is not coherent with the CPU caches.
+    bool copied = true;
+    const bool srcP010 = src.p010, dstP010 = dst.p010;
+    const uint64_t uvSamples = (uint64_t(width) + 1) & ~UINT64_C(1);
+    const uint64_t chromaRows = (uint64_t(height) + 1) / 2;
+    if (srcP010 == dstP010) {
+        const uint64_t yActive = uint64_t(width) * (srcP010 ? 2u : 1u);
+        const uint64_t uvActive = uvSamples * (srcP010 ? 2u : 1u);
+        if (height && src.y.stride == yActive && dst.y.stride == yActive) {
+            copied = iris::copyDescriptorToDescriptor(memory, dst.y.offset + dst.row * dst.y.stride + dst.column,
+                                                      from.buffer, src.y.offset, uint64_t(height) * yActive);
+        } else {
+            for (uint32_t r = 0; r < height && copied; ++r)
+                copied = iris::copyDescriptorToDescriptor(memory, dst.y.offset + (uint64_t)(dst.row + r) * dst.y.stride + dst.column,
+                                                          from.buffer, src.y.offset + uint64_t(r) * src.y.stride, yActive);
         }
+        if (copied && chromaRows && src.uv.stride == uvActive && dst.uv.stride == uvActive) {
+            copied = iris::copyDescriptorToDescriptor(memory, dst.uv.offset + (uint64_t)(dst.row / 2) * dst.uv.stride + dst.column,
+                                                      from.buffer, src.uv.offset, chromaRows * uvActive);
+        } else {
+            for (uint64_t r = 0; r < chromaRows && copied; ++r)
+                copied = iris::copyDescriptorToDescriptor(memory, dst.uv.offset + (uint64_t)(dst.row / 2 + r) * dst.uv.stride + dst.column,
+                                                          from.buffer, src.uv.offset + r * src.uv.stride, uvActive);
+        }
+    } else {
+        // 10-bit P010 <-> 8-bit NV12, only used when the decoder's capture format
+        // and the guest's surface format differ. Work in small stack chunks.
+        auto convert = [&](uint64_t dstOffset, uint64_t srcOffset, uint64_t samples) -> bool {
+            constexpr uint32_t chunk = 128;
+            uint8_t in[chunk * 2], out[chunk * 2];
+            for (uint64_t done = 0; done < samples;) {
+                const uint32_t n = uint64_t(samples - done) < chunk ? uint32_t(samples - done) : chunk;
+                if (srcP010) {
+                    if (!iris::copyDescriptorToMemory(from.buffer, srcOffset + done * 2, in, uint64_t(n) * 2)) return false;
+                    for (uint32_t i = 0; i < n; ++i) out[i] = in[2 * i + 1];
+                    if (!iris::copyMemoryToDescriptor(memory, dstOffset + done, out, n)) return false;
+                } else {
+                    if (!iris::copyDescriptorToMemory(from.buffer, srcOffset + done, in, n)) return false;
+                    iris::expandDepth(out, in, n);
+                    if (!iris::copyMemoryToDescriptor(memory, dstOffset + done * 2, out, uint64_t(n) * 2)) return false;
+                }
+                done += n;
+            }
+            return true;
+        };
+        for (uint32_t r = 0; r < height && copied; ++r)
+            copied = convert(dst.y.offset + (uint64_t)(dst.row + r) * dst.y.stride + dst.column,
+                             src.y.offset + uint64_t(r) * src.y.stride, width);
+        for (uint64_t r = 0; r < chromaRows && copied; ++r)
+            copied = convert(dst.uv.offset + (uint64_t)(dst.row / 2 + r) * dst.uv.stride + dst.column,
+                             src.uv.offset + r * src.uv.stride, uvSamples);
     }
-    OSSafeReleaseNULL(map);
     memory->complete();
     memory->release();
     return copied;
@@ -1314,8 +1341,10 @@ bool feedInput(Session *s) {
     IOLockUnlock(s->lock);
     Mapped &out = s->output[index];
     const uint32_t size = input.size < out.length ? input.size : uint32_t(out.length);
-    // Clean the bitstream out of this CPU's caches for the VPU, on this core.
-    iris::copyAndClean(out.bytes, input.bytes, size);
+    // Copy the bitstream through the prepared descriptor's physical alias and
+    // clean it for the VPU on this core (its pageable kernel VA is not a
+    // faultable CPU mapping here).
+    if (!iris::copyMemoryToDescriptor(out.buffer, 0, input.bytes, size)) failed(9, 0);
     IOFree(input.bytes, input.capacity);
     V4l2Buffer b = {};
     b.index = index; b.type = TypeOutputMplane;
@@ -1874,17 +1903,16 @@ bool feedFrame(Session *s) {
     Mapped &out = s->output[index];
     const uint32_t w = s->width, h = s->height, need = w * h * 3 / 2;
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
-    IOMemoryMap *map = memory && memory->prepare() == kIOReturnSuccess ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
-    const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
-    if (surface && need <= out.length) {
-        for (uint32_t y = 0; y < h && y < view.plane[0].height; ++y)
-            memcpy(out.bytes + uint64_t(y) * w, surface + view.plane[0].offset + y * view.plane[0].bytesPerRow, w);
-        for (uint32_t y = 0; y < h / 2 && y < view.plane[1].height; ++y)
-            memcpy(out.bytes + uint64_t(w) * h + uint64_t(y) * w, surface + view.plane[1].offset + y * view.plane[1].bytesPerRow, w);
-    } else {
-        failed(84, int32_t(need));
+    bool copied = memory && memory->prepare() == kIOReturnSuccess && out.buffer && need <= out.length;
+    if (copied) {
+        for (uint32_t y = 0; y < h && y < view.plane[0].height && copied; ++y)
+            copied = iris::copyDescriptorToDescriptor(out.buffer, uint64_t(y) * w, memory,
+                                                      view.plane[0].offset + uint64_t(y) * view.plane[0].bytesPerRow, w);
+        for (uint32_t y = 0; y < h / 2 && y < view.plane[1].height && copied; ++y)
+            copied = iris::copyDescriptorToDescriptor(out.buffer, uint64_t(w) * h + uint64_t(y) * w, memory,
+                                                      view.plane[1].offset + uint64_t(y) * view.plane[1].bytesPerRow, w);
     }
-    OSSafeReleaseNULL(map);
+    if (!copied) failed(84, int32_t(need));
     if (memory) { memory->complete(); memory->release(); }
     V4l2Buffer b = {};
     b.index = index; b.type = TypeOutputMplane;
@@ -1912,9 +1940,16 @@ void retireFrame(Session *s, Session::Frame *f) {
 
 // A coded CAPTURE buffer: its parameter sets kept, its picture handed over.
 void handleCoded(Session *s, unsigned index, uint32_t bytesused, uint32_t flags, int64_t frame) {
-    const uint8_t *p = s->capture[index].bytes, *end = p + bytesused;
+    uint8_t *raw = static_cast<uint8_t *>(IOMalloc(bytesused ? bytesused : 1));
+    if (!raw) return;
+    if (bytesused && (!s->capture[index].buffer ||
+                      !iris::copyDescriptorToMemory(s->capture[index].buffer, 0, raw, bytesused))) {
+        IOFree(raw, bytesused ? bytesused : 1);
+        return;
+    }
+    const uint8_t *p = raw, *end = p + bytesused;
     uint8_t *avcc = static_cast<uint8_t *>(IOMalloc(bytesused + 64));
-    if (!avcc) return;
+    if (!avcc) { IOFree(raw, bytesused ? bytesused : 1); return; }
     uint32_t avccSize = 0;
     bool picture = false, key = flags & BufFlagKeyframe;
     const bool hevc = hevcSession(s);
@@ -1961,6 +1996,7 @@ void handleCoded(Session *s, unsigned index, uint32_t bytesused, uint32_t flags,
         retireFrame(s, f);
     }
     IOFree(avcc, bytesused + 64);
+    IOFree(raw, bytesused ? bytesused : 1);
 }
 
 int encoderCommand(Session *s, uint32_t command) {

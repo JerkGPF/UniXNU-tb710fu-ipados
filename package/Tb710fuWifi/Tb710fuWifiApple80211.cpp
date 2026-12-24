@@ -84,7 +84,7 @@ enum {
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
   kRadioInfo = 54, kMcs = 57, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207, kHwSupportedChannels = 254,
-  kAbortScan = 382, kBeaconScanCache = 390, kVirtualIfState = 503, kDeviceTypeInDhcpAllow = 552, kProtocolCleanupComplete = 560, kConnectionId = 563,
+  kAbortScan = 382, kBeaconScanCache = 390, kUserspaceP2POptions = 389, kVirtualIfState = 503, kDeviceTypeInDhcpAllow = 552, kProtocolCleanupComplete = 560, kConnectionId = 563, kHasBattery = 566,
 };
 // The scan request's type field (offset 0x34): 3 asks for the results already held; the framework reads them at once, without waiting
 // for the scan-done event.
@@ -192,6 +192,7 @@ uint32_t gRxBatchSizes[7];   // batches of 1, 2-3, 4-7, 8-15, 16-31, 32-63 and 6
 uint32_t gTxRefused;         // frames the module's transmit queue did not take
 // log-wifi=1: the time each stage of a received frame takes on the WiFi thread (mach time units) and the order of TCP segments.
 bool gRxProfile;
+uint64_t gUserspaceP2PFlags;
 struct { uint64_t alloc, copy, input; } gRxTime;
 struct { unsigned count, kicks, cleared, longest; bool kicked; } gStall;   // input thread stalls (check_input)   // frames handed to the stack, refused ones and the last refusal
 int gAssocResult = kAssocPending;
@@ -808,6 +809,19 @@ int apple80211(bool set, apple80211req &rq) {
     }
     case kScanCacheClear: case kLocale: case kCountryCode: case kAuthType: case kCipherKey: return 0;
     case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
+    // Newer tablet/phone wireless stacks send these during startup. They are
+    // P2P/AWDL options and a battery hint (no P2P/AWDL interface here): accept
+    // them like the reference driver so the Wi-Fi daemon completes init instead
+    // of failing with EOPNOTSUPP before it ever asks for a scan.
+    case kUserspaceP2POptions: {
+      if (!rq.req_data || rq.req_len < 16) return EINVAL;
+      uint64_t flags = 0;
+      if (copy_in(rq, out.raw, 16)) return EFAULT;
+      memcpy(&flags, out.raw + 8, sizeof flags);
+      gUserspaceP2PFlags = flags;
+      return 0;
+    }
+    case kHasBattery: return 0;
     case kVirtualIfState: {
       if (rq.req_len != sizeof gVirtualIfState || !rq.req_data) return EINVAL;
       uint32_t vif[5] = {};
@@ -879,9 +893,16 @@ int apple80211(bool set, apple80211req &rq) {
     unsigned &cursor = beacon ? gBeaconScanCursor : gScanCursor;
     nw_bss_info b; const int count = nw_wifi_bss_count();
     // A held network that has not been heard for a minute is passed over (WifiScanPolicy.h).
+    unsigned skipped = 0;
     do {
-      if (cursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(cursor), &b)) { cursor = 0; return EIO; }   // after the last record
+      if (cursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(cursor), &b)) {
+        cursor = 0;
+        static unsigned endLogs;
+        if (endLogs++ < 16) log(6, "wifi-net: scan result end count=%d skipped_stale=%u beacon=%d", count, skipped, beacon ? 1 : 0);
+        return EIO;   // after the last record
+      }
       cursor++;
+      if (!beacon && sheng_wifi_held_stale(b.age_ms)) ++skipped;
     } while (!beacon && sheng_wifi_held_stale(b.age_ms));
     fill_result(out.res, b, rq.req_len);
     if (!beacon && gResultsShown < 24) { ++gResultsShown; log(6, "wifi-net: scan result %u: %u MHz, %d dBm, %.*s", cursor, b.freq_mhz, b.signal_dbm, b.ssid_len, reinterpret_cast<const char *>(b.ssid)); }
@@ -898,6 +919,13 @@ int apple80211(bool set, apple80211req &rq) {
   case kChannelsInfo: {   // IO80211 reads the count at 0xc; return an empty list instead of -3903.
     const uint32_t hdr[4] = { 1, 0, 0, 0 };
     return copy_out(rq, hdr, sizeof hdr); }
+  case kUserspaceP2POptions: {
+    if (!rq.req_data || rq.req_len < 16) return EINVAL;
+    uint32_t ver = 1, pad = 0;
+    memcpy(out.raw, &ver, 4); memcpy(out.raw + 4, &pad, 4); memcpy(out.raw + 8, &gUserspaceP2PFlags, 8);
+    rq.req_len = 16;
+    return copy_out(rq, out.raw, 16); }
+  case kHasBattery: { uint32_t v[2] = { 1, 1 }; return copy_out(rq, v, sizeof v); }
   case kDeviceTypeInDhcpAllow: {
     if (rq.req_len == 0 || !rq.req_data) { rq.req_val = 0; return 0; }
     const uint32_t allow = 0;

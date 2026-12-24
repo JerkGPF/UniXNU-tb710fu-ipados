@@ -82,6 +82,87 @@ inline bool cacheMaintainDescriptor(IOMemoryDescriptor *memory, uint64_t offset,
     return true;
 }
 
+// The kernel virtual address of a pageable buffer is not faulted in for CPU
+// access here (a first touch faults once and the kernel data abort is fatal).
+// Access prepared descriptors through the physical pages' linear DRAM alias
+// instead, keeping each write and its cache clean on the same core.
+
+// Kernel linear alias of `offset` in `memory`, and the bytes left in the same
+// physically contiguous segment. Returns 0 for a non-DRAM or missing page.
+inline uint64_t descriptorAlias(IOMemoryDescriptor *memory, uint64_t offset, uint8_t **alias) {
+    if (!memory || !alias) return 0;
+    IOByteCount segment = 0;
+    const addr64_t pa = memory->getPhysicalSegment(offset, &segment, kIOMemoryMapperNone);
+    if (!pa || !segment) return 0;
+    const uint64_t page = pa & ~UINT64_C(4095);
+    if (!pmap_valid_address(page)) return 0;
+    const vm_offset_t base = phystokv(page);
+    if (!base) return 0;
+    *alias = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(base)) + static_cast<uint32_t>(pa & 4095u);
+    return segment;
+}
+
+// Read bytes out of a prepared descriptor, invalidating a DMA-written source
+// line by line on the core that reads it.
+inline bool copyDescriptorToMemory(IOMemoryDescriptor *src, uint64_t offset, uint8_t *dst, uint64_t bytes) {
+    if (!src || !dst) return false;
+    for (uint64_t done = 0; done < bytes;) {
+        uint8_t *alias = nullptr;
+        uint64_t n = descriptorAlias(src, offset + done, &alias);
+        if (!n) return false;
+        if (n > bytes - done) n = bytes - done;
+        if (n > 256u * 1024u) n = 256u * 1024u;
+        disable_preemption();
+        cacheMaintainRange(reinterpret_cast<uintptr_t>(alias), n, CacheOpInvalidate);
+        __builtin_memcpy(dst + done, alias, n);
+        enable_preemption();
+        done += n;
+    }
+    return true;
+}
+
+// Copy into a prepared descriptor and clean the destination lines on the same
+// core, so a subsequent DMA from the VPU/GPU observes the CPU's writes.
+inline bool copyMemoryToDescriptor(IOMemoryDescriptor *dst, uint64_t offset, const uint8_t *src, uint64_t bytes) {
+    if (!dst || !src) return false;
+    for (uint64_t done = 0; done < bytes;) {
+        uint8_t *alias = nullptr;
+        uint64_t n = descriptorAlias(dst, offset + done, &alias);
+        if (!n) return false;
+        if (n > bytes - done) n = bytes - done;
+        if (n > 256u * 1024u) n = 256u * 1024u;
+        disable_preemption();
+        __builtin_memcpy(alias, src + done, n);
+        cacheMaintainRange(reinterpret_cast<uintptr_t>(alias), n, CacheOpClean);
+        enable_preemption();
+        done += n;
+    }
+    return true;
+}
+
+// Copy between two prepared descriptors (a device-written source and a
+// device-read destination), maintaining caches per chunk on one core.
+inline bool copyDescriptorToDescriptor(IOMemoryDescriptor *dst, uint64_t dstOffset,
+                                       IOMemoryDescriptor *src, uint64_t srcOffset, uint64_t bytes) {
+    if (!dst || !src) return false;
+    for (uint64_t done = 0; done < bytes;) {
+        uint8_t *srcAlias = nullptr, *dstAlias = nullptr;
+        uint64_t sn = descriptorAlias(src, srcOffset + done, &srcAlias);
+        uint64_t dn = descriptorAlias(dst, dstOffset + done, &dstAlias);
+        if (!sn || !dn) return false;
+        uint64_t n = sn < dn ? sn : dn;
+        if (n > bytes - done) n = bytes - done;
+        if (n > 256u * 1024u) n = 256u * 1024u;
+        disable_preemption();
+        cacheMaintainRange(reinterpret_cast<uintptr_t>(srcAlias), n, CacheOpInvalidate);
+        __builtin_memcpy(dstAlias, srcAlias, n);
+        cacheMaintainRange(reinterpret_cast<uintptr_t>(dstAlias), n, CacheOpClean);
+        enable_preemption();
+        done += n;
+    }
+    return true;
+}
+
 // Copy bytes the CPU wrote to a DMA target and clean them on the same core.
 inline void copyAndClean(uint8_t *dst, const uint8_t *src, uint64_t bytes) {
     constexpr uint64_t chunkBytes = 256u * 1024u;
