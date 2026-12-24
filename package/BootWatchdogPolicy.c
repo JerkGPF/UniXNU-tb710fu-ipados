@@ -24,7 +24,11 @@ static const char policy_head[] =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
     "<plist version=\"1.0\"><dict>";
-static const char policy_watchdogd[] = "<key>com.apple.watchdogd</key><true/>";
+static const char policy_watchdogd[] =
+    "<key>com.apple.watchdogd</key><true/>"
+    "<key>com.apple.lskdd</key><true/>"
+    "<key>com.apple.CSCSupportd</key><true/>"
+    "<key>com.apple.mdmclient.daemon.runatboot</key><true/>";
 static const char policy_tail[] = "</dict></plist>\n";
 /* lite=1 (ported from UniXNU-sheng BootWatchdogPolicy.c, their proven iPadOS 27 policy):
  * jobs that only reach for network/iCloud/photo analysis, crash-loop or burn CPU with
@@ -35,8 +39,9 @@ static const char policy_tail[] = "</dict></plist>\n";
 static const char lite_jobs[] =
     "com.apple.locationd,com.apple.CommCenter,"
     "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
-    "com.apple.findmy.findmybeaconingd,com.apple.softwareupdateservicesd,"
+    "com.apple.findmy.findmybeaconingd,com.apple.financed,com.apple.softwareupdateservicesd,"
     "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.eyereliefd,"
+    "com.apple.passd,"
     "com.apple.fairplayd.A2,com.apple.filesystems.fskitd,com.apple.mobile.obliteration,com.apple.coreduetd,"
     "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
     "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
