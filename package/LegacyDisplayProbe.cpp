@@ -328,9 +328,9 @@ volatile uint32_t native_legacy_frame_kind[NATIVE_LEGACY_FRAMES];
 volatile uint32_t native_legacy_frame_time[NATIVE_LEGACY_FRAMES];
 volatile uint64_t native_legacy_frame_stats[NATIVE_LEGACY_FRAMES][5];
 static uint64_t frameEpoch;
-// Backlight power follows the OS display power state request (NativeLegacyDisplay's
-// applyStateRequest -> native_legacy_power_transition). Compositor blank swaps happen
-// transiently during early boot and UI transitions and must not switch the panel off.
+// Backlight power follows the panel power edges: the compositor's accepted blank swap
+// (reason 5) turns it off, an accepted real surface swap (reason 0) turns it on, and the
+// explicit display state request (applyStateRequest) drives it when not skipped.
 void native_legacy_frame_observed(unsigned kind,uint64_t count,uint64_t minx,uint64_t miny,uint64_t maxx,uint64_t maxy) {
     (void)__atomic_exchange_n(&native_legacy_panel_blanked, kind ? 1u : 0u, __ATOMIC_ACQ_REL);
     uint32_t n=native_legacy_frame_count;
@@ -439,7 +439,16 @@ extern "C" unsigned native_legacy_prepare_report(char *out,unsigned cap) {
     return at;
 }
 void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const void *request,const void *surface) {
-    if(accepted)native_legacy_swap_stage(0);
+    if(accepted) {
+        // Same model as sheng lid_display_from_swap and the tb710fu reference
+        // native_legacy_blank_power: the compositor's blank swap (reason 5) is the
+        // panel-dark edge and a real surface swap (reason 0) is the presentation
+        // edge. Explicit state requests can carry skipPowered, so they are not the
+        // only authority for the SY7758 backlight.
+        if(reason==5u)native_legacy_power_transition(false);
+        else if(reason==0u)native_legacy_power_transition(true);
+        native_legacy_swap_stage(0);
+    }
     if(accepted)native_legacy_swap_accepted_count=native_legacy_swap_accepted_count+1;
     else {native_legacy_swap_rejected_count=native_legacy_swap_rejected_count+1;recordRejectedSwap(reason,request,surface);}
     native_legacy_swap_validation_calls=native_legacy_swap_validation_calls+1;
