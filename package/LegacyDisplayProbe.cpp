@@ -180,9 +180,15 @@ extern "C" bool tb710fu_backlight_is_off(void) __attribute__((weak_import));
 static int gNativeLegacyPowerState = -1;
 extern "C" void native_legacy_power_transition(bool on) {
     const int next = on ? 1 : 0;
-    if (__atomic_exchange_n(&gNativeLegacyPowerState, next, __ATOMIC_ACQ_REL) == next) return;
-    printf("TB710FU GopDisplay: pm transition -> %s\n", on ? "ON" : "OFF");
-    if (&tb710fu_backlight_power) (void)tb710fu_backlight_power(on);
+    // Match the hardware-side reference (tb710fu GopDisplaySupport): only skip
+    // when the request repeats AND the panel really is in that state, so a
+    // backlight service blank/wake cannot desynchronise the cached state.
+    const bool panelOff = &tb710fu_backlight_is_off ? tb710fu_backlight_is_off()
+                                                    : (__atomic_load_n(&gNativeLegacyPowerState, __ATOMIC_ACQUIRE) == 0);
+    if (__atomic_load_n(&gNativeLegacyPowerState, __ATOMIC_ACQUIRE) == next && panelOff == !on) return;
+    const bool applied = &tb710fu_backlight_power ? tb710fu_backlight_power(on) : false;
+    if (applied) __atomic_store_n(&gNativeLegacyPowerState, next, __ATOMIC_RELEASE);
+    printf("TB710FU GopDisplay: pm transition -> %s applied=%u\n", on ? "ON" : "OFF", applied ? 1u : 0u);
 }
 /* Scanout copy pacing (ported from GopDisplaySupport.cpp c05c6e6): the CPU copy writes the same
  * single GOP buffer the DPU fetches from. Starting it at an arbitrary point in the scan shows a
