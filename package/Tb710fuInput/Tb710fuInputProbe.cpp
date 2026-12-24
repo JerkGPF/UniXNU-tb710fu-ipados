@@ -1708,6 +1708,7 @@ void touch_loop(void)
     bool dtwHaveFirst = false;
     uint64_t dtwFirstUpNs = 0u;
     uint16_t dtwFirstX = 0u, dtwFirstY = 0u;
+    uint64_t dtwSuppressUntilNs = 0u;
     nanoseconds_to_absolutetime(250000000ull, &warmPollTicks);
     nanoseconds_to_absolutetime(2000000000ull, &recoveryCooldownTicks);
 
@@ -1758,6 +1759,17 @@ void touch_loop(void)
                                                            TB710FU_PANEL_WIDTH, TB710FU_PANEL_HEIGHT,
                                                            dtwPts, TB710FU_NVT_MAX_CONTACTS);
             const uint64_t tNow = now_ns();
+            if (tNow < dtwSuppressUntilNs) {
+                // Keep draining the controller but ignore taps while the wake
+                // transition settles; a second detected double-tap would be fed
+                // into the keys state machine after the display is already on
+                // and turn into an awake power-key tap (on/off loop).
+                dtwDown = false;
+                dtwDownNs = 0u;
+                dtwHaveFirst = false;
+                IOSleep(45);
+                continue;
+            }
             if (dtwCount == 1) {
                 if (!dtwDown) {
                     dtwDown = true;
@@ -1787,13 +1799,16 @@ void touch_loop(void)
                                 secondMatch = true;
                             }
                         }
-                        if (secondMatch) {
+                        if (secondMatch && display_is_off()) {
                             dtwHaveFirst = false;
                             waitForLift = true;
+                            dtwSuppressUntilNs = tNow + 1500000000ull;
                             const uint32_t wakes = __atomic_add_fetch(&gDtwWakes, 1u, __ATOMIC_RELAXED);
                             /* Feed a synthetic POWER press through the keys filter so the exact
                              * display-off wake path (requestUserActive + HID Consumer Power tap +
-                             * retry) runs as for a physical power press. */
+                             * retry) runs as for a physical power press. Only while the display
+                             * is really off; the reference tb710fu driver never feeds an awake
+                             * power tap from a double-tap. */
                             __atomic_store_n(&gWakeKeyHoldUntilNs, tNow + 140000000ull, __ATOMIC_RELEASE);
                             TB710FU_LOG("touch: double-tap wake at (%u,%u) wakes=%u\n",
                                         (unsigned)dtwDownX, (unsigned)dtwDownY, wakes);
@@ -2374,10 +2389,6 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
             root->requestUserActive(gKeysDevice, cover ? "HallCover" : (touch ? "DoubleTap" : "PowerButton"));
             __atomic_store_n(&gWakeHidHoldUntilNs, now_ns() + 160000000ull, __ATOMIC_RELEASE);
             __atomic_store_n(&gWakeRetryAtNs, now_ns() + 1500000000ull, __ATOMIC_RELEASE);
-            if (touch) {
-                /* Synthetic POWER tap so keys_loop runs the same display-off wake path. */
-                __atomic_store_n(&gWakeKeyHoldUntilNs, now_ns() + 200000000ull, __ATOMIC_RELEASE);
-            }
         }
     }
     return kIOReturnSuccess;
