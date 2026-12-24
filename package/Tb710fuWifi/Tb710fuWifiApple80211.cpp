@@ -627,6 +627,38 @@ int copy_association(const apple80211req &rq, assoc_parameters &out) {
   return error;
 }
 unsigned gResultsShown;
+// The UI/wifid read cached scan results (kScanResult / kBeaconScanCache); once every
+// held BSS is older than the policy window they are skipped and nothing fresh is
+// left, so the list went empty minutes after boot and never came back because no
+// new kScanReq arrived. Kick a short 2.4/5 GHz scan on demand (rate-limited) so the
+// next poll finds fresh entries.
+uint64_t gLastQuickScanMs;
+void kick_quick_scan(const char *why) {
+  if (!__atomic_load_n(&gPower, __ATOMIC_ACQUIRE)) return;
+  if (__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE)) return;
+  nw_wifi_status st; nw_wifi_status_get(&st);
+  // Do not interrupt an authentication/association handshake; a settled link or an
+  // idle station may rescan (the firmware returns to the AP channel between channels).
+  if (st.state >= NW_STA_AUTH && st.state < NW_STA_UP) return;
+  const uint64_t now = continuous_ms();
+  if (gLastQuickScanMs && now >= gLastQuickScanMs && now - gLastQuickScanMs < 4000ull) return;
+  static const uint32_t mhz[] = {2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462,
+                                 5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825};
+  const unsigned count = sizeof(mhz) / sizeof(mhz[0]);
+  gScanCursor = 0; gResultsShown = st.state == NW_STA_UP ? 24u : 0u;
+  __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE);
+  const int r = nw_wifi_scan_frequencies(nullptr, 0, mhz, count);
+  if (r) {
+    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+    log(4, "wifi-net: quick rescan kick failed: %d", r);
+    return;
+  }
+  gLastQuickScanMs = now;
+  sheng_wifi_air_mark(&gAir, mhz, count, now);
+  sheng_wifi_wake();
+  static unsigned kicks;
+  if (kicks++ < 48) log(6, "wifi-net: cache stale, rescan kicked (%s)", why);
+}
 // The regulatory country as the access points announce it (802.11d: the Country element, id 7, of the strongest network that has one), else "XX".
 void country(char cc[3]) {
   cc[0] = 'X'; cc[1] = 'X'; cc[2] = 0; int best = -200; nw_bss_info b;
@@ -892,18 +924,26 @@ int apple80211(bool set, apple80211req &rq) {
     if (beacon && (rq.req_len != sizeof(scan_result) || !rq.req_data)) return EINVAL;
     unsigned &cursor = beacon ? gBeaconScanCursor : gScanCursor;
     nw_bss_info b; const int count = nw_wifi_bss_count();
-    // A held network that has not been heard for a minute is passed over (WifiScanPolicy.h).
+    // A held network that has not been heard for a minute is passed over for both
+    // result paths (WifiScanPolicy.h): CoreWiFi rejects stale records by timestamp.
     unsigned skipped = 0;
-    do {
+    for (;;) {
       if (cursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(cursor), &b)) {
         cursor = 0;
+        bool anyFresh = false;
+        for (int i = 0; i < count && !anyFresh; ++i) {
+          nw_bss_info x;
+          if (!nw_wifi_bss_get(i, &x) && !sheng_wifi_held_stale(x.age_ms)) anyFresh = true;
+        }
+        if (!anyFresh) kick_quick_scan(beacon ? "beacon-cache" : "scan-result");
         static unsigned endLogs;
-        if (endLogs++ < 16) log(6, "wifi-net: scan result end count=%d skipped_stale=%u beacon=%d", count, skipped, beacon ? 1 : 0);
+        if (endLogs++ < 24) log(6, "wifi-net: scan result end count=%d skipped_stale=%u beacon=%d fresh=%d", count, skipped, beacon ? 1 : 0, anyFresh ? 1 : 0);
         return EIO;   // after the last record
       }
       cursor++;
-      if (!beacon && sheng_wifi_held_stale(b.age_ms)) ++skipped;
-    } while (!beacon && sheng_wifi_held_stale(b.age_ms));
+      if (sheng_wifi_held_stale(b.age_ms)) { ++skipped; continue; }
+      break;
+    }
     fill_result(out.res, b, rq.req_len);
     if (!beacon && gResultsShown < 24) { ++gResultsShown; log(6, "wifi-net: scan result %u: %u MHz, %d dBm, %.*s", cursor, b.freq_mhz, b.signal_dbm, b.ssid_len, reinterpret_cast<const char *>(b.ssid)); }
     return copy_out(rq, &out.res, sizeof out.res); }
@@ -1335,6 +1375,9 @@ extern "C" void sheng_wifi_system_power(bool awake) {
     }
     gDriverAvailableScans = 0;
     post_driver_available(true);
+    // Results from before sleep are stale: refresh the cache as soon as the radio is
+    // back so the Wi-Fi list is populated even before the UI asks for a new scan.
+    kick_quick_scan("wake");
   }
 }
 

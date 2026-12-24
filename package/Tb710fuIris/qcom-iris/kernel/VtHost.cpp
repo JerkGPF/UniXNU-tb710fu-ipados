@@ -923,6 +923,17 @@ bool copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
     // The VPU wrote the picture past this CPU's caches: drop anything the cache
     // still holds of the capture buffer before reading it.
     if (!from.buffer) { failed(61, 0); return false; }
+    {
+        static unsigned copyLogs;
+        if (copyLogs++ < 6u) {
+            IOLog("vt %u copyFrame: fmt=%c%c%c%c planes=%u p0=%llu/%llu/%llu/%llu p1=%llu/%llu/%llu/%llu size=%llu base=%#llx "
+                  "src %ux%u stride=%llu rows=%llu p010=%u/%u\n",
+                  s->v4l2, char(to.format >> 24), char(to.format >> 16), char(to.format >> 8), char(to.format),
+                  to.planes, to.plane[0].width, to.plane[0].height, to.plane[0].bytesPerRow, to.plane[0].offset,
+                  to.plane[1].width, to.plane[1].height, to.plane[1].bytesPerRow, to.plane[1].offset, to.size, to.base,
+                  width, height, stride, rows, src.p010 ? 1u : 0u, dst.p010 ? 1u : 0u);
+        }
+    }
     iris::cacheMaintainDescriptor(from.buffer, 0, from.length, iris::CacheOpInvalidate);
     // Wired for this frame only: the pool frees a surface it no longer needs, and one the kernel still wired (kept
     // from frame to frame) took the player down when it did.

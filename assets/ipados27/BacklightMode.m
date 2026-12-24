@@ -10,6 +10,7 @@
 #import <dlfcn.h>
 #import <dispatch/dispatch.h>
 #import <pthread.h>
+#import <math.h>
 #import <stdarg.h>
 #import <stdio.h>
 #import <stdlib.h>
@@ -147,6 +148,36 @@ static void swizzle_backlight_control(void) {
         diag_format("BCBrt hooked %s args=%u type=%s", name, args - 2, type);
     }
     free(methods);
+}
+
+/* Feed a kernel auto-brightness change into backboardd's brightness model so the
+ * Control Center / Settings slider moves with it. CoreBrightness itself does this
+ * for its own changes: -[BKDisplayBrightnessController
+ * setBrightnessLevel:reason:options:] with options bit 2 (4) updates the stored
+ * level and posts UIBacklightLevelChangedNotification, which UIScreen forwards to
+ * Control Center; BKSDisplayBrightnessGetCurrent() returns that level. The level
+ * is the 0..1 slider position (sqrt(nits/500): the iOS perceived-brightness curve).
+ * Only kernel auto publishes bump tb710fu-publish-seq, so slider-originated writes
+ * never loop back here. */
+static uint32_t gAutoSliderLogs;
+static int gAutoSliderMissing;
+static void auto_slider_update(long long rawNits) {
+    if (rawNits <= 0) return;
+    Class cls = objc_getClass("BKDisplayBrightnessController");
+    id controller = cls ? ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("sharedInstance")) : nil;
+    if (!controller) {
+        if (!gAutoSliderMissing) { gAutoSliderMissing = 1; diag_text("AutoSlider: BKDisplayBrightnessController missing"); }
+        return;
+    }
+    const double nits = (double)rawNits / 65536.0;
+    double slider = sqrt(nits / 500.0);
+    if (!(slider > 0.0)) slider = 0.0;
+    if (slider > 1.0) slider = 1.0;
+    ((void (*)(id, SEL, float, id, unsigned long long))objc_msgSend)(
+        controller, sel_registerName("setBrightnessLevel:reason:options:"),
+        (float)slider, @"BrightnessSystemDidChange", 4ULL);
+    if (__atomic_fetch_add(&gAutoSliderLogs, 1u, __ATOMIC_RELAXED) < 48)
+        diag_format("AutoSlider nits=%.1f level=%.4f", nits, slider);
 }
 
 static void restore_display_power(int marker) {
@@ -308,12 +339,17 @@ static void *brightness_watch(void *unused) {
         ensure_auto_lock_prefs();
         long long last = read_nits(service);
         long long lastWake = read_number(service, CFSTR("tb710fu-wake-seq"));
+        long long lastPub = read_number(service, CFSTR("tb710fu-publish-seq"));
         if (lastWake < 0) lastWake = 0;
+        if (lastPub < 0) lastPub = 0;
         if (last >= 0) set_marker(0x1000 | (int)(last == 0 ? 0 : 1));
+        unsigned watchTicks = 0;
         for (;;) {
             usleep(200000);
+            if (watchTicks < 10u) ++watchTicks;
             const long long nits = read_nits(service);
             const long long wake = read_number(service, CFSTR("tb710fu-wake-seq"));
+            const long long pub = read_number(service, CFSTR("tb710fu-publish-seq"));
             if (wake > 0 && wake != lastWake) {
                 /* Kernel bumped the wake sequence after republishing the saved level (the first wake
                  * sets the property from 0 to 1, so a missing property counts as sequence zero). */
@@ -327,7 +363,12 @@ static void *brightness_watch(void *unused) {
                 const long long after = read_nits(service);
                 set_marker(after == 0 ? 0x3000 : 0x3001);
             }
+            if (pub > 0 && pub != lastPub && watchTicks >= 10u) {
+                const long long currentNits = read_nits(service);
+                auto_slider_update(currentNits > 0 ? currentNits : nits);
+            }
             if (wake >= 0) lastWake = wake;
+            if (pub >= 0) lastPub = pub;
             last = nits;
         }
     }

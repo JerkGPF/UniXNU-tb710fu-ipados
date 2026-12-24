@@ -55,6 +55,7 @@ uint32_t gLastGoal;
 uint32_t gLastPublished;
 uint32_t gStarted;
 uint32_t gWakeSeq;
+uint32_t gPublishSeq;
 volatile uint64_t gDisplayOnTs;
 unsigned gKeyLogs;
 unsigned gDiagLogs;
@@ -180,6 +181,19 @@ class Tb710fuBacklightService : public IOService {
 public:
     void republish(uint32_t level) {
         publish(level, quantizedNitsForLevel(level));
+        // The kernel auto-brightness loop (and wake restore) changes the panel behind
+        // CoreBrightness's back. Bump a sequence the backboardd hook watches so it can
+        // feed the new level into BKDisplayBrightnessController for the Control Center
+        // slider; CoreBrightness-originated writes do not bump it.
+        const uint32_t seq = __atomic_add_fetch(&gPublishSeq, 1u, __ATOMIC_RELAXED);
+        if (OSNumber *number = OSNumber::withNumber(seq, 32)) {
+            setProperty("tb710fu-publish-seq", number);
+            number->release();
+        }
+        if (OSNumber *number = OSNumber::withNumber(level, 32)) {
+            setProperty("tb710fu-publish-level", number);
+            number->release();
+        }
     }
 
     void bumpWakeSeq() {
