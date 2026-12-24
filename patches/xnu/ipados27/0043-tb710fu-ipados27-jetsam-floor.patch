@@ -1,0 +1,27 @@
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -3257,6 +3257,24 @@
+ 		inactive_limit = memstat_increased_limit(inactive_limit, memlimit_increase);
+ 	}
+ #endif /* DEVELOPMENT || DEBUG */
++
++	/* tb710fu: Jetsam memory-limit floor. Stock limits such as the 15 MiB
++	 * inactive limit for iconservicesagent and 30 MiB for widget extensions
++	 * make them Jetsam-cycle under UI pressure; lift small limits to 128 MiB
++	 * by default on this 8 GiB board. Boot argument jetsam-min-mb overrides
++	 * the floor and jetsam-min-mb=0 disables it. */
++	{
++		static int32_t floor_mb = -1;
++		if (floor_mb < 0) {
++			uint32_t requested = 128;
++			PE_parse_boot_argn("jetsam-min-mb", &requested, sizeof(requested));
++			floor_mb = (int32_t)requested;
++		}
++		if (floor_mb > 0) {
++			if (active_limit > 0 && active_limit < floor_mb) active_limit = floor_mb;
++			if (inactive_limit > 0 && inactive_limit < floor_mb) inactive_limit = floor_mb;
++		}
++	}
+ 
+ 	/*
+ 	 * Work around a bug in JetsamProperties whereby processes may mistakenly receive

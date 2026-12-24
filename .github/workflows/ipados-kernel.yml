@@ -83,7 +83,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: UniXNU/Adreno740
-          ref: fabdf173f4de125f4e5d09c961539658694e95f6
+          ref: 0bd6c5e4528833401bd635224862c3f111587866
           path: .work/Adreno740
           persist-credentials: false
       - name: Check out pinned QcaBluetooth userland builder

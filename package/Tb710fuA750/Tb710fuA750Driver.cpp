@@ -736,7 +736,7 @@ int stageGmuClocks()
 IOReturn stageGmuDma()
 {
     NativeAdrenoCpuState cpu4k{};
-    if (NativeAdrenoQueryCpu4K(&cpu4k) != kIOReturnSuccess) {
+    if (NativeAdrenoQueryCpuPages(&cpu4k) != kIOReturnSuccess) {
         snprintf(gRepGmuDma, sizeof(gRepGmuDma), "fail not-4k tcr=%llx", (unsigned long long)cpu4k.tcr);
         return kIOReturnUnsupported;
     }

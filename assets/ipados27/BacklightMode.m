@@ -6,7 +6,9 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <IOKit/IOKitLib.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <dlfcn.h>
+#import <dispatch/dispatch.h>
 #import <pthread.h>
 #import <stdarg.h>
 #import <stdio.h>
@@ -247,7 +249,7 @@ static void swizzle_brightness_method(const char *className, const char *selecto
 
 static int gProxySwizzle[3];
 static char gProxyTypes[3][48];
-static void configure_auto_lock(void);
+static void ensure_auto_lock_prefs(void);
 
 static void swizzle_proxy(Class cls) {
     if (!cls) return;
@@ -301,9 +303,9 @@ static void *brightness_watch(void *unused) {
         swizzle_brightness_method("CBDisplayContaineriOS", "setBrightnessTo:");
         swizzle_brightness_method("CBDisplayModuleiOS", "handleDisplayBrightnessUpdate:");
         swizzle_backlight_control();
-        /* cfprefsd is certainly up by now; repeat the idempotent write in case the
+        /* cfprefsd is certainly up by now; repeat the idempotent migration in case the
          * constructor ran before it and SpringBoard started after. */
-        configure_auto_lock();
+        ensure_auto_lock_prefs();
         long long last = read_nits(service);
         long long lastWake = read_number(service, CFSTR("tb710fu-wake-seq"));
         if (lastWake < 0) lastWake = 0;
@@ -332,31 +334,233 @@ static void *brightness_watch(void *unused) {
     return NULL;
 }
 
-/* Priority 3 is "auto-lock/display-off does not happen", not "disable auto-lock".
- * Remove the earlier seed/backboardd keys that forced dim/sleep off (they made the bug
- * worse) and let SpringBoard use its native idle timer with a 2-minute auto-lock. */
-static void configure_auto_lock(void) {
+static io_service_t find_backlight_service(void) {
+    io_service_t service = 0;
+    CFMutableDictionaryRef match = IOServiceMatching("AppleARMBacklight");
+    if (match) {
+        io_iterator_t iterator = 0;
+        if (IOServiceGetMatchingServices(0, match, &iterator) == KERN_SUCCESS) {
+            service = IOIteratorNext(iterator);
+            if (iterator) IOObjectRelease(iterator);
+        }
+    }
+    return service;
+}
+
+/* Remove the bring-up SBDisable* keys (they persist as False in older Data seeds and
+ * fuxi removes them entirely so native Auto-Lock works). Keep the user's valid
+ * SBAutoLockTime (30..300 seconds, or 0 = Never); only seed 120 when absent/invalid. */
+static void ensure_auto_lock_prefs(void) {
     CFStringRef domain = CFSTR("com.apple.springboard");
-    CFPreferencesSetAppValue(CFSTR("SBDisableAutoDim"), kCFBooleanFalse, domain);
-    CFPreferencesSetAppValue(CFSTR("SBDontDimOrLockOnAC"), kCFBooleanFalse, domain);
-    CFPreferencesSetAppValue(CFSTR("SBDisableIdleSleep"), kCFBooleanFalse, domain);
-    /* SBAutoLockTime is stored in seconds (30/60/120/180/240/300; iOS uses 120 for
-     * the 2-minute setting). Writing a raw 2 makes SpringBoard treat the value as invalid. */
+    CFPreferencesSetAppValue(CFSTR("SBDisableAutoDim"), NULL, domain);
+    CFPreferencesSetAppValue(CFSTR("SBDontDimOrLockOnAC"), NULL, domain);
+    CFPreferencesSetAppValue(CFSTR("SBDisableIdleSleep"), NULL, domain);
+    Boolean valid = NO;
     int seconds = 120;
-    CFNumberRef value = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &seconds);
-    if (value) {
-        CFPreferencesSetAppValue(CFSTR("SBAutoLockTime"), value, domain);
-        CFRelease(value);
+    CFPropertyListRef current = CFPreferencesCopyAppValue(CFSTR("SBAutoLockTime"), domain);
+    if (current && CFGetTypeID(current) == CFNumberGetTypeID()) {
+        int existing = -1;
+        if (CFNumberGetValue((CFNumberRef)current, kCFNumberIntType, &existing)) {
+            if (existing == 0 || (existing >= 30 && existing <= 300)) {
+                valid = YES;
+                seconds = existing;
+            }
+        }
     }
-    if (!CFPreferencesAppSynchronize(domain)) {
-        NSLog(@"[UniXNU backlight] springboard auto-lock preferences sync failed");
+    if (current) CFRelease(current);
+    if (!valid) {
+        CFNumberRef value = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &seconds);
+        if (value) {
+            CFPreferencesSetAppValue(CFSTR("SBAutoLockTime"), value, domain);
+            CFRelease(value);
+        }
     }
+    const Boolean synced = CFPreferencesAppSynchronize(domain);
+    CFPropertyListRef dim = CFPreferencesCopyAppValue(CFSTR("SBDisableAutoDim"), domain);
+    CFPropertyListRef ac = CFPreferencesCopyAppValue(CFSTR("SBDontDimOrLockOnAC"), domain);
+    CFPropertyListRef slp = CFPreferencesCopyAppValue(CFSTR("SBDisableIdleSleep"), domain);
+    diag_format("AutoLock: prefs sync=%d time=%d keys=%d%d%d",
+                synced ? 1 : 0, seconds, dim != NULL, ac != NULL, slp != NULL);
+    if (dim) CFRelease(dim);
+    if (ac) CFRelease(ac);
+    if (slp) CFRelease(slp);
+}
+
+/* SpringBoard's GlobalBacklightIdleTimer re-sends the identical
+ * AWAttentionAwarenessClient configuration with shouldReset=YES about once per second.
+ * That reset zeros backboardd's attention-lost countdown before the 20s/30s Auto-Lock
+ * timeout can fire. Keep the configuration (and switch attention detection off because
+ * TB710FU has no Pearl/TrueDepth sensor) but suppress identical redundant resets; real
+ * HID input resets the timer inside backboardd, and genuine timeout/mode changes alter
+ * the signature or clear it on suspend/resume/invalidate. */
+static char gIdleSigKey;
+static BOOL gIdleHooked;
+static uint32_t gIdleCfgLogged;
+static uint32_t gIdleApplyLogged;
+static uint32_t gIdleSuppressLogged;
+static uint32_t gIdleSuppressed;
+static BOOL gIdleAttentionLogged;
+
+static NSString *idle_config_signature(id cfg) {
+    if (!cfg) return @"nil";
+    SEL idSel = @selector(identifier);
+    SEL toSel = sel_registerName("attentionLostTimeouts");
+    SEL mkSel = sel_registerName("eventMask");
+    SEL siSel = sel_registerName("samplingInterval");
+    SEL sdSel = sel_registerName("samplingDelay");
+    id ident = [cfg respondsToSelector:idSel] ? ((id (*)(id, SEL))objc_msgSend)(cfg, idSel) : nil;
+    id timeouts = [cfg respondsToSelector:toSel] ? ((id (*)(id, SEL))objc_msgSend)(cfg, toSel) : nil;
+    unsigned long long mask = [cfg respondsToSelector:mkSel] ? ((unsigned long long (*)(id, SEL))objc_msgSend)(cfg, mkSel) : 0ull;
+    double si = [cfg respondsToSelector:siSel] ? ((double (*)(id, SEL))objc_msgSend)(cfg, siSel) : 0.0;
+    double sd = [cfg respondsToSelector:sdSel] ? ((double (*)(id, SEL))objc_msgSend)(cfg, sdSel) : 0.0;
+    NSMutableArray *sortedTo = [NSMutableArray array];
+    if ([timeouts isKindOfClass:[NSSet class]]) {
+        for (NSNumber *n in (NSSet *)timeouts) [sortedTo addObject:[NSString stringWithFormat:@"%.3f", [n doubleValue]]];
+    } else if ([timeouts isKindOfClass:[NSArray class]]) {
+        for (NSNumber *n in (NSArray *)timeouts) [sortedTo addObject:[NSString stringWithFormat:@"%.3f", [n doubleValue]]];
+    } else if (timeouts) {
+        [sortedTo addObject:[timeouts description]];
+    }
+    [sortedTo sortUsingSelector:@selector(compare:)];
+    return [NSString stringWithFormat:@"%@|%@|0x%llx|%.3f|%.3f",
+            ident ?: @"", [sortedTo componentsJoinedByString:@","], mask, si, sd];
+}
+
+static BOOL filter_idle_timer_config(id client, id cfg, BOOL shouldReset) {
+    if (!cfg || ![cfg respondsToSelector:@selector(identifier)]) return shouldReset;
+    id ident = ((id (*)(id, SEL))objc_msgSend)(cfg, @selector(identifier));
+    if (![ident isKindOfClass:[NSString class]]) return shouldReset;
+    const char *identText = [(NSString *)ident UTF8String];
+    if (gIdleCfgLogged < 10u) {
+        ++gIdleCfgLogged;
+        diag_format("AutoLock: cfg %s reset=%d", identText ? identText : "?", shouldReset ? 1 : 0);
+    }
+    if (![(NSString *)ident containsString:@"GlobalBacklightIdleTimer"]) return shouldReset;
+    SEL setAttn = sel_registerName("setActivateAttentionDetection:");
+    if ([cfg respondsToSelector:setAttn]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, setAttn, NO);
+        if (!gIdleAttentionLogged) {
+            gIdleAttentionLogged = YES;
+            diag_text("AutoLock: idle attention=off");
+        }
+    }
+    NSString *sig = idle_config_signature(cfg);
+    NSString *prev = (NSString *)objc_getAssociatedObject(client, &gIdleSigKey);
+    const BOOL sameConfig = prev && [prev isEqualToString:sig];
+    if (!sameConfig) {
+        objc_setAssociatedObject(client, &gIdleSigKey, sig, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    }
+    if (shouldReset && sameConfig) {
+        const uint32_t idx = __atomic_add_fetch(&gIdleSuppressed, 1u, __ATOMIC_RELAXED);
+        if (gIdleSuppressLogged < 6u) {
+            ++gIdleSuppressLogged;
+            diag_format("AutoLock: idle suppress #%u", idx);
+        }
+        return NO;
+    }
+    if (gIdleApplyLogged < 8u) {
+        ++gIdleApplyLogged;
+        diag_format("AutoLock: idle apply #%u reset=%d", gIdleApplyLogged, shouldReset ? 1 : 0);
+    }
+    return shouldReset;
+}
+
+static void hook_idle_timer(void) {
+    if (gIdleHooked) return;
+    Class cls = objc_getClass("AWAttentionAwarenessClient");
+    if (!cls) return;
+    SEL selErr = sel_registerName("setConfiguration:shouldReset:error:");
+    Method mErr = class_getInstanceMethod(cls, selErr);
+    if (!mErr || method_getNumberOfArguments(mErr) != 5) return;
+    gIdleHooked = YES;
+    static __thread int inSetCfg = 0;
+    __block BOOL (*origErr)(id, SEL, id, BOOL, NSError **) = (BOOL (*)(id, SEL, id, BOOL, NSError **))method_getImplementation(mErr);
+    method_setImplementation(mErr, imp_implementationWithBlock(^BOOL(id self, id cfg, BOOL shouldReset, NSError **err) {
+        BOOL effectiveReset = shouldReset;
+        if (!inSetCfg) {
+            inSetCfg = 1;
+            effectiveReset = filter_idle_timer_config(self, cfg, shouldReset);
+            BOOL ok = origErr(self, selErr, cfg, effectiveReset, err);
+            inSetCfg = 0;
+            return ok;
+        }
+        return origErr(self, selErr, cfg, effectiveReset, err);
+    }));
+    SEL sel2 = sel_registerName("setConfiguration:shouldReset:");
+    Method m2 = class_getInstanceMethod(cls, sel2);
+    if (m2 && method_getNumberOfArguments(m2) == 4) {
+        __block void (*orig2)(id, SEL, id, BOOL) = (void (*)(id, SEL, id, BOOL))method_getImplementation(m2);
+        method_setImplementation(m2, imp_implementationWithBlock(^void(id self, id cfg, BOOL shouldReset) {
+            BOOL effectiveReset = shouldReset;
+            if (!inSetCfg) {
+                inSetCfg = 1;
+                effectiveReset = filter_idle_timer_config(self, cfg, shouldReset);
+                orig2(self, sel2, cfg, effectiveReset);
+                inSetCfg = 0;
+                return;
+            }
+            orig2(self, sel2, cfg, effectiveReset);
+        }));
+    }
+    const char *clearSels[] = {"suspendWithError:", "resumeWithError:", "invalidateWithError:"};
+    for (unsigned i = 0; i < 3; ++i) {
+        SEL cs = sel_registerName(clearSels[i]);
+        Method cm = class_getInstanceMethod(cls, cs);
+        if (cm && method_getNumberOfArguments(cm) == 3) {
+            __block BOOL (*origC)(id, SEL, NSError **) = (BOOL (*)(id, SEL, NSError **))method_getImplementation(cm);
+            method_setImplementation(cm, imp_implementationWithBlock(^BOOL(id self, NSError **err) {
+                objc_setAssociatedObject(self, &gIdleSigKey, nil, OBJC_ASSOCIATION_ASSIGN);
+                return origC(self, cs, err);
+            }));
+        }
+    }
+    diag_text("AutoLock: idle hook installed");
+}
+
+static void autolock_report(void) {
+    CFStringRef domain = CFSTR("com.apple.springboard");
+    int seconds = -1;
+    CFPropertyListRef value = CFPreferencesCopyAppValue(CFSTR("SBAutoLockTime"), domain);
+    if (value && CFGetTypeID(value) == CFNumberGetTypeID()) {
+        CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &seconds);
+    }
+    if (value) CFRelease(value);
+    CFPropertyListRef dim = CFPreferencesCopyAppValue(CFSTR("SBDisableAutoDim"), domain);
+    CFPropertyListRef ac = CFPreferencesCopyAppValue(CFSTR("SBDontDimOrLockOnAC"), domain);
+    CFPropertyListRef slp = CFPreferencesCopyAppValue(CFSTR("SBDisableIdleSleep"), domain);
+    diag_format("AutoLock: state hook=%d svc=%u time=%d keys=%d%d%d",
+                gIdleHooked ? 1 : 0, (unsigned)gMarkerService, seconds,
+                dim != NULL, ac != NULL, slp != NULL);
+    if (dim) CFRelease(dim);
+    if (ac) CFRelease(ac);
+    if (slp) CFRelease(slp);
 }
 
 __attribute__((constructor)) static void start(void) {
+    if (!strcmp(getprogname(), "SpringBoard")) {
+        @autoreleasepool {
+            gSetCFProperty = (SetCFPropertyFn)dlsym(RTLD_DEFAULT, "IORegistryEntrySetCFProperty");
+            const io_service_t service = find_backlight_service();
+            if (service) gMarkerService = service;
+            ensure_auto_lock_prefs();
+            hook_idle_timer();
+            autolock_report();
+            for (int i = 1; i <= 10; ++i) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 500 * 1000000ull), dispatch_get_main_queue(), ^{
+                    if (!gMarkerService) {
+                        const io_service_t late = find_backlight_service();
+                        if (late) gMarkerService = late;
+                    }
+                    hook_idle_timer();
+                    if (i == 5 || i == 10) autolock_report();
+                });
+            }
+        }
+        return;
+    }
     if (strcmp(getprogname(), "backboardd")) return;
     @autoreleasepool {
-        configure_auto_lock();
+        ensure_auto_lock_prefs();
         dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW);
         gSetCFProperty = (SetCFPropertyFn)dlsym(RTLD_DEFAULT, "IORegistryEntrySetCFProperty");
         Method method = class_getInstanceMethod(objc_getClass("BrightnessSystemInternal"), sel_registerName("initBLControl:"));

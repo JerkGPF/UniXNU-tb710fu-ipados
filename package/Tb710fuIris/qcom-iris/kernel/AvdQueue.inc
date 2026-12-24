@@ -223,7 +223,8 @@ static bool copyCapture(Queue *q, const ::Event &e, unsigned slot) {
     if (!memory || memory->prepare() != kIOReturnSuccess) return false;
     // The VPU wrote the picture past this CPU's caches: drop anything the cache
     // still holds of the capture buffer before reading it.
-    iris::cacheInvalidate(src.bytes, src.length);
+    if (src.buffer) iris::cacheMaintainDescriptor(src.buffer, 0, src.length, iris::CacheOpInvalidate);
+    else iris::cacheInvalidate(src.bytes, src.length);
     auto *map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
     auto *dst = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
     bool copied = dst && map->getLength() >= target.layout.bytes;
@@ -240,13 +241,13 @@ static bool copyCapture(Queue *q, const ::Event &e, unsigned slot) {
             disable_preemption();
             copied = iris::copyPictureRange(width, height, layout, src.bytes, d, dst, r, bh);
             if (copied) {
-                iris::cacheMaintainRange(reinterpret_cast<uintptr_t>(dst + yBase + (uint64_t)r * d.y.stride),
-                                         (uint64_t)bh * d.y.stride, iris::CacheOpClean);
+                iris::cacheMaintainDescriptor(memory, yBase + (uint64_t)r * d.y.stride,
+                                              (uint64_t)bh * d.y.stride, iris::CacheOpClean);
                 const uint32_t chromaFirst = r / 2;
                 const uint32_t chromaRows = (r + bh + 1) / 2 - chromaFirst;
                 if (chromaRows) {
-                    iris::cacheMaintainRange(reinterpret_cast<uintptr_t>(dst + uvBase + (uint64_t)chromaFirst * d.uv.stride),
-                                             (uint64_t)chromaRows * d.uv.stride, iris::CacheOpClean);
+                    iris::cacheMaintainDescriptor(memory, uvBase + (uint64_t)chromaFirst * d.uv.stride,
+                                                  (uint64_t)chromaRows * d.uv.stride, iris::CacheOpClean);
                 }
             }
             enable_preemption();

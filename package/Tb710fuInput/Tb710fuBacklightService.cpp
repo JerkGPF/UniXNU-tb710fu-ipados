@@ -25,6 +25,7 @@
 #include <libkern/c++/OSString.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+#include <kern/clock.h>
 #include <string.h>
 
 #include "Tb710fuInput.h"
@@ -32,6 +33,7 @@ extern "C" {
 #include "Tb710fuBacklightCore.h"
 }
 
+extern "C" uint64_t mach_continuous_time(void);
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void tb710fu_backlight_service_static_init(void)
     __asm__("__GLOBAL__sub_I_Tb710fuBacklightService.cpp");
@@ -53,6 +55,7 @@ uint32_t gLastGoal;
 uint32_t gLastPublished;
 uint32_t gStarted;
 uint32_t gWakeSeq;
+volatile uint64_t gDisplayOnTs;
 unsigned gKeyLogs;
 unsigned gDiagLogs;
 unsigned gSliderLogs;
@@ -185,6 +188,30 @@ public:
             setProperty("tb710fu-wake-seq", number);
             number->release();
         }
+        // SpringBoard's GlobalBacklightIdleTimer computes idle time from this
+        // display-on timestamp. It must stay constant while the display is on
+        // and only advance when the panel actually turns back on (wake).
+        const uint64_t wakeTs = mach_continuous_time();
+        __atomic_store_n(&gDisplayOnTs, wakeTs, __ATOMIC_RELEASE);
+        setProperty("displayOnContinuousTimestamp", (unsigned long long)wakeTs, 64);
+    }
+
+    using IOService::copyProperty;
+    OSObject *copyDisplayTimestamp() const {
+        uint64_t ts = __atomic_load_n(&gDisplayOnTs, __ATOMIC_ACQUIRE);
+        if (!ts) {
+            ts = mach_continuous_time();
+            __atomic_store_n(&gDisplayOnTs, ts, __ATOMIC_RELEASE);
+        }
+        return OSNumber::withNumber((unsigned long long)ts, 64);
+    }
+    OSObject *copyProperty(const char *aKey) const override {
+        if (aKey && !strcmp(aKey, "displayOnContinuousTimestamp")) return copyDisplayTimestamp();
+        return IOService::copyProperty(aKey);
+    }
+    OSObject *copyProperty(const OSSymbol *aKey) const override {
+        if (aKey && !strcmp(aKey->getCStringNoCopy(), "displayOnContinuousTimestamp")) return copyDisplayTimestamp();
+        return IOService::copyProperty(aKey);
     }
 
     IOReturn setProperties(OSObject *properties) override {
@@ -312,6 +339,9 @@ public:
         }
         const bool native = tb710fu_backlight_start_native(&percent);
         publish(current, quantizedNitsForLevel(current));
+        const uint64_t bootTs = mach_continuous_time();
+        __atomic_store_n(&gDisplayOnTs, bootTs, __ATOMIC_RELEASE);
+        setProperty("displayOnContinuousTimestamp", (unsigned long long)bootTs, 64);
         __atomic_store_n(&gService, this, __ATOMIC_RELEASE);
         registerService();
         printf("TB710FU BacklightSvc: published (AppleARMBacklight=%u native=%u level=%u/%u nits=%u..%u)\n",

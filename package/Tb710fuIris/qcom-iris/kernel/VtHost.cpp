@@ -622,7 +622,7 @@ bool mapBuffer(Session *s, uint32_t type, uint32_t index, Mapped &m) {
     m.bytes = static_cast<uint8_t *>(m.buffer->getBytesNoCopy());
     // Drop the dirty lines the VM's zero fill left in the cache before the VPU
     // writes pictures into this buffer behind the CPU's back.
-    if (m.bytes) iris::cacheCleanInvalidate(m.bytes, m.length);
+    if (m.bytes) iris::cacheMaintainDescriptor(m.buffer, 0, m.length, iris::CacheOpCleanInvalidate);
     if (!scatter(m, m.buffer)) { unmapBuffer(s, m); return false; }
     return true;
 }
@@ -922,7 +922,8 @@ bool copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
     }
     // The VPU wrote the picture past this CPU's caches: drop anything the cache
     // still holds of the capture buffer before reading it.
-    iris::cacheInvalidate(from.bytes, from.length);
+    if (from.buffer) iris::cacheMaintainDescriptor(from.buffer, 0, from.length, iris::CacheOpInvalidate);
+    else iris::cacheInvalidate(from.bytes, from.length);
     // Wired and mapped for this frame only: the pool frees a surface it no longer needs, and one the kernel still wired (kept
     // from frame to frame) took the player down when it did.
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(to.base, to.size, kIODirectionInOut, s->client->task);
@@ -944,13 +945,13 @@ bool copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
             disable_preemption();
             copied = iris::copyPictureRange(width, height, src, from.bytes, dst, surface, r, bh);
             if (copied) {
-                iris::cacheMaintainRange(reinterpret_cast<uintptr_t>(surface + yBase + (uint64_t)r * dst.y.stride),
-                                         (uint64_t)bh * dst.y.stride, iris::CacheOpClean);
+                iris::cacheMaintainDescriptor(memory, yBase + (uint64_t)r * dst.y.stride,
+                                              (uint64_t)bh * dst.y.stride, iris::CacheOpClean);
                 const uint32_t chromaFirst = r / 2;
                 const uint32_t chromaRows = (r + bh + 1) / 2 - chromaFirst;
                 if (chromaRows) {
-                    iris::cacheMaintainRange(reinterpret_cast<uintptr_t>(surface + uvBase + (uint64_t)chromaFirst * dst.uv.stride),
-                                             (uint64_t)chromaRows * dst.uv.stride, iris::CacheOpClean);
+                    iris::cacheMaintainDescriptor(memory, uvBase + (uint64_t)chromaFirst * dst.uv.stride,
+                                                  (uint64_t)chromaRows * dst.uv.stride, iris::CacheOpClean);
                 }
             }
             enable_preemption();

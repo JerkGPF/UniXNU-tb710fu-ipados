@@ -210,14 +210,12 @@ kernel_args = [
   "offline-legacy-cpu-present=1",
   "offline-legacy-phase=4",
   "offline-key-events=1",
-  "tb710fu-cpufreq=4",
   "adsp=2",
   "audio=4",
   "battery=1",
   "usb-sdp-ma=500",
   "gpu-power=9",
   "gpu-metal=1",
-  "gpu-dcvs=1",
   "gpu-addon=1",
   "fb-bgra=1",
   "dpu-scanout=2",
@@ -231,6 +229,7 @@ kernel_args = [
   "wifi=5",
   "bt=4",
   "vsync=120",
+  "ca-triple-buffer=1",
   "appsync=1",
 ]
 

@@ -27,7 +27,7 @@ import sys
 import tempfile
 
 TARGET = 'arm64e-apple-ios27.0'
-ADRENO740_COMMIT = 'fabdf173f4de125f4e5d09c961539658694e95f6'
+ADRENO740_COMMIT = '0bd6c5e4528833401bd635224862c3f111587866'
 FORBIDDEN_SYMBOLS = (
     'metal2vulkan',
     'libvulkan_freedreno',
@@ -133,6 +133,12 @@ def build_compile_cmd(record: dict, source: Path, dest: Path, includes: list, ex
             '-Wno-suggest-destructor-override',
         ])
     cmd.extend(extra_flags)
+    # Native __TEXT_EXEC has only ~13 KB of slack before the collection __DATA
+    # boundary. The Adreno740 0bd6c5e scanout/fence code grows ~23 KB at -O2;
+    # building this archive at -Os keeps the linked kernel below the prelink
+    # limit (~20 KB smaller than the previous fabdf173 -O2 archive) without
+    # changing the shared XNU compile flags.
+    cmd.append('-Os')
     return cmd
 
 
@@ -313,7 +319,7 @@ def main() -> None:
     # TB710FU does not include Sheng's GPU-client scheduler.
     gen_publish = make_compile_view(out, adreno / 'NativeAdrenoPublish.cpp', {
         'extern "C" void sheng_sched_note_gpu_client_thread(void) __attribute__((weak_import));\n': '',
-        '        if((method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest) &&\n'
+        '        if(is_submit &&\n'
         '           !status && !connection->kernel_ && !isRenderServer(connection->name_,sizeof(connection->name_)) &&\n'
         '           &sheng_sched_note_gpu_client_thread)\n'
         '            sheng_sched_note_gpu_client_thread();\n': '',
@@ -325,7 +331,7 @@ def main() -> None:
     # still holds its mapping references. Apply that ordering to the R16
     # synchronous path, which retains its per-submit access manifest.
     gen_submit = make_compile_view(out, adreno / 'NativeAdrenoSubmit.cpp', {
-        # UniXNU/Adreno740@fabdf173 only advances fence_issued_ for preemptive
+        # UniXNU/Adreno740@0bd6c5e still only advances fence_issued_ for preemptive
         # submission. In single-ring mode submitFramed owns the sequence.
         # Seed the software prefix from that ring, then keep the upstream
         # active-job scan so imported writes are acquired before retirement.
@@ -338,8 +344,24 @@ def main() -> None:
         '        if(retired)status=retired;else ++stats_.references_retired;\n'
         '    }\n'
         '    if(status)return poison();\n'
-        '    if(acquire_imports && vm->acquireImportedScoped(job.manifest,job.is_ws))return poison();\n':
-        '    if(acquire_imports && vm->acquireImportedScoped(job.manifest,job.is_ws))return poison();\n'
+        '    if(acquire_imports) {\n'
+        '        if(job.scoped_imports) {\n'
+        '            size_t write_count=0;\n'
+        '            for(size_t i=0;i<job.count;++i)if(job.handle_write_import[i])retire_handles_[write_count++]=job.handles[i];\n'
+        '            if(vm->acquireImportedScoped(retire_handles_,write_count))return poison();\n'
+        '        } else {\n'
+        '            if(vm->acquireImportedScoped(job.manifest,job.is_ws))return poison();\n'
+        '        }\n'
+        '    }\n':
+        '    if(acquire_imports) {\n'
+        '        if(job.scoped_imports) {\n'
+        '            size_t write_count=0;\n'
+        '            for(size_t i=0;i<job.count;++i)if(job.handle_write_import[i])retire_handles_[write_count++]=job.handles[i];\n'
+        '            if(vm->acquireImportedScoped(retire_handles_,write_count))return poison();\n'
+        '        } else {\n'
+        '            if(vm->acquireImportedScoped(job.manifest,job.is_ws))return poison();\n'
+        '        }\n'
+        '    }\n'
         '    for(size_t i=0;i<job.count;++i) {\n'
         '        IOReturn retired=vm->retireJobAfterCompletion(job.handles[i]);\n'
         '        if(retired)status=retired;else ++stats_.references_retired;\n'

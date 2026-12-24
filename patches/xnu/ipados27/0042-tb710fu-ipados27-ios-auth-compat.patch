@@ -1,18 +1,13 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6983,24 +6983,103 @@
- 					if (imgp->ip_argspace < new_ptr_size) {
- 						error = E2BIG;
- 						goto bad;
- 					}
- 					imgp->ip_argspace -= new_ptr_size;
+@@ -6988,6 +6988,96 @@
  					imgp->ip_envc++;
  				}
  				item += len + (end ? 1 : 0);
- 			}
- 		}
- 	}
- 
++			}
++		}
++	}
++
 +	/*
 +	 * ios-auth-compat=1 (default): inject the Apple ID / iCloud / APNs compatibility dylib
 +	 * into the platform daemons that need software fallbacks on boards without Apple SEP.
@@ -60,6 +55,17 @@
 +			}
 +			break;
 +		}
++		/* Auto-Lock: inject the backboardd BacklightMode hook (which also installs the
++		 * SpringBoard AWAttentionAwarenessClient idle-timer fix) into SpringBoard. */
++		if (strcmp(base, "SpringBoard") == 0) {
++			static const char kAutoLockInsert[] __attribute__((section("__DATA_CONST,__const"))) =
++			    "DYLD_INSERT_LIBRARIES=/usr/lib/UniXNUBacklightMode.dylib";
++			int enabled = 1;
++			PE_parse_boot_argn("autolock-hook", &enabled, sizeof(enabled));
++			if (enabled != 0) {
++				want_insert = kAutoLockInsert;
++			}
++		}
 +		if (want_insert != NULL) {
 +			const size_t key_len = sizeof("DYLD_INSERT_LIBRARIES=") - 1;
 +			bool has_insert = false;
@@ -88,34 +94,12 @@
 +					imgp->ip_argspace -= new_ptr_size;
 +					imgp->ip_envc++;
 +				}
-+			}
-+		}
-+	}
-+
- 	/* Save space for envv[] NULL terminator */
- 	if (imgp->ip_argspace < new_ptr_size) {
- 		error = E2BIG;
- 		goto bad;
+ 			}
+ 		}
  	}
- 	imgp->ip_argspace -= new_ptr_size;
- 
- 	/* Align the tail of the combined argv+envv area */
- 	while (imgp->ip_strspace % new_ptr_size != 0) {
- 		if (imgp->ip_argspace < 1) {
- 			error = E2BIG;
- 			goto bad;
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -97,24 +97,26 @@
- #include <kern/sched_prim.h>
- #include <kern/task.h>
- 
- #if CONFIG_MACF
- #include <security/mac.h>
- #include <security/mac_policy.h>
- #include <security/mac_framework.h>
- #include <security/mac_internal.h>
- #include <security/mac_mach_internal.h>
+@@ -106,6 +106,8 @@
  #endif
  
  #include <libkern/section_keywords.h>
@@ -124,25 +108,7 @@
  
  /*
   * define MB_DEBUG to display run-time debugging information
-  * #define MB_DEBUG 1
-  */
- 
- #ifdef MB_DEBUG
- #define DPRINTF(x)      printf x
- #else
- #define MB_DEBUG
- #define DPRINTF(x)
- #endif
-@@ -1605,24 +1607,78 @@
- 
- 			if (strcmp(mpc->mpc_name, target) == 0 &&
- 			    mpc->mpc_ops->mpo_policy_syscall != NULL) {
- 				error = mpc->mpc_ops->mpo_policy_syscall(p,
- 				    uap->call, uap->arg);
- 				break;
- 			}
- 		}
- 		mac_policy_list_unbusy();
+@@ -1614,6 +1616,63 @@
  	}
  
  done:
@@ -165,6 +131,9 @@
 +			"com.apple.sbd",
 +			"com.apple.ProtectedCloudKeySyncing",
 +			"com.apple.apsd",
++			"com.apple.springboard",
++			"com.apple.SpringBoard",
++			"SpringBoard",
 +		};
 +		static int ios_amfi_enabled = -1;
 +		struct cs_blob *blob = csproc_get_blob(p);
@@ -203,12 +172,3 @@
  	return error;
  }
  
- int
- mac_mount_label_get(struct mount *mp, user_addr_t mac_p)
- {
- 	return mac_do_get(current_proc(), mac_p,
- 	           ^(char *input, char *output, size_t len) {
- 		return mac_mount_label_externalize(mac_mount_label(mp), input,
- 		output, len);
- 	});
- }

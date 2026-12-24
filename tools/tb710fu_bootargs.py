@@ -48,11 +48,11 @@ REQUIRED_IPADOS_M1_ARGS = (
     "tb710fu-cdc=1",
     "sheng-data-persist=2",
     "data-persist=2",
-    "tb710fu-cpufreq=4",
     "aks=1",
     "aks-sls=3",
     "lite=1",
     "offline-legacy-gop=1",
+    "ca-triple-buffer=1",
 )
 
 FORBIDDEN_ARGS = (
