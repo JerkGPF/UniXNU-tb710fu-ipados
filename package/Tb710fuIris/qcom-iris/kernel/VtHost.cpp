@@ -80,9 +80,11 @@ char vt_host_trace[64][112];
 volatile uint32_t vt_host_trace_count;
 // Adreno samples a bi-planar YCbCr texture as raw (Y, Cb, Cr) in R,G,B; CoreAnimation
 // expects the texture unit to have converted to R'G'B'.  Mode selects how copyFrame
-// compensates: 0 raw NV12 copy, 1 BT.709 gamma RGB, 2 BT.709 linear RGB,
-// 3 BT.601 gamma RGB, 4 BT.601 linear RGB.  Changeable from the CDC "iris" verb.
-int vt_host_ycbcr_mode = 1;
+// compensates: 0 raw NV12 copy (NativeMetal's GPU conversion shader does YCbCr->RGB),
+// 1 BT.709 gamma RGB, 2 BT.709 linear RGB, 3 BT.601 gamma RGB, 4 BT.601 linear RGB
+// (CPU fake-YCbCr fallback).  Override with bootarg vt-ycbcr=<mode> or the CDC "iris"
+// verb; vt-ycbcr=1 also makes NativeMetal leave the surface raw.
+int vt_host_ycbcr_mode = 0;
 // 1 asks VideoToolbox for 32BGRA pool surfaces instead of 420v (new sessions only).
 int vt_host_request_bgra = 0;
 // The fake-YCbCr encoding leaves G/B in the half-resolution chroma plane, which
@@ -3065,6 +3067,22 @@ extern "C" {
 // Whether the board has a media decoder or encoder: the transport publishes Apple's driver only then.
 bool vt_host_available(void) { return decoderDevice() != ~0u || encoderDevice() != ~0u; }
 
+// Output tuning boot args (optional): vt-ycbcr=<0..4> picks the copyFrame YCbCr mode,
+// vt-scale=<0..2> the supersample knob.  Defaults: GPU conversion (mode 0).
+static void vt_host_parse_bootargs(void) {
+    static bool done;
+    if (done) return;
+    done = true;
+    int value = -1;
+    if (PE_parse_boot_argn("vt-ycbcr", &value, sizeof value) && value >= 0 && value <= 4)
+        vt_host_ycbcr_mode = value;
+    value = -1;
+    if (PE_parse_boot_argn("vt-scale", &value, sizeof value) && value >= 0 && value <= 2)
+        vt_host_supersample = value;
+    IOLog("vt: output ycbcr mode=%d request_bgra=%d scale=%d (bootargs)\n",
+          vt_host_ycbcr_mode, vt_host_request_bgra, vt_host_supersample);
+}
+
 bool iris_avd_available(void) {
     int order = 1;
     PE_parse_boot_argn("vt-order", &order, sizeof order);
@@ -3093,6 +3111,7 @@ int iris_avd_report(char *out, size_t cap) {
 }
 
 void *vt_host_client_open(void *transport, bool (*send)(void *, const uint8_t *, uint32_t), task_t task, int pid) {
+    vt_host_parse_bootargs();
     if (!ensureSessionTable()) return nullptr;
     if (!gSgLock) {
         IOLock *lock = IOLockAlloc();

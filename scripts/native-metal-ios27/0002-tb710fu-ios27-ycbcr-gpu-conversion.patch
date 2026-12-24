@@ -1,0 +1,374 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0045615..d058785 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -11109,6 +11109,9 @@ static void nm_v2_register_spi_protocols(void);
+     uint64_t _wsUbwcLastCbKey;
+     NMV2IoSurfaceRoot *_retiredWsLinearRoot;
+     NmV2ResourceInfo _retiredWsLinearRes;
++    // GPU YCbCr->RGBA conversion backing: non-nil on converted 420v/420f IOSurface textures.
++    NMV2Texture *_ycbcrSource;
++    uint32_t _ycbcrFlags; // bit0 full range; bits1..2 matrix (0=BT.601, 1=BT.709, 2=BT.2020)
+ }
+ @property(copy, nullable) NSString *label;
+ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
+@@ -12995,6 +12998,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
+     std::vector<MTLCommandBufferHandler> _completedHandlers;
+     NSMutableArray<NMV2PendingPresent *> *_presentedDrawables;
+     NSMutableArray<NMV2Texture *> *_pendingGpuRotPresentTextures;
++    NSMutableArray<NMV2Texture *> *_ycbcrPendingTextures;
+     NSMutableArray<NMV2PendingEventOp *> *_pendingEventWaits;
+     NSMutableArray<NMV2PendingEventOp *> *_pendingEventSignals;
+     NSMutableArray<NMV2CmdSegment *> *_segments;
+@@ -16936,6 +16940,24 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+                                          slices:(NSRange)sliceRange
+                                         swizzle:(MTLTextureSwizzleChannels)swizzle {
+     NM_CPUPROF_SCOPE(kNmProfNewTexView);
++    if (_ycbcrSource) {
++        const uint16_t reqFmt = nm_v2_map_mtl_pixel_format((uint64_t)pixelFormat);
++        if (reqFmt == NM_FMT_YCBCR_420V || reqFmt == NM_FMT_YCBCR_420F ||
++            reqFmt == NM_FMT_YCBCR_P010 || pixelFormat == _desc.pixelFormat) {
++            id<MTLTexture> v = [self newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                       textureType:textureType
++                                                            levels:levelRange
++                                                            slices:sliceRange
++                                                           swizzle:swizzle];
++            NMV2Texture *vt = v ? nm_v2_as_texture(v) : nil;
++            if (vt) {
++                vt->_desc.pixelFormat = pixelFormat;
++                vt->_ycbcrSource = _ycbcrSource;
++                vt->_ycbcrFlags = _ycbcrFlags;
++                return vt;
++            }
++        }
++    }
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+     if (!dev || !_desc) {
+         nm_v2_oslog_err("newTextureView:%lu -> nil (invalid_parent)", (unsigned long)pixelFormat);
+@@ -21254,6 +21276,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+             sp.border_color = is.border_color;
+             sp.lod_min_clamp = is.lod_min;
+             sp.lod_max_clamp = is.lod_max;
++            sp.chroma_linear = (is.min_filter || is.mag_filter) ? 1u : 0u;
+             NMV2InlineSamplerSlot &outSlot = fn->_inlineSamplers[fn->_inlineSamplerCount];
+             outSlot.slot = is.desc_slot;
+             if (nm_a740_pack_sampler_descriptor(&sp, outSlot.dwords) == NM_EMIT_OK) {
+@@ -25273,6 +25296,179 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
+     return lease;
+ }
+ 
++
++// ---------------------------------------------------------------------------
++// GPU YCbCr -> RGBA conversion for two-plane '420v'/'420f' IOSurface textures.
++// The imported bi-planar texture stays as the source; callers receive an RGBA8
++// backing that a compute pass fills before the sampling command buffer commits.
++// ---------------------------------------------------------------------------
++static thread_local int tNMV2InYCbCrConvert = 0;
++static NSMutableDictionary<NSValue *, NSDictionary *> *gNMV2YCbCrStates = nil;
++static NSRecursiveLock *gNMV2YCbCrStateLock = nil;
++
++typedef struct {
++    uint32_t width;
++    uint32_t height;
++    uint32_t flags;
++    uint32_t reserved;
++} NMV2YCbCrParams;
++
++static BOOL nm_v2_fake_ycbcr_bootarg(void) {
++    static int cached = -1;
++    if (cached < 0) {
++        char args[2048] = {};
++        size_t sz = sizeof(args) - 1;
++        cached = 0;
++        if (sysctlbyname("kern.bootargs", args, &sz, nullptr, 0) == 0) {
++            const char *tok = nm_v2_bootarg_token(args, "vt-ycbcr=");
++            if (tok && tok[9] >= '1' && tok[9] <= '4') cached = 1;
++        }
++    }
++    return cached ? YES : NO;
++}
++
++static const char *kNMV2YCbCrConvertMSL = R"NMYCBCR(
++#include <metal_stdlib>
++using namespace metal;
++
++struct NmYCbCrParams {
++    uint width;
++    uint height;
++    uint flags;
++    uint reserved;
++};
++
++kernel void nm_v2_ycbcr420_to_rgba(texture2d<float, access::sample> src [[texture(0)]],
++                                   texture2d<float, access::write> dst [[texture(1)]],
++                                   constant NmYCbCrParams &p [[buffer(0)]],
++                                   uint2 gid [[thread_position_in_grid]]) {
++    if (gid.x >= p.width || gid.y >= p.height) { return; }
++    constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);
++    float2 uv = (float2(gid) + 0.5f) / float2(float(p.width), float(p.height));
++    float4 t = src.sample(s, uv);
++    float y = t.r;
++    float cb = t.g;
++    float cr = t.b;
++    if ((p.flags & 1u) == 0u) {
++        y = (y * 255.0f - 16.0f) * (1.0f / 219.0f);
++        cb = (cb * 255.0f - 128.0f) * (1.0f / 224.0f);
++        cr = (cr * 255.0f - 128.0f) * (1.0f / 224.0f);
++    } else {
++        cb = cb - 0.5f;
++        cr = cr - 0.5f;
++    }
++    uint m = (p.flags >> 1u) & 3u;
++    float3 rgb;
++    if (m == 1u) {
++        rgb = float3(y + 1.5748f * cr,
++                     y - 0.187324f * cb - 0.468124f * cr,
++                     y + 1.8556f * cb);
++    } else if (m == 2u) {
++        rgb = float3(y + 1.4746f * cr,
++                     y - 0.164553f * cb - 0.571353f * cr,
++                     y + 1.8814f * cb);
++    } else {
++        rgb = float3(y + 1.402f * cr,
++                     y - 0.344136f * cb - 0.714136f * cr,
++                     y + 1.772f * cb);
++    }
++    dst.write(float4(saturate(rgb), 1.0f), gid);
++}
++)NMYCBCR";
++
++static NSDictionary *nm_v2_ycbcr_get_state(id<MTLDevice> dev) {
++    if (!dev) return nil;
++    if (!gNMV2YCbCrStateLock) {
++        static dispatch_once_t once;
++        dispatch_once(&once, ^{
++            gNMV2YCbCrStateLock = [[NSRecursiveLock alloc] init];
++            gNMV2YCbCrStates = [[NSMutableDictionary alloc] init];
++        });
++    }
++    NSValue *key = [NSValue valueWithPointer:(__bridge void *)dev];
++    [gNMV2YCbCrStateLock lock];
++    NSDictionary *state = gNMV2YCbCrStates[key];
++    if (state) {
++        [gNMV2YCbCrStateLock unlock];
++        return state;
++    }
++    NSError *err = nil;
++    NSString *msl = [NSString stringWithUTF8String:kNMV2YCbCrConvertMSL];
++    id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
++    if (!lib) {
++        nm_v2_oslog_err("nm_v2 ycbcr: newLibraryWithSource failed: %s",
++                        err ? (err.localizedDescription.UTF8String ?: "unknown") : "nil");
++        [gNMV2YCbCrStateLock unlock];
++        return nil;
++    }
++    id<MTLFunction> fn = [lib newFunctionWithName:@"nm_v2_ycbcr420_to_rgba"];
++    if (!fn) {
++        nm_v2_oslog_err("nm_v2 ycbcr: function not found");
++        [gNMV2YCbCrStateLock unlock];
++        return nil;
++    }
++    err = nil;
++    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
++    id<MTLCommandQueue> queue = pso ? [dev newCommandQueueWithMaxCommandBufferCount:8] : nil;
++    if (!pso || !queue) {
++        nm_v2_oslog_err("nm_v2 ycbcr: pipeline init failed: %s",
++                        err ? (err.localizedDescription.UTF8String ?: "unknown") : "nil");
++        [gNMV2YCbCrStateLock unlock];
++        return nil;
++    }
++    state = @{ @"queue" : queue, @"pipeline" : pso, @"library" : lib, @"function" : fn };
++    gNMV2YCbCrStates[key] = state;
++    [gNMV2YCbCrStateLock unlock];
++    return state;
++}
++
++static void nm_v2_ycbcr_note_texture(NMV2CommandBuffer *cb, NMV2Texture *tex) {
++    if (!cb || !tex || !tex->_ycbcrSource || tNMV2InYCbCrConvert != 0) return;
++    if (!cb->_ycbcrPendingTextures) {
++        cb->_ycbcrPendingTextures = [[NSMutableArray alloc] init];
++    }
++    for (NMV2Texture *e in cb->_ycbcrPendingTextures) {
++        if (e == tex) return;
++    }
++    [cb->_ycbcrPendingTextures addObject:tex];
++}
++
++static NMV2Texture *nm_v2_make_ycbcr_backing(id<MTLDevice> dev, NMV2Texture *src,
++                                             MTLTextureDescriptor *origDesc, uint32_t fourcc) {
++    if (!dev || !src || !origDesc) return src;
++    if (nm_v2_fake_ycbcr_bootarg()) return src;
++    if (origDesc.textureType != MTLTextureType2D || origDesc.sampleCount > 1 ||
++        origDesc.mipmapLevelCount > 1 || origDesc.width == 0 || origDesc.height == 0 ||
++        origDesc.width > 8192 || origDesc.height > 8192) {
++        return src;
++    }
++    MTLTextureDescriptor *bd = [[MTLTextureDescriptor alloc] init];
++    bd.textureType = MTLTextureType2D;
++    bd.pixelFormat = MTLPixelFormatRGBA8Unorm;
++    bd.width = origDesc.width;
++    bd.height = origDesc.height;
++    bd.depth = 1;
++    bd.mipmapLevelCount = 1;
++    bd.sampleCount = 1;
++    bd.arrayLength = 1;
++    bd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++    bd.storageMode = MTLStorageModeShared;
++    bd.swizzle = origDesc.swizzle;
++    id<MTLTexture> created = [dev newTextureWithDescriptor:bd];
++    NMV2Texture *backing = created ? nm_v2_as_texture(created) : nil;
++    if (!backing) {
++        nm_v2_oslog_err("nm_v2 ycbcr: backing alloc failed %lux%lu",
++                        (unsigned long)origDesc.width, (unsigned long)origDesc.height);
++        return src;
++    }
++    // Report the original pixel format to callers; the GPU binds the RGBA8 backing.
++    backing->_desc.pixelFormat = origDesc.pixelFormat;
++    backing->_nmPixelFormat = NM_FMT_RGBA8_UNORM;
++    backing->_ycbcrSource = src;
++    backing->_ycbcrFlags = ((fourcc == 0x34323066u) ? 1u : 0u) | (1u << 1);
++    return backing;
++}
++
+ @implementation NMV2CommandBuffer
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
+ - (id<MTLDevice>)device { return _device; }
+@@ -28660,8 +28856,54 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     }
+     [_waitCond unlock];
+ }
++- (void)_runPendingYCbCrConversions {
++    NSArray<NMV2Texture *> *pending = nil;
++    NMV2_LOCK(self) {
++        if (_ycbcrPendingTextures.count == 0) return;
++        pending = [_ycbcrPendingTextures copy];
++        _ycbcrPendingTextures = nil;
++    }
++    if (pending.count == 0 || tNMV2InYCbCrConvert != 0) return;
++    id<MTLDevice> dev = _device;
++    NSDictionary *state = nm_v2_ycbcr_get_state(dev);
++    if (!state) return;
++    tNMV2InYCbCrConvert += 1;
++    @autoreleasepool {
++        id<MTLCommandQueue> queue = state[@"queue"];
++        id<MTLComputePipelineState> pso = state[@"pipeline"];
++        id<MTLCommandBuffer> ccb = [queue commandBuffer];
++        id<MTLComputeCommandEncoder> enc = ccb ? [ccb computeCommandEncoder] : nil;
++        if (!enc) {
++            nm_v2_oslog_err("nm_v2 ycbcr: command buffer unavailable");
++        } else {
++            [enc setComputePipelineState:pso];
++            for (NMV2Texture *tex in pending) {
++                NMV2Texture *src = tex->_ycbcrSource;
++                if (!src) continue;
++                const uint32_t w = (uint32_t)src->_desc.width;
++                const uint32_t h = (uint32_t)src->_desc.height;
++                if (!w || !h || w > 8192u || h > 8192u) continue;
++                [enc setTexture:src atIndex:0];
++                [enc setTexture:tex atIndex:1];
++                NMV2YCbCrParams params = { w, h, tex->_ycbcrFlags, 0u };
++                [enc setBytes:&params length:sizeof(params) atIndex:0];
++                [enc dispatchThreads:MTLSizeMake(w, h, 1)
++            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
++            }
++            [enc endEncoding];
++            [ccb commit];
++            [ccb waitUntilCompleted];
++            if ([ccb status] == MTLCommandBufferStatusError) {
++                nm_v2_oslog_err("nm_v2 ycbcr: conversion failed: %s",
++                                ccb.error.localizedDescription.UTF8String ?: "unknown");
++            }
++        }
++    }
++    tNMV2InYCbCrConvert -= 1;
++}
+ - (void)commit {
+     [self _waitForActiveEncodersBeforeCommit];
++    [self _runPendingYCbCrConversions];
+     if (_queue) {
+         static dispatch_once_t inlineCommitOnce;
+         static BOOL inlineCommitEnabled = YES;
+@@ -28817,6 +29059,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+ }
+ - (BOOL)commitAndWaitUntilSubmitted {
+     [self _waitForActiveEncodersBeforeCommit];
++    [self _runPendingYCbCrConversions];
+     static const BOOL sWsSyncCaw = []() -> BOOL {
+         const char *e1 = getenv("NM_V2_WS_SYNC_CAW");
+         const char *e2 = getenv("NM_V2_WS_INLINE_COMMIT");
+@@ -28961,6 +29204,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+ }
+ - (void)waitUntilScheduled {
+     NM_CPUPROF_SCOPE(kNmProfWaitSched);
++    if ([self status] < MTLCommandBufferStatusCommitted) [self _runPendingYCbCrConversions];
+     if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0) &&
+         pthread_equal(pthread_self(), gNmCpuProf.mainTid)) {
+         void *bt[8] = {};
+@@ -28998,6 +29242,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+ }
+ - (void)waitUntilCompleted {
+     NM_CPUPROF_SCOPE(kNmProfWaitComp);
++    if ([self status] < MTLCommandBufferStatusCommitted) [self _runPendingYCbCrConversions];
+     if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0) &&
+         pthread_equal(pthread_self(), gNmCpuProf.mainTid)) {
+         void *bt[8] = {};
+@@ -31358,6 +31603,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+     }
+     NMV2Texture *s = (NMV2Texture *)sourceTexture;
+     NMV2Texture *d = (NMV2Texture *)destinationTexture;
++    nm_v2_ycbcr_note_texture(_cmdBuf, s);
+     if (__builtin_expect(d->_wsUbwcCandidate && destinationLevel == 0u && destinationSlice == 0u, 0)) {
+         NMV2Texture *baseTex = d;
+         while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
+@@ -33044,6 +33290,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+     }
+     NMV2Texture *s = (NMV2Texture *)sourceTexture;
+     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
++    nm_v2_ycbcr_note_texture(_cmdBuf, s);
+     if (d->_isGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
+@@ -34189,6 +34436,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    nm_v2_ycbcr_note_texture(_cmdBuf, t);
+     if (__builtin_expect(t->_wsUbwcCandidate && !t->_gpuReadOnly, 0)) {
+         NMV2Texture *baseTex = t;
+         while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
+@@ -36707,6 +36955,7 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    nm_v2_ycbcr_note_texture(_cmdBuf, t);
+     if (_slots->vertexTextures[index] == t) return;
+     _slots->vertexTextures[index] = t;
+     if (index < 64u) { _vsTexMaskLo |= (1ULL << index); _vsDirtyTexMaskLo |= (1ULL << index); }
+@@ -36889,6 +37138,7 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    nm_v2_ycbcr_note_texture(_cmdBuf, t);
+     if (_slots->fragmentTextures[index] == t) return;
+     _slots->fragmentTextures[index] = t;
+     if (index < 64u) { _fsTexMaskLo |= (1ULL << index); _fsDirtyTexMaskLo |= (1ULL << index); }
+@@ -42900,6 +43150,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+                 tex->_nonNativeScanout = (!nativeSize && !nm_v2_is_window_server_proc());
+             }
+             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            if (bindBiPlanarYCbCr && (surfFourCC == 0x34323076u || surfFourCC == 0x34323066u)) {
++                tex = nm_v2_make_ycbcr_backing((id<MTLDevice>)self, tex, desc, (uint32_t)surfFourCC);
++            }
+             return tex;
+         }
+     }
+@@ -43225,6 +43478,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     tex->_xr10FP16 = xr10Panel;
+     tex->_gpuReadOnly = activeGpuRo;
+     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++    if (bindBiPlanarYCbCr && (surfFourCC == 0x34323076u || surfFourCC == 0x34323066u)) {
++        tex = nm_v2_make_ycbcr_backing((id<MTLDevice>)self, tex, desc, (uint32_t)surfFourCC);
++    }
+     return tex;
+ }
+ 
