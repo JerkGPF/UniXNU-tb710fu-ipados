@@ -174,6 +174,16 @@ volatile uint32_t native_legacy_frame_count;
 volatile uint32_t native_legacy_panel_blanked;
 extern "C" bool tb710fu_backlight_power(bool on) __attribute__((weak_import));
 extern "C" bool tb710fu_backlight_is_off(void) __attribute__((weak_import));
+// The original display family's state request is the only authority for panel
+// power (NativeLegacyDisplay::applyStateRequest). Switch the SY7758 backlight
+// immediately with powerstate 0/1 instead of inferring sleep from blank swaps.
+static int gNativeLegacyPowerState = -1;
+extern "C" void native_legacy_power_transition(bool on) {
+    const int next = on ? 1 : 0;
+    if (__atomic_exchange_n(&gNativeLegacyPowerState, next, __ATOMIC_ACQ_REL) == next) return;
+    printf("TB710FU GopDisplay: pm transition -> %s\n", on ? "ON" : "OFF");
+    if (&tb710fu_backlight_power) (void)tb710fu_backlight_power(on);
+}
 /* Scanout copy pacing (ported from GopDisplaySupport.cpp c05c6e6): the CPU copy writes the same
  * single GOP buffer the DPU fetches from. Starting it at an arbitrary point in the scan shows a
  * partly written surface (flat-green tiles / torn band); wait for the INTF frame boundary first.
