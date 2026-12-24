@@ -32,17 +32,22 @@ static const char policy_watchdogd[] =
 static const char policy_tail[] = "</dict></plist>\n";
 /* lite=1 (ported from UniXNU-sheng BootWatchdogPolicy.c, their proven iPadOS 27 policy):
  * jobs that only reach for network/iCloud/photo analysis, crash-loop or burn CPU with
- * nothing to do on this tablet. Disabling them cuts the fairplayd.A2/fskitd/seputil
- * respawn loop, coreduetd's >50% core and PerfPowerServices' power-database burn, which
- * frees CPU during boot (faster Apple logo -> SpringBoard), cuts locked power and lets
- * powerd reach idle sleep. com.apple.cameracaptured stays in the boot-arg disable-jobs. */
+ * nothing to do on this tablet. Disabling them cuts fskitd's respawn loop, coreduetd's
+ * >50% core and PerfPowerServices' power-database burn, which frees CPU during boot
+ * (faster Apple logo -> SpringBoard), cuts locked power and lets powerd reach idle sleep.
+ * com.apple.cameracaptured stays in the boot-arg disable-jobs.
+ * fairplayd.A2 is kept enabled: App Store and Weather look up com.apple.fairplayd /
+ * com.apple.fairplayd.versioned (FairPlay), and with it disabled App Store cannot log in.
+ * servicesintelligenced is disabled: it crash-loops every 10 s because its stdout path
+ * (/tmp/servicesintelligenced.log) is on the read-only root. */
 static const char lite_jobs[] =
     "com.apple.locationd,com.apple.CommCenter,"
     "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
     "com.apple.findmy.findmybeaconingd,com.apple.financed,com.apple.softwareupdateservicesd,"
     "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.eyereliefd,"
     "com.apple.passd,"
-    "com.apple.fairplayd.A2,com.apple.filesystems.fskitd,com.apple.mobile.obliteration,com.apple.coreduetd,"
+    "com.apple.filesystems.fskitd,com.apple.mobile.obliteration,com.apple.coreduetd,"
+    "com.apple.servicesintelligenced,"
     "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
     "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
     "com.apple.aonsensed,com.apple.prngseedd,com.apple.ReportMemoryException";

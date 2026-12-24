@@ -331,7 +331,7 @@ void on_scan_done() {
   __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; gBeaconScanCursor = 0;
   post_event(kEvScanDone, nullptr, 0);
   nw_wifi_status st; nw_wifi_status_get(&st);
-  if (gPower && st.state < NW_STA_AUTH && gDriverAvailableScans < 3) {
+  if (gPower && st.state < NW_STA_AUTH && gDriverAvailableScans < 64) {
     ++gDriverAvailableScans;
     post_driver_available(true);
   }
@@ -1314,7 +1314,11 @@ void trafficLog(void *, wait_result_t) {
 #if SHENG_WIFI_ETHERNET
     if (!gIf) { gIf = sheng_ethernet_ifnet(); if (!gIf) continue; post_if_attached(); }
 #endif
-    if (gIf && gPower && st.state < NW_STA_AUTH && (second == 1 || second == 3 || second == 6)) {
+    // airportd/wifid can start after the first seconds of boot; if it misses the driver-available
+    // event it keeps isDriverAvailable = 0 and CoreWiFi AUTO-JOIN aborts with DriverUnavailable
+    // (known networks then never join on their own). Repeat it while unassociated until the
+    // daemon is listening and a join begins; once associated this stops.
+    if (gIf && gPower && st.state < NW_STA_AUTH && (second <= 30 || (second % 5) == 0)) {
       post_driver_available(true);
     }
     if (diagnostics && second % 60 == 0) {
