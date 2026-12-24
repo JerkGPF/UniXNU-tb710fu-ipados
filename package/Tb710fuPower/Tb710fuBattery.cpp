@@ -56,9 +56,11 @@ extern "C" {volatile int32_t native_battery_stats[16];}
 // (uA, discharge positive), [7] valid field bits, [8] the field the last timeout skipped (-1 none), [9] charge
 // control limit (uA)
 extern "C" {volatile int32_t native_battery_raw[10];}
+extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 
 namespace {
-constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 560;
+constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kRefreshChgMs = 10000, kRefreshChgLowSocMs = 8000,
+                   kRefreshChgOffMs = 20000, kSlowEvery = 10, kRing = 16, kMessage = 560;
 constexpr char kChannel[] = "PMIC_RTR_ADSP_APPS";
 static_assert(kMessage >= QCOM_UCSI_MAX_MESSAGE, "GLINK intents must hold UCSI 2.x");
 
@@ -132,6 +134,8 @@ class Tb710fuBattery : public IOPMPowerSource {
     volatile uint32_t channelUp = 0, channelChanged = 0, channelLost = 0;
     bool wasUp = false, published = false, serialPublished = false;
     uint32_t refreshes = 0;
+    int lastExternal = -1;
+    int lastPercentLogged = -1;
     Tb710fuBattmgr bm;
     QcomUcsi ucsi = {};
     QcomAltmode altmode = {};
@@ -276,6 +280,16 @@ class Tb710fuBattery : public IOPMPowerSource {
         __atomic_store_n(&native_power_real_type,
                          ((bm.valid >> BmRealType) & 1) ? bm.value[BmRealType] : -1, __ATOMIC_RELAXED);
     }
+    uint32_t refreshIntervalMs() {
+        if (lastExternal != 1) return kRefreshMs;
+        const bool panelOff = (&native_legacy_panel_off &&
+                               __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
+        if (panelOff) return kRefreshChgOffMs;
+        Tb710fuBatterySnapshot s = {};
+        tb710fu_battmgr_snapshot(&bm, &s);
+        if (s.charge_known && s.percent < 15) return kRefreshChgLowSocMs;
+        return kRefreshChgMs;
+    }
     void publish() {
         Tb710fuBatterySnapshot s = {};
         tb710fu_battmgr_snapshot(&bm, &s);
@@ -304,6 +318,18 @@ class Tb710fuBattery : public IOPMPowerSource {
             IOSimpleLockUnlock(lock);
         }
         setBatteryInstalled(s.present);
+        if (s.external_known) {
+            const int nowExternal = s.external ? 1 : 0;
+            if (nowExternal != lastExternal) {
+                lastExternal = nowExternal;
+                if (refresh) refresh->setTimeoutMS(refreshIntervalMs());
+            }
+        }
+        if (s.charge_known && s.percent != lastPercentLogged) {
+            printf("TB710FU battery: percent %d%% (was %d%%) %d mV %d mA charging=%d\n",
+                   s.percent, lastPercentLogged, s.voltage_mv, s.current_ma, s.charging);
+            lastPercentLogged = s.percent;
+        }
         if (s.external_known) {
             setExternalConnected(s.external);
             setExternalChargeCapable(s.external);
@@ -476,7 +502,7 @@ class Tb710fuBattery : public IOPMPowerSource {
                     memset(&self->altmode, 0, sizeof(self->altmode));
                     (void)tb710fu_power_link_send(self->link, amReq, altmode_enable_request(amReq));
                 }
-                self->refresh->setTimeoutMS(kRefreshMs);
+                self->refresh->setTimeoutMS(self->refreshIntervalMs());
                 printf("TB710FU battery: channel up\n");
             }
             if (!up && before) {
@@ -541,7 +567,7 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (!self || !self->wasUp) return;
         tb710fu_battmgr_refresh(&self->bm, ++self->refreshes % kSlowEvery == 0);
         self->handle(BmAnswer);
-        sender->setTimeoutMS(kRefreshMs);
+        sender->setTimeoutMS(self->refreshIntervalMs());
     }
 
 public:

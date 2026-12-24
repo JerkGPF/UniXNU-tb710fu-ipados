@@ -312,33 +312,11 @@ volatile uint32_t native_legacy_frame_kind[NATIVE_LEGACY_FRAMES];
 volatile uint32_t native_legacy_frame_time[NATIVE_LEGACY_FRAMES];
 volatile uint64_t native_legacy_frame_stats[NATIVE_LEGACY_FRAMES][5];
 static uint64_t frameEpoch;
-// Boot emits a few lone blank swaps while SpringBoard/backboardd start; powering the
-// panel off on each of them made the screen flash off/on four times before settling.
-// Delay the blank->off edge; a normal frame within the window cancels it, while a real
-// sleep keeps producing blank frames and reaches off after the debounce.
-static thread_call_t gPanelOffTimer;
-static void panelOffTimerFired(thread_call_param_t, thread_call_param_t) {
-    if (__atomic_load_n(&native_legacy_panel_blanked, __ATOMIC_ACQUIRE) && tb710fu_backlight_power)
-        (void)tb710fu_backlight_power(false);
-}
-static void schedulePanelOff(void) {
-    if (!gPanelOffTimer) gPanelOffTimer = thread_call_allocate(panelOffTimerFired, nullptr);
-    if (!gPanelOffTimer) {
-        if (tb710fu_backlight_power) (void)tb710fu_backlight_power(false);
-        return;
-    }
-    uint64_t at = 0;
-    clock_interval_to_deadline(600, kMillisecondScale, &at);
-    thread_call_enter_delayed(gPanelOffTimer, at);
-}
+// Backlight power follows the OS display power state request (NativeLegacyDisplay's
+// applyStateRequest -> native_legacy_power_transition). Compositor blank swaps happen
+// transiently during early boot and UI transitions and must not switch the panel off.
 void native_legacy_frame_observed(unsigned kind,uint64_t count,uint64_t minx,uint64_t miny,uint64_t maxx,uint64_t maxy) {
-    const uint32_t wasBlanked = __atomic_exchange_n(&native_legacy_panel_blanked, kind ? 1u : 0u, __ATOMIC_ACQ_REL);
-    /* iPadOS blanks the panel through the compositor (a blank swap) when it sleeps the display. Extinguish the
-     * SY7758 backlight with it, otherwise the screen stays lit black and the power key sees an inconsistent
-     * "asleep" state. A normal frame after a blank (iOS-initiated wake) lights it again in copy_timing_observed. */
-    if (kind && !wasBlanked && tb710fu_backlight_power) {
-        schedulePanelOff();
-    }
+    (void)__atomic_exchange_n(&native_legacy_panel_blanked, kind ? 1u : 0u, __ATOMIC_ACQ_REL);
     uint32_t n=native_legacy_frame_count;
     uint64_t now,frequency;
     __asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(now));__asm__ volatile("mrs %0, cntfrq_el0":"=r"(frequency));
@@ -458,10 +436,9 @@ volatile uint64_t native_legacy_copy_n,native_legacy_copy_last,native_legacy_cop
 /* A frame reached the panel: after a compositor blank the backlight comes back on. Called from the CPU copy's
  * timing hook and from the DPU direct-scanout path (dpu-scanout=2), which never copies. */
 extern "C" void native_legacy_panel_frame_observed(void) {
-    const uint32_t wasBlanked = __atomic_exchange_n(&native_legacy_panel_blanked, 0u, __ATOMIC_ACQ_REL);
-    if ((wasBlanked || (tb710fu_backlight_is_off && tb710fu_backlight_is_off())) && tb710fu_backlight_power) {
-        (void)tb710fu_backlight_power(true);
-    }
+    // Only track the blank state here. Backlight on/off is owned by the explicit
+    // display power request (applyStateRequest -> native_legacy_power_transition).
+    (void)__atomic_exchange_n(&native_legacy_panel_blanked, 0u, __ATOMIC_ACQ_REL);
 }
 void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
     native_legacy_panel_frame_observed();

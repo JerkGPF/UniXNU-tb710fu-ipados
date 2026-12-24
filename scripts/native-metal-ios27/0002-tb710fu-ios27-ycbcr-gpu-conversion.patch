@@ -1,19 +1,18 @@
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 0045615..6f3a2e7 100644
+index 0045615..ebdfab2 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -11109,6 +11109,10 @@ static void nm_v2_register_spi_protocols(void);
+@@ -11109,6 +11109,9 @@ static void nm_v2_register_spi_protocols(void);
      uint64_t _wsUbwcLastCbKey;
      NMV2IoSurfaceRoot *_retiredWsLinearRoot;
      NmV2ResourceInfo _retiredWsLinearRes;
-+    // CPU YCbCr->RGBA conversion (420v/420f IOSurface textures): backing + scratch + flags.
-+    NMV2Texture *_ycbcrBacking;
-+    NSMutableData *_ycbcrScratch;
-+    uint32_t _ycbcrBkFlags;
++    // GPU YCbCr->RGBA conversion: RGBA8 backing filled by a precompiled compute shader.
++    NMV2Texture *_ycbcrGpuBacking;
++    uint32_t _ycbcrGpuFlags;
  }
  @property(copy, nullable) NSString *label;
  - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
-@@ -12995,6 +12999,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
+@@ -12995,6 +12998,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
      std::vector<MTLCommandBufferHandler> _completedHandlers;
      NSMutableArray<NMV2PendingPresent *> *_presentedDrawables;
      NSMutableArray<NMV2Texture *> *_pendingGpuRotPresentTextures;
@@ -21,18 +20,43 @@ index 0045615..6f3a2e7 100644
      NSMutableArray<NMV2PendingEventOp *> *_pendingEventWaits;
      NSMutableArray<NMV2PendingEventOp *> *_pendingEventSignals;
      NSMutableArray<NMV2CmdSegment *> *_segments;
-@@ -25273,6 +25278,224 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
+@@ -21254,6 +21258,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+             sp.border_color = is.border_color;
+             sp.lod_min_clamp = is.lod_min;
+             sp.lod_max_clamp = is.lod_max;
++            sp.chroma_linear = (is.min_filter || is.mag_filter) ? 1u : 0u;
+             NMV2InlineSamplerSlot &outSlot = fn->_inlineSamplers[fn->_inlineSamplerCount];
+             outSlot.slot = is.desc_slot;
+             if (nm_a740_pack_sampler_descriptor(&sp, outSlot.dwords) == NM_EMIT_OK) {
+@@ -25273,6 +25278,197 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
      return lease;
  }
  
 +// ---------------------------------------------------------------------------
-+// CPU YCbCr -> RGBA conversion for two-plane '420v'/'420f' IOSurface textures.
-+// The raw bi-planar texture stays untouched for CoreAnimation/VideoToolbox; when
-+// it is bound for sampling, a cached RGBA8 backing is refreshed from the IOSurface
-+// and substituted in the encoder slot. No shader compilation, GPU compute queue or
-+// texture wrapping is involved, so the A750 display path is unchanged.
++// GPU YCbCr -> RGBA conversion for two-plane '420v'/'420f'/'x420'/'xf20' IOSurfaces.
++// The raw bi-planar texture is left untouched; when it is bound for sampling, a
++// cached RGBA8 backing is filled by a precompiled Metal compute shader (no runtime
++// MTLCompiler) on NativeMetal's internal upload queue before the draw is encoded.
++// 10-bit x420/xf20 (P010) gets BT.2020 range expansion and BT.2020->BT.709 gamut
++// conversion; 8-bit 420v/420f gets BT.709 video/full-range conversion.
 +// ---------------------------------------------------------------------------
-+static NSRecursiveLock *gNMV2YCbCrLock = nil;
++#if __has_include("ycbcr_convert_blob.h")
++#include "ycbcr_convert_blob.h"
++#else
++static const unsigned char kNMV2YCbCrMetalLib[] = {0};
++static const unsigned long kNMV2YCbCrMetalLibLen = 0;
++#endif
++
++static thread_local int tNMV2InYCbCrGpu = 0;
++static NSMutableDictionary<NSValue *, NSDictionary *> *gNMV2YCbCrGpuStates = nil;
++static NSRecursiveLock *gNMV2YCbCrGpuLock = nil;
++
++typedef struct {
++    uint32_t width;
++    uint32_t height;
++    uint32_t flags; // bit0 full range, bit1 10-bit P010, bit2 BT.2020 matrix
++    uint32_t reserved;
++} NMV2YCbCrGpuParams;
 +
 +static BOOL nm_v2_fake_ycbcr_bootarg(void) {
 +    static int cached = -1;
@@ -48,128 +72,84 @@ index 0045615..6f3a2e7 100644
 +    return cached ? YES : NO;
 +}
 +
-+static inline uint8x8_t nm_v2_ycbcr_f32pair_to_u8(float32x4_t lo, float32x4_t hi) {
-+    const float32x4_t zero = vdupq_n_f32(0.0f);
-+    const float32x4_t maxv = vdupq_n_f32(255.0f);
-+    lo = vmaxq_f32(zero, vminq_f32(lo, maxv));
-+    hi = vmaxq_f32(zero, vminq_f32(hi, maxv));
-+    uint32x4_t ilo = vreinterpretq_u32_s32(vcvtnq_s32_f32(lo));
-+    uint32x4_t ihi = vreinterpretq_u32_s32(vcvtnq_s32_f32(hi));
-+    uint16x4_t u16lo = vmovn_u32(ilo);
-+    uint16x4_t u16hi = vmovn_u32(ihi);
-+    return vmovn_u16(vcombine_u16(u16lo, u16hi));
-+}
-+
-+static void nm_v2_ycbcr_row_to_rgba(const uint8_t *yrow, const uint8_t *uvrow, uint8_t *out,
-+                                    uint32_t width, int fullRange) {
-+    const float yScale = fullRange ? 1.0f : (255.0f / 219.0f);
-+    const float cScale = fullRange ? 1.0f : (255.0f / 224.0f);
-+    const float yOff = fullRange ? 0.0f : 16.0f;
-+    const float32x4_t vYOff = vdupq_n_f32(yOff);
-+    const float32x4_t vCOff = vdupq_n_f32(128.0f);
-+    const float32x4_t vYScale = vdupq_n_f32(yScale);
-+    const float32x4_t vCScale = vdupq_n_f32(cScale);
-+    uint32_t x = 0;
-+    for (; x + 8u <= width; x += 8u) {
-+        uint8x8_t y8 = vld1_u8(yrow + x);
-+        uint8x8x2_t uvd = vld2_u8(uvrow + (x >> 1));
-+        uint8x8_t cb8 = vzip1_u8(uvd.val[0], uvd.val[0]);
-+        uint8x8_t cr8 = vzip1_u8(uvd.val[1], uvd.val[1]);
-+        uint16x8_t y16 = vmovl_u8(y8);
-+        uint16x8_t cb16 = vmovl_u8(cb8);
-+        uint16x8_t cr16 = vmovl_u8(cr8);
-+        float32x4_t yl = vcvtq_f32_u32(vmovl_u16(vget_low_u16(y16)));
-+        float32x4_t yh = vcvtq_f32_u32(vmovl_u16(vget_high_u16(y16)));
-+        float32x4_t cbl = vcvtq_f32_u32(vmovl_u16(vget_low_u16(cb16)));
-+        float32x4_t cbh = vcvtq_f32_u32(vmovl_u16(vget_high_u16(cb16)));
-+        float32x4_t crl = vcvtq_f32_u32(vmovl_u16(vget_low_u16(cr16)));
-+        float32x4_t crh = vcvtq_f32_u32(vmovl_u16(vget_high_u16(cr16)));
-+        if (fullRange) {
-+            cbl = vsubq_f32(cbl, vCOff); cbh = vsubq_f32(cbh, vCOff);
-+            crl = vsubq_f32(crl, vCOff); crh = vsubq_f32(crh, vCOff);
-+        } else {
-+            yl = vmulq_f32(vsubq_f32(yl, vYOff), vYScale);
-+            yh = vmulq_f32(vsubq_f32(yh, vYOff), vYScale);
-+            cbl = vmulq_f32(vsubq_f32(cbl, vCOff), vCScale);
-+            cbh = vmulq_f32(vsubq_f32(cbh, vCOff), vCScale);
-+            crl = vmulq_f32(vsubq_f32(crl, vCOff), vCScale);
-+            crh = vmulq_f32(vsubq_f32(crh, vCOff), vCScale);
-+        }
-+        float32x4_t rl = vmlaq_n_f32(yl, crl, 1.5748f);
-+        float32x4_t rh = vmlaq_n_f32(yh, crh, 1.5748f);
-+        float32x4_t gl = vmlsq_n_f32(vmlsq_n_f32(yl, cbl, 0.187324f), crl, 0.468124f);
-+        float32x4_t gh = vmlsq_n_f32(vmlsq_n_f32(yh, cbh, 0.187324f), crh, 0.468124f);
-+        float32x4_t bl = vmlaq_n_f32(yl, cbl, 1.8556f);
-+        float32x4_t bh = vmlaq_n_f32(yh, cbh, 1.8556f);
-+        uint8x8x4_t rgba;
-+        rgba.val[0] = nm_v2_ycbcr_f32pair_to_u8(rl, rh);
-+        rgba.val[1] = nm_v2_ycbcr_f32pair_to_u8(gl, gh);
-+        rgba.val[2] = nm_v2_ycbcr_f32pair_to_u8(bl, bh);
-+        rgba.val[3] = vdup_n_u8(255);
-+        vst4_u8(out + (size_t)x * 4u, rgba);
-+    }
-+    for (; x < width; ++x) {
-+        float yv = (float)yrow[x];
-+        float cb = (float)uvrow[(x & ~1u)] - 128.0f;
-+        float cr = (float)uvrow[(x & ~1u) + 1u] - 128.0f;
-+        if (!fullRange) {
-+            yv = (yv - 16.0f) * (255.0f / 219.0f);
-+            cb *= (255.0f / 224.0f);
-+            cr *= (255.0f / 224.0f);
-+        }
-+        float rf = yv + 1.5748f * cr;
-+        float gf = yv - 0.187324f * cb - 0.468124f * cr;
-+        float bf = yv + 1.8556f * cb;
-+        rf = rf < 0.0f ? 0.0f : (rf > 255.0f ? 255.0f : rf);
-+        gf = gf < 0.0f ? 0.0f : (gf > 255.0f ? 255.0f : gf);
-+        bf = bf < 0.0f ? 0.0f : (bf > 255.0f ? 255.0f : bf);
-+        uint8_t *o = out + (size_t)x * 4u;
-+        o[0] = (uint8_t)(rf + 0.5f);
-+        o[1] = (uint8_t)(gf + 0.5f);
-+        o[2] = (uint8_t)(bf + 0.5f);
-+        o[3] = 255;
-+    }
-+}
-+
-+static void nm_v2_ycbcr_convert_planes(const uint8_t *yBase, size_t yBpr, const uint8_t *uvBase,
-+                                       size_t uvBpr, uint8_t *dst, uint32_t w, uint32_t h, int fullRange) {
-+    if (h >= 512u) {
-+        const uint32_t chunks = (h >= 1024u) ? 4u : 2u;
-+        dispatch_apply(chunks, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^(size_t ci) {
-+            uint32_t r0 = (uint32_t)(((uint64_t)h * ci) / chunks);
-+            uint32_t r1 = (uint32_t)(((uint64_t)h * (ci + 1u)) / chunks);
-+            for (uint32_t r = r0; r < r1; ++r) {
-+                nm_v2_ycbcr_row_to_rgba(yBase + (size_t)r * yBpr,
-+                                        uvBase + (size_t)(r >> 1) * uvBpr,
-+                                        dst + (size_t)r * w * 4u, w, fullRange);
-+            }
++static NSDictionary *nm_v2_ycbcr_gpu_get_state(id<MTLDevice> dev) {
++    if (!dev) return nil;
++    if (!gNMV2YCbCrGpuLock) {
++        static dispatch_once_t once;
++        dispatch_once(&once, ^{
++            gNMV2YCbCrGpuLock = [[NSRecursiveLock alloc] init];
++            gNMV2YCbCrGpuStates = [[NSMutableDictionary alloc] init];
 +        });
-+    } else {
-+        for (uint32_t r = 0; r < h; ++r) {
-+            nm_v2_ycbcr_row_to_rgba(yBase + (size_t)r * yBpr,
-+                                    uvBase + (size_t)(r >> 1) * uvBpr,
-+                                    dst + (size_t)r * w * 4u, w, fullRange);
-+        }
 +    }
++    NSValue *key = [NSValue valueWithPointer:(__bridge void *)dev];
++    [gNMV2YCbCrGpuLock lock];
++    NSDictionary *state = gNMV2YCbCrGpuStates[key];
++    if (state) {
++        [gNMV2YCbCrGpuLock unlock];
++        return state;
++    }
++    if (kNMV2YCbCrMetalLibLen == 0) {
++        nm_v2_oslog_err("nm_v2 ycbcr gpu: embedded metallib is empty");
++        [gNMV2YCbCrGpuLock unlock];
++        return nil;
++    }
++    NSError *err = nil;
++    dispatch_data_t blob = dispatch_data_create(kNMV2YCbCrMetalLib, kNMV2YCbCrMetalLibLen,
++                                                 dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
++                                                 ^{});
++    id<MTLLibrary> lib = blob ? [dev newLibraryWithData:blob error:&err] : nil;
++    if (!lib) {
++        nm_v2_oslog_err("nm_v2 ycbcr gpu: newLibraryWithData failed: %s",
++                        err ? (err.localizedDescription.UTF8String ?: "unknown") : "nil");
++        [gNMV2YCbCrGpuLock unlock];
++        return nil;
++    }
++    id<MTLFunction> fn = [lib newFunctionWithName:@"nm_v2_ycbcr420_to_rgba"];
++    if (!fn) {
++        nm_v2_oslog_err("nm_v2 ycbcr gpu: shader function not found");
++        [gNMV2YCbCrGpuLock unlock];
++        return nil;
++    }
++    err = nil;
++    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
++    if (!pso) {
++        nm_v2_oslog_err("nm_v2 ycbcr gpu: pipeline init failed: %s",
++                        err ? (err.localizedDescription.UTF8String ?: "unknown") : "nil");
++        [gNMV2YCbCrGpuLock unlock];
++        return nil;
++    }
++    state = @{ @"pipeline" : pso, @"library" : lib, @"function" : fn };
++    gNMV2YCbCrGpuStates[key] = state;
++    [gNMV2YCbCrGpuLock unlock];
++    return state;
 +}
 +
 +static NMV2Texture *nm_v2_cb_ycbcr_texture(NMV2CommandBuffer *cb, NMV2Texture *src) {
-+    if (!cb || !src || nm_v2_fake_ycbcr_bootarg()) return src;
++    if (!cb || !src || tNMV2InYCbCrGpu != 0 || nm_v2_fake_ycbcr_bootarg()) return src;
 +    const uint16_t fmt = src->_nmPixelFormat;
-+    if (fmt != NM_FMT_YCBCR_420V && fmt != NM_FMT_YCBCR_420F) return src;
++    if (fmt != NM_FMT_YCBCR_420V && fmt != NM_FMT_YCBCR_420F && fmt != NM_FMT_YCBCR_P010) return src;
 +    if (!src->_desc || !src->_iosurface || src->_plane1Res.token_id == 0) return src;
-+    if (src->_rotation != 0 || src->_layout != NM_LAYOUT_LINEAR || src->_iosurfaceShadowRoot != nil) return src;
 +    const uint32_t w = (uint32_t)src->_desc.width;
 +    const uint32_t h = (uint32_t)src->_desc.height;
 +    if (w == 0 || h == 0 || w > 8192u || h > 8192u) return src;
-+    if (!gNMV2YCbCrLock) {
++    if (!gNMV2YCbCrGpuLock) {
 +        static dispatch_once_t once;
-+        dispatch_once(&once, ^{ gNMV2YCbCrLock = [[NSRecursiveLock alloc] init]; });
++        dispatch_once(&once, ^{
++            gNMV2YCbCrGpuLock = [[NSRecursiveLock alloc] init];
++            gNMV2YCbCrGpuStates = [[NSMutableDictionary alloc] init];
++        });
 +    }
 +    id<MTLDevice> dev = cb->_device;
 +    if (!dev) return src;
-+    [gNMV2YCbCrLock lock];
-+    NMV2Texture *backing = src->_ycbcrBacking;
++    [gNMV2YCbCrGpuLock lock];
++    if (!cb->_ycbcrConvertedSrcs) cb->_ycbcrConvertedSrcs = [NSMutableSet set];
++    NSValue *key = [NSValue valueWithPointer:(__bridge void *)src];
++    if ([cb->_ycbcrConvertedSrcs containsObject:key]) {
++        NMV2Texture *cached = src->_ycbcrGpuBacking;
++        [gNMV2YCbCrGpuLock unlock];
++        return cached ?: src;
++    }
++    NMV2Texture *backing = src->_ycbcrGpuBacking;
 +    if (!backing) {
 +        MTLTextureDescriptor *bd = [[MTLTextureDescriptor alloc] init];
 +        bd.textureType = MTLTextureType2D;
@@ -186,67 +166,67 @@ index 0045615..6f3a2e7 100644
 +        id<MTLTexture> created = [dev newTextureWithDescriptor:bd];
 +        backing = created ? nm_v2_as_texture(created) : nil;
 +        if (!backing) {
-+            [gNMV2YCbCrLock unlock];
++            nm_v2_oslog_err("nm_v2 ycbcr gpu: backing alloc failed %ux%u", w, h);
++            [gNMV2YCbCrGpuLock unlock];
 +            return src;
 +        }
-+        src->_ycbcrBacking = backing;
-+        src->_ycbcrBkFlags = (fmt == NM_FMT_YCBCR_420F) ? 1u : 0u;
-+        src->_ycbcrScratch = [[NSMutableData alloc] initWithLength:(NSUInteger)w * h * 4u];
++        const OSType fourcc = src->_iosurface ? IOSurfaceGetPixelFormat(src->_iosurface) : 0;
++        uint32_t flags = 0;
++        if (fmt == NM_FMT_YCBCR_420F || fourcc == 0x78663230u /* 'xf20' */) flags |= 1u;
++        if (fmt == NM_FMT_YCBCR_P010) flags |= 2u | 4u; // 10-bit BT.2020
++        src->_ycbcrGpuFlags = flags;
++        src->_ycbcrGpuBacking = backing;
 +    }
-+    if (!src->_ycbcrScratch || src->_ycbcrScratch.length < (NSUInteger)w * h * 4u) {
-+        src->_ycbcrScratch = [[NSMutableData alloc] initWithLength:(NSUInteger)w * h * 4u];
-+    }
-+    if (!cb->_ycbcrConvertedSrcs) cb->_ycbcrConvertedSrcs = [NSMutableSet set];
-+    NSValue *key = [NSValue valueWithPointer:(__bridge void *)src];
-+    if ([cb->_ycbcrConvertedSrcs containsObject:key]) {
-+        [gNMV2YCbCrLock unlock];
-+        return backing;
-+    }
-+    IOSurfaceRef surf = src->_iosurface;
-+    if (IOSurfaceGetPlaneCount(surf) < 2) {
-+        [gNMV2YCbCrLock unlock];
++    NSDictionary *state = nm_v2_ycbcr_gpu_get_state(dev);
++    if (!state) {
++        [gNMV2YCbCrGpuLock unlock];
 +        return src;
 +    }
-+    if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
-+        [gNMV2YCbCrLock unlock];
++    NMV2DeviceState *st = nm_v2_state(dev);
++    id<MTLCommandQueue> queue = st ? [st _internalUploadQueueForDevice:dev] : nil;
++    if (!queue) {
++        [gNMV2YCbCrGpuLock unlock];
 +        return src;
 +    }
-+    const uint8_t *yBase = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(surf, 0);
-+    const uint8_t *uvBase = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(surf, 1);
-+    const size_t yBpr = IOSurfaceGetBytesPerRowOfPlane(surf, 0);
-+    const size_t uvBpr = IOSurfaceGetBytesPerRowOfPlane(surf, 1);
-+    const size_t yW = IOSurfaceGetWidthOfPlane(surf, 0);
-+    const size_t yH = IOSurfaceGetHeightOfPlane(surf, 0);
-+    const size_t uvW = IOSurfaceGetWidthOfPlane(surf, 1);
-+    const size_t uvH = IOSurfaceGetHeightOfPlane(surf, 1);
-+    if (!yBase || !uvBase || yW < w || yH < h || uvW < ((w + 1u) / 2u) || uvH < ((h + 1u) / 2u) ||
-+        yBpr < w || uvBpr < ((w + 1u) & ~1u)) {
-+        IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, nullptr);
-+        [gNMV2YCbCrLock unlock];
-+        return src;
++    tNMV2InYCbCrGpu += 1;
++    BOOL ok = NO;
++    @autoreleasepool {
++        id<MTLComputePipelineState> pso = state[@"pipeline"];
++        id<MTLCommandBuffer> ccb = [queue commandBuffer];
++        id<MTLComputeCommandEncoder> enc = ccb ? [ccb computeCommandEncoder] : nil;
++        if (!enc) {
++            nm_v2_oslog_err("nm_v2 ycbcr gpu: command buffer unavailable");
++        } else {
++            [enc setComputePipelineState:pso];
++            [enc setTexture:src atIndex:0];
++            [enc setTexture:backing atIndex:1];
++            NMV2YCbCrGpuParams params = { w, h, src->_ycbcrGpuFlags, 0u };
++            [enc setBytes:&params length:sizeof(params) atIndex:0];
++            [enc dispatchThreads:MTLSizeMake(w, h, 1)
++                threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
++            [enc endEncoding];
++            [ccb commit];
++            [ccb waitUntilCompleted];
++            if ([ccb status] == MTLCommandBufferStatusCompleted) {
++                ok = YES;
++            } else {
++                nm_v2_oslog_err("nm_v2 ycbcr gpu: conversion failed status=%lu err=%s",
++                                (unsigned long)[ccb status],
++                                ccb.error ? (ccb.error.localizedDescription.UTF8String ?: "unknown") : "nil");
++            }
++        }
 +    }
-+    uint8_t *scratch = (uint8_t *)src->_ycbcrScratch.mutableBytes;
-+    if (!scratch) {
-+        IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, nullptr);
-+        [gNMV2YCbCrLock unlock];
-+        return src;
-+    }
-+    nm_v2_ycbcr_convert_planes(yBase, yBpr, uvBase, uvBpr, scratch, w, h, (src->_ycbcrBkFlags & 1u) ? 1 : 0);
-+    IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, nullptr);
-+    [backing replaceRegion:MTLRegionMake2D(0, 0, w, h)
-+               mipmapLevel:0
-+                 withBytes:scratch
-+               bytesPerRow:(NSUInteger)w * 4u];
-+    [cb->_ycbcrConvertedSrcs addObject:key];
-+    [gNMV2YCbCrLock unlock];
-+    return backing;
++    tNMV2InYCbCrGpu -= 1;
++    if (ok) [cb->_ycbcrConvertedSrcs addObject:key];
++    [gNMV2YCbCrGpuLock unlock];
++    return ok ? backing : src;
 +}
 +
 +
  @implementation NMV2CommandBuffer
  + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
  - (id<MTLDevice>)device { return _device; }
-@@ -36707,6 +36930,8 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
+@@ -36707,6 +36903,8 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
      }
      __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
      if (!t) return;
@@ -255,7 +235,7 @@ index 0045615..6f3a2e7 100644
      if (_slots->vertexTextures[index] == t) return;
      _slots->vertexTextures[index] = t;
      if (index < 64u) { _vsTexMaskLo |= (1ULL << index); _vsDirtyTexMaskLo |= (1ULL << index); }
-@@ -36889,6 +37114,8 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
+@@ -36889,6 +37087,8 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
      }
      __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
      if (!t) return;

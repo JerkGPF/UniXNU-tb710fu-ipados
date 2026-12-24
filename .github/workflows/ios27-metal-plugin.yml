@@ -282,6 +282,17 @@ jobs:
             git -C "$NATIVE_METAL_DIR" apply "$patch"
           done
 
+      - name: Precompile TB710FU YCbCr conversion shader
+        env:
+          NATIVE_METAL_DIR: ${{ github.workspace }}/NativeMetal
+        run: |
+          set -euo pipefail
+          cd "$NATIVE_METAL_DIR/objc/NativeAdrenoMetalV2"
+          xcrun -sdk iphoneos metal -c "$GITHUB_WORKSPACE/app/scripts/native-metal-ios27/ycbcr_convert.metal" -o ycbcr_convert.air -mios-version-min=17.0
+          xcrun -sdk iphoneos metallib ycbcr_convert.air -o ycbcr_convert.metallib
+          python3 "$GITHUB_WORKSPACE/app/scripts/native-metal-ios27/make_ycbcr_blob.py" ycbcr_convert.metallib ycbcr_convert_blob.h
+          test -s ycbcr_convert_blob.h
+
       - name: Build iPadOS 27 NativeAdrenoMetal bundle
         working-directory: UniXNU
         env:
