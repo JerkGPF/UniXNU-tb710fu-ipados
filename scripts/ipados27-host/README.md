@@ -41,7 +41,7 @@ export GH_TOKEN=...            # 或者 GH_TOKEN_FILE=/path/to/github.env（含 
 | `monitor110.py` | 监控守护进程/崩溃/关键日志并告警 |
 | `report110_boot.py` | 汇总一次启动的时序、崩溃、CPU、功耗与背光，输出 `log/user110_boot_report.txt` |
 | `rangeserve.py` | 支持 Range 的静态 HTTP 服务（测试视频，默认 8000 端口） |
-| `restore_full_backup.py` | 用平板自己的完整 EDL 备份写回 Android（联想官方 key 校验拒绝 testkey；`boot_a` attr 强制 `0x77` bit7=0；从主 entries + 备份头重建完整 5 扇区备份 GPT；主/备 GPT + 全部分区含 super/userdata，读回校验，失败留 9008；支持 `--offline`/`--dry-run`/`--quick`/`--verify-userdata`） |
+| `restore_full_backup.py` | 用平板自己的完整 EDL 备份写回 Android（联想官方 key 校验拒绝 testkey；`boot_a` attr 强制 `0x77` bit7=0；从主 entries + 备份头重建完整 5 扇区备份 GPT；主/备 GPT + 全部分区含 super/userdata，读回校验，失败留 9008；支持 `--offline`/`--dry-run`/`--quick`/`--verify-userdata`/`--verify-only`；`--only userdata,metadata` 在原厂系统上只恢复用户数据+加密配套，写前核对 GPT 位置与 keystore） |
 
 ## 常用流程
 

@@ -191,6 +191,14 @@ python3 scripts/ipados27-host/restore_full_backup.py --backup <备份目录>
 
 `restore_full_backup.py` 会先只读保存当前 GPT 与唯一数据分区到 `work/stock-safety/`，然后写回 6 套 LUN 的主/备份 GPT，重新 `printgpt` 确认分区表与备份完全一致，再按备份 LUN/start 写回全部 105 个分区（顺序：其余分区 → super → userdata），每写必读回校验（userdata 默认不读回，可加 `--verify-userdata`）。需要手动进入新鲜 `05c6:9008`；写回 117.8 GiB 约需 1–1.5 小时（主要耗在 102 GB userdata）。2026-12-25 16:42 已在设备上执行正式写回（日志 `log/restore_full_backup.stdout.log` 与 `log/restore_full_backup.log`）。详见 [docs/IPADOS27_PORT.md](docs/IPADOS27_PORT.md#恢复-android)。
 
+**只恢复用户数据（原厂系统已刷好时）**：加 `--only userdata,metadata`，只写这两个分区、不写 GPT/不动系统分区；写前要求当前 GPT 里 `userdata`/`metadata` 的 LUN/start/size 与备份一致，并检查 `keystore` 与备份一致（keymaster 密钥决定旧 userdata 能否解密）。`metadata` 是 userdata 的加密配套，必须一起写，否则旧数据解不开。每项写完同样分块读回校验：
+
+```sh
+python3 scripts/ipados27-host/restore_full_backup.py --backup <备份目录> --quick --only userdata,metadata
+```
+
+另外 `--verify-only` 可只回读校验（6 套 GPT + 105 个分区，含 userdata 流式校验，不写入）。
+
 > `tb710fu.py restore-stock --backup <备份目录> --package <495 包>` 是另一条路（按原厂 495 重建 GPT、清数据，需要解压原厂包密码）；在已有完整备份的情况下不需要它。
 
 ## 参考与致谢

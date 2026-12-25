@@ -299,15 +299,37 @@ def safety_copy(src, serial):
     return d
 
 
+VERIFY_CHUNK_BYTES = 256 << 20
+
+
 def verify_readback(src, plan, sha, tmpdir, verify):
+    """Read a written range back in 256 MiB chunks and compare its sha256 with `sha`.
+
+    Chunked so that verifying userdata (95.5 GiB) never needs a 100 GB temp file.
+    """
+    if not verify:
+        return True
+    total = plan['bytes']
+    chunk = max(1, VERIFY_CHUNK_BYTES // SECTOR)
     back = os.path.join(tmpdir, 'readback.bin')
+    h = hashlib.sha256()
+    done = 0
     try:
-        src.read_sectors(plan['lun'], plan['start'], plan['sectors'], back)
-        got = file_sha256(back, plan['bytes']) if os.path.getsize(back) >= plan['bytes'] else None
+        while done < total:
+            first = done // SECTOR
+            count = min(chunk, plan['sectors'] - first)
+            src.read_sectors(plan['lun'], plan['start'] + first, count, back)
+            data = pathlib.Path(back).read_bytes()
+            if len(data) != count * SECTOR:
+                return False
+            h.update(data)
+            done += len(data)
+            if total >= (1 << 30) and (done >= total or done % (chunk * SECTOR * 4) == 0):
+                print(f'      读回校验 {done / 2**30:.1f}/{total / 2**30:.1f} GiB…', flush=True)
     finally:
         if os.path.exists(back):
             os.remove(back)
-    return got == sha
+    return h.hexdigest() == sha
 
 
 def main():
@@ -316,6 +338,10 @@ def main():
     ap.add_argument('--loader', help='9008 firehose 加载器（默认自动查找）')
     ap.add_argument('--offline', action='store_true', help='不连设备，只离线核对备份与 GPT/写入计划')
     ap.add_argument('--dry-run', action='store_true', help='连上设备核对并打印计划，不写入（默认复位）')
+    ap.add_argument('--verify-only', action='store_true',
+                    help='只回读校验（6 套 GPT + 105 个分区，含 userdata 流式校验），不写入（默认复位）')
+    ap.add_argument('--only', help='只写这些分区（逗号分隔，如 userdata,metadata），不写 GPT/其余分区；'
+                                   '当前 GPT 里这些分区的 LUN/start/size 必须与备份一致')
     ap.add_argument('--quick', action='store_true', help='跳过对 117 个备份文件的完整 sha256 复核（只查大小）')
     ap.add_argument('--verify-userdata', action='store_true', help='写入 userdata 后也读回校验（102 GiB，耗时另约 45–60 分钟）')
     ap.add_argument('--no-verify', action='store_true', help='不读回校验任何写入（不推荐）')
@@ -412,7 +438,107 @@ def main():
                 print(f'复位失败（拔线长按电源键重启即可）：{e}')
         return 0
 
-    print('\n注意：这会覆盖当前 GPT 与全部 105 个分区（含唯一数据分区与 userdata），把平板恢复成备份里的 Android 系统。')
+    if a.verify_only:
+        print('\n--verify-only：只回读校验，不写入。', flush=True)
+        t0 = time.time()
+        vtmp = tempfile.mkdtemp(prefix='verify-restore-', dir=str(ROOT / 'log'))
+        bad = []
+        try:
+            for g in gpt_plan:
+                for kind, start, sectors in (('main', 0, g['main_sectors']),
+                                             ('back', g['back_start'], g['back_sectors'])):
+                    sha = hashlib.sha256(g[f'{kind}_bytes']).hexdigest()
+                    p = {'lun': g['lun'], 'start': start, 'sectors': sectors, 'bytes': sectors * SECTOR}
+                    ok = verify_readback(src, p, sha, vtmp, True)
+                    print(f'  LUN{g["lun"]} {kind} GPT：{"一致" if ok else "不一致"}', flush=True)
+                    if not ok:
+                        bad.append(f'LUN{g["lun"]} {kind} GPT')
+            vorder = [q for q in parts_plan if q['name'] not in ('super', 'userdata')]
+            vorder += [q for q in parts_plan if q['name'] == 'super']
+            vorder += [q for q in parts_plan if q['name'] == 'userdata']
+            for i, q in enumerate(vorder, 1):
+                sha = st['items'][q['file']]['sha256']
+                ok = verify_readback(src, q, sha, vtmp, True)
+                print(f'[{i}/{len(vorder)}] {q["name"]}：{"一致" if ok else "不一致"}', flush=True)
+                if not ok:
+                    bad.append(q['name'])
+            parts = src.reread_parts()
+            table_ok = table_from_parts(parts) == st['table']
+            boot = parts.get('boot_a')
+            attr = (boot['flags'] >> 48) & 0xFF if boot else None
+            msg = f'  分区表与备份一致：{table_ok}'
+            if attr is not None:
+                msg += f'；boot_a attr>>48={attr:#04x}'
+            print(msg, flush=True)
+            if not table_ok:
+                bad.append('GPT 分区表')
+            if attr != BOOT_A_ATTR:
+                bad.append(f'boot_a attr {attr:#04x}')
+        finally:
+            shutil.rmtree(vtmp, ignore_errors=True)
+        print(f'\n回读校验完成：{len(gpt_plan) * 2} 个 GPT 区间 + {len(parts_plan)} 个分区，'
+              f'用时 {(time.time() - t0) / 60:.1f} 分钟；'
+              + ('全部一致 ✅' if not bad else f'不一致：{bad} ❌'), flush=True)
+        if not a.no_reset:
+            try:
+                src.reset()
+                print('已复位退出 9008。')
+            except sources.SourceError as e:
+                print(f'复位失败（拔线长按电源键重启即可）：{e}')
+        return 0 if not bad else 1
+
+    if a.only:
+        only = [x.strip() for x in a.only.split(',') if x.strip()]
+        missing = [x for x in only if x not in st['table']]
+        if missing:
+            raise SystemExit(f'--only 里的分区不在备份 table 中：{missing}')
+        for x in only:
+            want = st['table'][x]
+            got = src.parts.get(x)
+            if not got:
+                raise SystemExit(f'当前设备 GPT 里没有 {x}（printgpt 未列出），不能安全写回')
+            if (got['lun'], got['start'], got['sectors']) != (want['lun'], want['start'], want['sectors']):
+                raise SystemExit(f'当前 {x} 与备份位置不符：设备 LUN{got["lun"]} {got["start"]}+{got["sectors"]}，'
+                                 f'备份 LUN{want["lun"]} {want["start"]}+{want["sectors"]}；先恢复正确 GPT')
+        print(f'\n--only：只写 {only}（不写 GPT、不动其他分区），每项写完读回 sha256 校验。', flush=True)
+        ctmp = tempfile.mkdtemp(prefix='only-check-', dir=str(ROOT / 'log'))
+        try:
+            if 'keystore' in src.parts and 'keystore.bin' in st['items']:
+                ok = verify_readback(src, src.parts['keystore'], st['items']['keystore.bin']['sha256'], ctmp, True)
+                print(f'  keystore 与备份（keymaster 密钥）: {"一致" if ok else "不一致 —— 旧 userdata 可能无法解密"}',
+                      flush=True)
+        finally:
+            shutil.rmtree(ctmp, ignore_errors=True)
+        t0 = time.time()
+        tmpdir = tempfile.mkdtemp(prefix='only-write-', dir=str(ROOT / 'log'))
+        try:
+            plan = [q for q in parts_plan if q['name'] in only]
+            plan.sort(key=lambda q: q['name'] == 'userdata')  # 其余先写，userdata 最后
+            for i, q in enumerate(plan, 1):
+                sha = st['items'][q['file']]['sha256']
+                print(f'[{i}/{len(plan)}] 写 {q["name"]}（LUN{q["lun"]} 扇区 {q["start"]}，'
+                      f'{q["bytes"] / 2**30:.2f} GiB）…', flush=True)
+                src.edl('ws', q['start'], q['path'], f'--lun={q["lun"]}')
+                if not verify_readback(src, q, sha, tmpdir, True):
+                    raise sources.SourceError(f'{q["name"]} 读回不一致：停止，平板留在 9008')
+                print(f'    读回一致（累计 {(time.time() - t0) / 60:.1f} 分钟）', flush=True)
+            print(f'\n✅ --only 完成：{len(plan)} 个分区已写回并读回校验一致（{(time.time() - t0) / 60:.1f} 分钟）。',
+                  flush=True)
+        except sources.SourceError as e:
+            print(f'\n❌ {e}', file=sys.stderr)
+            print('平板留在 9008（没有复位）。完整日志：' + str(log), file=sys.stderr)
+            return 1
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        if not a.no_reset:
+            try:
+                src.reset()
+                print('已复位退出 9008。')
+            except sources.SourceError as e:
+                print(f'复位失败（拔线长按电源键重启即可）：{e}')
+        return 0
+
+    print('\n注意：这会覆盖当前 GPT 与全部 105 个分区（含唯一数据分区与 userdata），把备份恢复成 Android 系统。')
     flash_mod.confirm('\n确认用这份完整备份写回 GPT 和全部分区？', 'restore', a.yes)
     flash_mod.confirm('\n确认清掉当前 iPadOS 数据并把安卓系统与用户数据恢复成 2026-12-05 备份？', 'android', a.yes)
 
