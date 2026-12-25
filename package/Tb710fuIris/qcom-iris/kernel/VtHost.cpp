@@ -750,12 +750,13 @@ bool hostRequest(Session *s, Writer &w, const uint8_t *buffer, uint64_t request)
 // --- P3: the guest's pool surfaces as CAPTURE buffers --------------------------------------------------------------------
 void pixelBufferAttributes(Session *s);
 
-// vt-direct=0 (default): copy into guest pixel buffers (avoids dual-layer/Metal recycled-surface corruption);
-// =1: direct DMA into pool surfaces; =2: P3's pixel buffers, copied into.
+// vt-direct=1 (default, as sheng): DMA the decoder output straight into the guest's
+// page-aligned VideoToolbox pool surface (PlaneAlignment 4096), no CPU copyFrame;
+// =0: copy into guest pixel buffers; =2: P3's pixel buffers, copied into.
 int directMode() {
     static int mode = -1;
     if (mode < 0) {
-        int value = 0;
+        int value = 1;
         PE_parse_boot_argn("vt-direct", &value, sizeof value);
         mode = value;
     }
