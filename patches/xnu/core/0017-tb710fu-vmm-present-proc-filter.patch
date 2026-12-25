@@ -2,9 +2,10 @@ Scope kern.hv_vmm_present per process (iPadOS default list).
 
 AMFI reads /defaults/vmm-present directly from the device tree, whereas userspace
 daemons read kern.hv_vmm_present through sysctl_vmm_present(). Returning 0 for the
-Apple ID, FairPlay, push/IDS, AirPlay, Control Center, AWDL and Weather/WeatherWidget
-daemons lets them take their physical paths (and lets VFX keep Tier-2 argument-buffer
-encoding for Weather widgets) without disturbing AMFI, watchdogd or WindowServer.
+Apple ID, FairPlay (fairplayd/fairplayd.A2/fairplaydeviceidentityd), App Store daemons,
+push/IDS, AirPlay, Control Center, AWDL and Weather/WeatherWidget daemons lets them take
+their physical paths (and lets VFX keep Tier-2 argument-buffer encoding for Weather
+widgets) without disturbing AMFI, watchdogd or WindowServer.
 The verified list is built in so the 1020-byte DarwinBoot boot-args budget is unchanged;
 an explicit vmm-hide= boot argument still overrides it.
 
@@ -54,7 +55,7 @@ an explicit vmm-hide= boot argument still overrides it.
  static int
  sysctl_vmm_present(__unused struct sysctl_oid *oidp,
      __unused void *arg1, __unused int arg2, struct sysctl_req *req)
-@@ -147,6 +174,33 @@
+@@ -147,6 +174,35 @@
  #endif
  
  	vmm_present = !!vmm_present;
@@ -62,8 +63,10 @@ an explicit vmm-hide= boot argument still overrides it.
 +		static const char kDefaultHide[] =
 +		    "adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,"
 +		    "identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,"
-+		    "rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget";
-+		static char vmm_hide[320];
++		    "rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,"
++		    "fairplayd.A2,AppStore,App Store,appstored,itunesstored,amsaccountsd,"
++		    "amsengagementd,storeaccountd,storedownloadd,storekitd,commerce";
++		static char vmm_hide[448];
 +		static int vmm_hide_state; /* 0 unread, 1 reading, 2 ready */
 +		int state = __atomic_load_n(&vmm_hide_state, __ATOMIC_ACQUIRE);
 +		if (state < 2) {
