@@ -41,6 +41,7 @@ export GH_TOKEN=...            # 或者 GH_TOKEN_FILE=/path/to/github.env（含 
 | `monitor110.py` | 监控守护进程/崩溃/关键日志并告警 |
 | `report110_boot.py` | 汇总一次启动的时序、崩溃、CPU、功耗与背光，输出 `log/user110_boot_report.txt` |
 | `rangeserve.py` | 支持 Range 的静态 HTTP 服务（测试视频，默认 8000 端口） |
+| `restore_full_backup.py` | 用平板自己的完整 EDL 备份写回 Android（主/备份 GPT + 全部分区含 super/userdata，读回校验，失败留 9008；支持 `--offline`/`--dry-run`/`--quick`/`--verify-userdata`） |
 
 ## 常用流程
 

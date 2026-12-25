@@ -32,5 +32,5 @@
 
 ## 下一步
 
-- 刷入 `a0ea86b` 后仅采集现象（App Store 登录中继日志、8K/640 视频结果），整理归档 → 恢复 Android 完整备份（`tb710fu.py restore-stock`）。
+- 刷入 `a0ea86b` 后仅采集现象（App Store 登录中继日志、8K/640 视频结果），整理归档 → 用完整备份（含完整 GPT + 全部分区 + userdata，117 项已全量 SHA256 校验通过）经 `restore_full_backup.py` 直接写回 Android，无需 495 包。
 - 后续可选方向（供他人继续）：商店认证链路（GSA HTTP 错误码 / `akd` 设备身份）、`appsync` 运行时 + `unixnu-fpdec`、视频 direct 小尺寸采集面、Wi‑Fi 速率、USB SDP 电流、蓝牙音频。

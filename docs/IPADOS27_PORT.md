@@ -99,27 +99,35 @@
 
 ## 7. 恢复 Android
 
-本机完整备份：`repo/UniXNU-tb710fu-iPadOS/work/backup/device-20261205-123859/`（121 个分区 bin + `backup.json` + GPT，约 118 GB，含 `super.bin`、`userdata.bin`、启动链与底层固件）。
+本机完整备份：`repo/UniXNU-tb710fu-iPadOS/work/backup/device-20261205-123859/`。**这份备份自带完整 GPT 与全部分区**，2026-12-25 全量校验通过：
 
-恢复命令（在 `repo/tb710fu-hyperos/tools` 下）：
+- `backup.json`：`complete: true`，`slot: _a`，芯片序列号 `44826704ebc`，HWID `003050e100400000`；117 项（6 套 LUN 主/备份 GPT `gpt_main0..5.bin`/`gpt_backup0..5.bin` + 105 个分区镜像，含 `super.bin` 19.0 GiB、`userdata.bin` 95.5 GiB、`boot_a/b`、`vendor_boot_a/b`、`abl_a/b`、唯一数据分区 `persist/modemst1/modemst2/fsg/fsc/devinfo/frp/keystore/ssd/secdata/uefivarstore/cdt/ddr` 等），总计 117.80 GiB。
+- 全量 `sha256sum -c SHA256SUMS.all`：**117/117 成功、0 失败**；117 个文件大小与 `backup.json` 记录及 GPT 分区大小逐一吻合（0 个缺失/大小不符）。
+
+恢复直接用这份完整备份写回，**不需要 495 原厂包**（`restore-stock` 是另一条按原厂包重建的路，仅在没有完整备份时才用）。工具：`scripts/ipados27-host/restore_full_backup.py`（宿主机实现，放在 `work/tools/restore_full_backup.py` 同一份）：
 
 ```sh
-# 可选：让 restore-stock 直接使用已解压的原厂 495 image
-mkdir -p work/stock/1.5.04.495
-ln -sfn <已解压的 TB710_ZUXOS_1.5.04.495_Tool 目录> work/stock/1.5.04.495
+# 1) 离线核对备份、GPT 镜像与写入计划（不连设备）
+python3 scripts/ipados27-host/restore_full_backup.py --backup <完整备份目录> --offline
 
-python3 tb710fu.py restore-stock \
-  --backup <完整备份目录> \
-  --package <原厂 495 包路径或解压目录> \
-  --dry-run
-python3 tb710fu.py restore-stock \
-  --backup <完整备份目录> \
-  --package <原厂 495 包路径或解压目录>
+# 2) 设备手动进入新鲜 05c6:9008 后，连上只核对并打印计划（默认复位退出 9008）
+python3 scripts/ipados27-host/restore_full_backup.py --backup <完整备份目录> --dry-run
+
+# 3) 再次手动进入新鲜 9008，正式写回（交互确认 restore / android）
+python3 scripts/ipados27-host/restore_full_backup.py --backup <完整备份目录>
 ```
 
-- `restore-stock` 针对「分区表已改动」场景：按原厂 495 重建 GPT、清除非原厂分区（`unixnu`）、恢复原厂启动链/底层固件、清空数据；需要手动进入新鲜 `05c6:9008`。
-- 原厂包为联想官方 `TB710_ZUXOS_1.5.04.495_Tool.7z`（密码由使用者输入，不入库）；本机已解压于 `work/stock495_extract/TB710_ZUXOS_1.5.04.495_Tool`。
-- 恢复后首次开机走原厂向导；唯一数据分区/序列号类数据由完整备份回填。
+流程与安全设计：
+
+1. `backup_mod.load()` 重新校验备份内 117 个文件的 sha256；校验芯片序列号与备份 `44826704ebc` 一致（`edl` 仅首次连接打印序列号，必要时重新手动进 9008）。
+2. 打印当前设备 GPT 与备份差异（当前设备因 iPadOS 移植改过 LUN0：有 `unixnu`、无 `super`）。
+3. 写入前只读保存当前 GPT 与唯一数据分区到 `repo/tb710fu-hyperos/work/stock-safety/<serial>-<ts>/`（含 `SHA256SUMS`）。
+4. 写回 6 套 LUN 的主 GPT 与备份 GPT（位置由各 `gpt_main<L>.bin` 头里的 `entries_lba/entries_sectors/alternate_lba` 计算，如 LUN0 主 GPT 0..3、备份 GPT 30150654..30150656；LUN4 主 GPT 0..5、备份 1048572..1048576），每次写后读回校验。
+5. 重新 `printgpt`，要求分区表与 `backup.json` 的 `table` 完全一致且分区名唯一，否则停止并留在 9008。
+6. 按备份的 LUN/start 写回全部 105 个分区：顺序为「除 super/userdata 外全部分区（启动链、固件、system 相关小分区、metadata 等）→ super（19.0 GiB）→ userdata（95.5 GiB）」；每个文件写入前复核 sha256，写完读回校验（`--no-verify` 可关闭；`--verify-userdata` 可让 userdata 也读回，额外约 45–60 分钟）。
+7. 全部完成后 `setbootablestoragedrive 1`、清除本项目刷入记录、复位重启进入备份里的 Android。任一步失败都不复位、留在 9008 并写完整日志到 `log/restore_full_backup.log`。
+
+预计耗时：备份 117.8 GiB 在 9008 下约 30–40 MiB/s，正式写回约 1–1.5 小时（主要耗在 102 GB userdata）；`--quick` 可跳过恢复前对 117 个文件的 sha256 复核（此前已全量校验通过）。恢复后首次开机会慢一些（重新校验/挂载数据），桌面与用户数据回到 2026-12-05 备份状态。
 
 ## 8. 适配经验（供后续移植）
 

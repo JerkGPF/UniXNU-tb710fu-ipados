@@ -170,15 +170,22 @@ type <text> | edl | reboot
 
 ## 恢复 Android
 
-本机完整备份位于 `repo/UniXNU-tb710fu-iPadOS/work/backup/device-20261205-123859/`（121 个分区 bin，约 118 GB，含 GPT / 启动链 / super / userdata）。恢复步骤：
+本机完整备份位于 `repo/UniXNU-tb710fu-iPadOS/work/backup/device-20261205-123859/`（117 项，约 117.8 GiB，已全量 SHA256 校验通过：6 套 LUN GPT + 105 个分区，含启动链 / super / 唯一数据分区 / userdata）。恢复时**直接用这份完整备份写回**，不需要 495 原厂包：
 
 ```sh
-cd repo/tb710fu-hyperos/tools
-python3 tb710fu.py restore-stock --backup <完整备份目录> --package <原厂 495 包或解压目录> --dry-run
-python3 tb710fu.py restore-stock --backup <完整备份目录> --package <原厂 495 包或解压目录>
+# 离线核对备份与 GPT/写入计划（不连设备）
+python3 scripts/ipados27-host/restore_full_backup.py --backup <备份目录> --offline
+
+# 连手动 9008 只核对并打印计划，不写入
+python3 scripts/ipados27-host/restore_full_backup.py --backup <备份目录> --dry-run
+
+# 正式写回（交互确认 restore / android 两次；失败自动停在 9008）
+python3 scripts/ipados27-host/restore_full_backup.py --backup <备份目录>
 ```
 
-`restore-stock` 会按原厂 495 重建 GPT、清除非原厂分区（`unixnu`）、恢复原厂启动链/底层固件并清空数据，需要手动进入 9008。详见 [docs/IPADOS27_PORT.md](docs/IPADOS27_PORT.md#恢复-android)。
+`restore_full_backup.py` 会先只读保存当前 GPT 与唯一数据分区到 `work/stock-safety/`，然后写回 6 套 LUN 的主/备份 GPT，重新 `printgpt` 确认分区表与备份完全一致，再按备份 LUN/start 写回全部 105 个分区（顺序：其余分区 → super → userdata），每写必读回校验（userdata 默认不读回，可加 `--verify-userdata`）。需要手动进入新鲜 `05c6:9008`；写回 117.8 GiB 约需 1–1.5 小时（主要耗在 102 GB userdata）。详见 [docs/IPADOS27_PORT.md](docs/IPADOS27_PORT.md#恢复-android)。
+
+> `tb710fu.py restore-stock --backup <备份目录> --package <495 包>` 是另一条路（按原厂 495 重建 GPT、清数据，需要解压原厂包密码）；在已有完整备份的情况下不需要它。
 
 ## 参考与致谢
 
