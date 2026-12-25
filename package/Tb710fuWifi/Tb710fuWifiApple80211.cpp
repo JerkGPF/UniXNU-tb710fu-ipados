@@ -252,12 +252,26 @@ void post_event(uint32_t code, const void *payload, size_t length) {
   const int error = sheng_kev_post(&msg);
   if (code != kEvScanDone || error) log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
 }
-unsigned gDriverAvailableScans;
+unsigned gDriverAvailablePosts;
+bool gPowerEventPosted;
 void post_driver_available(bool available) {
   driver_available_event ev{};
   ev.version = 1;
   ev.available = available ? 1u : 0u;
   post_event(kEvDriverAvailable, &ev, sizeof ev);
+}
+// wifid may start after en0 attaches, but posting kEvDriverAvailable on a timer makes
+// CoreWiFi restart its state machine every few seconds: wifid answers each event with
+// power set 1, which posts kEvPowerChanged back to it. Post it only after wifid has
+// started talking to us (first request) and once more after the first scan, bounded
+// to two posts per power-on so a missed early event is covered without a feedback loop.
+void post_driver_available_once(const char *why) {
+  if (!gPower) return;
+  uint32_t posts = __atomic_load_n(&gDriverAvailablePosts, __ATOMIC_ACQUIRE);
+  if (posts >= 2u) return;
+  __atomic_store_n(&gDriverAvailablePosts, posts + 1u, __ATOMIC_RELEASE);
+  log(6, "wifi-net: driver available (%u/2, %s)", posts + 1u, why);
+  post_driver_available(true);
 }
 // link state for the network configuration: the interface's flags and the stack's own link events
 void post_link(bool up) {
@@ -331,10 +345,7 @@ void on_scan_done() {
   __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; gBeaconScanCursor = 0;
   post_event(kEvScanDone, nullptr, 0);
   nw_wifi_status st; nw_wifi_status_get(&st);
-  if (gPower && st.state < NW_STA_AUTH && gDriverAvailableScans < 64) {
-    ++gDriverAvailableScans;
-    post_driver_available(true);
-  }
+  if (gPower && st.state < NW_STA_AUTH) post_driver_available_once("scan done");
 }
 // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
 thread_call_t gCachedScan;
@@ -706,6 +717,10 @@ int map_state(unsigned s) { switch (s) { case NW_STA_SCANNING: return 1; case NW
 int apple80211(bool set, apple80211req &rq) {
   nw_wifi_status st; visible_status(st);
   const int type = rq.req_type;
+  // The wireless daemon is now alive and issuing requests: make sure it has seen the
+  // driver-available event once (bounded, see post_driver_available_once). Power
+  // requests have their own transition path below.
+  if (type != kPower) post_driver_available_once("request");
   // (not on the stack: the largest answer is 4824 bytes)
   union Out { uint8_t raw[5120]; channels_list chans; scan_result res; };
   Out *outp = static_cast<Out *>(IOMallocData(sizeof(Out)));
@@ -724,15 +739,21 @@ int apple80211(bool set, apple80211req &rq) {
       gUserJoin = true;
       nw_wifi_status raw; nw_wifi_status_get(&raw);
       if (next == gPower && (!next || raw.state != NW_STA_OFF)) {
-        // wifid re-sends power-on after every event; only the state change posts one.
-        // Re-broadcasting kEvPowerChanged/driver-available here made iPadOS 27 wifid
-        // loop power set -> event -> power get -> power set forever.
+        // wifid re-sends power-on after events; answer at most once per power cycle,
+        // never re-broadcast kEvPowerChanged on every unchanged set (that echo made
+        // iPadOS 27 wifid loop power set -> event -> power get -> power set).
         log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state);
-        post_event(kEvPowerChanged, nullptr, 0);
+        bool expected = false;
+        if (__atomic_compare_exchange_n(&gPowerEventPosted, &expected, true, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+          post_event(kEvPowerChanged, nullptr, 0);
+        }
         return 0;
       }
       __atomic_store_n(&gPower, next, __ATOMIC_RELEASE);
       gPowerReads = 0;
+      __atomic_store_n(&gPowerEventPosted, true, __ATOMIC_RELEASE);
+      __atomic_store_n(&gDriverAvailablePosts, 0u, __ATOMIC_RELEASE);
       log(6, "wifi-net: power set %u (version %u, radios %u)", in[2], in[0], in[1]);
       if (!gPower) {
         __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
@@ -746,7 +767,7 @@ int apple80211(bool set, apple80211req &rq) {
       lck_mtx_unlock(gLock);
       sheng_wifi_wake();
       post_event(kEvPowerChanged, nullptr, 0);
-      if (gPower) { gDriverAvailableScans = 0; post_driver_available(true); }
+      if (gPower) post_driver_available_once("power on");
       return 0;
     }
     case kScanReq: case kScanReqMultiple: {
@@ -1314,13 +1335,6 @@ void trafficLog(void *, wait_result_t) {
 #if SHENG_WIFI_ETHERNET
     if (!gIf) { gIf = sheng_ethernet_ifnet(); if (!gIf) continue; post_if_attached(); }
 #endif
-    // airportd/wifid can start after the first seconds of boot; if it misses the driver-available
-    // event it keeps isDriverAvailable = 0 and CoreWiFi AUTO-JOIN aborts with DriverUnavailable
-    // (known networks then never join on their own). Repeat it while unassociated until the
-    // daemon is listening and a join begins; once associated this stops.
-    if (gIf && gPower && st.state < NW_STA_AUTH && (second <= 30 || (second % 5) == 0)) {
-      post_driver_available(true);
-    }
     if (diagnostics && second % 60 == 0) {
       nw_control_stats control{}; nw_wifi_control_stats_get(&control);
       log(6, "wifi-net: control session %llu opened %llu closed %llu", static_cast<unsigned long long>(control.active_session),
@@ -1498,8 +1512,8 @@ extern "C" void sheng_wifi_system_power(bool awake) {
       log(4, "wifi-net: radio failed to resume");
       return;
     }
-    gDriverAvailableScans = 0;
-    post_driver_available(true);
+    __atomic_store_n(&gDriverAvailablePosts, 0u, __ATOMIC_RELEASE);
+    post_driver_available_once("resume");
     // Results from before sleep are stale: refresh the cache as soon as the radio is
     // back so the Wi-Fi list is populated even before the UI asks for a new scan.
     kick_quick_scan("wake");

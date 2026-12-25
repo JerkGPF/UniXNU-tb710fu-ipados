@@ -312,9 +312,10 @@ static void native_keyevents_probe(void) {
     service->setProperty("NativeSandboxGrantProcess",
                          "contextstored,ContextStoreAgen,linkd,securityd,trustd,airportd,"
                          "bluetoothd,wifip2pd,audiomxd,pboard,LockScreen,gamecontrollerd,"
-                         "appstored,storeaccountd,storedownloadd,akd,accountsd,amsaccountsd,"
-                         "amsengagementd,commerce,nsurlsessiond,App Store,cloudd,fairplayd,"
-                         "fairplayd.A2,installd,secd");
+                         "appstored,AppStore,App Store,itunesstored,storekitd,storeaccountd,"
+                         "storedownloadd,akd,accountsd,amsaccountsd,amsengagementd,commerce,"
+                         "nsurlsessiond,identityservicesd,cloudd,fairplayd,fairplayd.A2,"
+                         "installd,secd");
     native_keyevents_service = (uintptr_t)service;
     native_keyevents_status = kIOReturnSuccess;
     native_keyevents_stage = 3;

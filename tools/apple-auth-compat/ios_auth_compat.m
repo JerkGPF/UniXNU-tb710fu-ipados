@@ -2256,7 +2256,13 @@ unixnu_ios_auth_compat_init(void)
                         strcmp(g_proc, "nsurlsessiond") == 0 ||
                         strcmp(g_proc, "appstored") == 0 ||
                         strcmp(g_proc, "AppStore") == 0 ||
-                        strcmp(g_proc, "itunesstored") == 0;
+                        strcmp(g_proc, "App Store") == 0 ||
+                        strcmp(g_proc, "itunesstored") == 0 ||
+                        strcmp(g_proc, "storeaccountd") == 0 ||
+                        strcmp(g_proc, "storedownloadd") == 0 ||
+                        strcmp(g_proc, "amsaccountsd") == 0 ||
+                        strcmp(g_proc, "commerce") == 0 ||
+                        strcmp(g_proc, "storekitd") == 0;
 
     unixnu_install_active_hooks();
     if (g_is_cdpd || g_is_cloudd || g_is_apsd || g_is_icloud_auth_client) {
