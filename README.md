@@ -71,9 +71,9 @@ stock ABL (slot A)
 | 问题 | 现象与已定位的根因 |
 |---|---|
 | **App Store 白屏** | 主页只有「Today / 游戏 / App / 搜索 / 用户」原生按钮，无内容；打开时确有网络突发（约 +1.9k 入 / +0.9k 出包）但随后停止，更像请求被拒或返回空。`fairplayd.A2` 修复后已稳定存活、`anisetted` 返回 200 OK、ADI 已持久化、Safari 可上网，说明问题在 GSA/商店认证链路（`akd`/`appstored`/`amsaccountsd` 的请求头/响应）。 |
-| **Apple ID 登录失败** | 输入账号密码后长时间转圈，最终弹「验证失败 / 发生未知错误(位置错误)」；登录窗口出现也慢（疑似 BAA/SEP 或网络重试超时）。已加诊断日志（`10e0fda`）与经 anisetted 的回环中继（`a0ea86b`）用于记录 GSA HTTP 状态码/错误码/响应体。 |
-| **8K 视频静止** | 7680×4320 H.264 High@6.0 无 VT session；`VtHost.cpp` 遗留 `width*height > 4096*2176 → -12910` 硬限制（设备能力 8192×4352）。`a0ea86b` 已去掉该上限，待刷入验证。 |
-| **640×360 画面波动/撕裂** | 解码与 direct 均成功（6 surfaces、295/295 drop 0、无 stage 错），但显示为横向错位滚动色带、颜色错乱且逐帧变化；`a0ea86b` 增加首个采集面几何诊断（`vt X surf0 ...`）。 |
+| **Apple ID 登录失败** | 输入账号密码后长时间转圈，最终弹「验证失败 / 发生未知错误(位置错误)」；登录窗口出现也慢（疑似 BAA/SEP 或网络重试超时）。已加诊断日志（`10e0fda`）与经 anisetted 的回环中继（`a0ea86b`，2026-12-25 16:33 已刷入并启动到桌面，未及复测登录即恢复 Android，中继日志未捕获到 `ANISETTED` 行）用于记录 GSA HTTP 状态码/错误码/响应体。 |
+| **8K 视频静止** | 7680×4320 H.264 High@6.0 无 VT session；`VtHost.cpp` 遗留 `width*height > 4096*2176 → -12910` 硬限制（设备能力 8192×4352）。`a0ea86b` 已去掉该上限（已刷入，未及复测）。 |
+| **640×360 画面波动/撕裂** | 解码与 direct 均成功（6 surfaces、295/295 drop 0、无 stage 错），但显示为横向错位滚动色带、颜色错乱且逐帧变化；`a0ea86b` 增加首个采集面几何诊断（`vt X surf0 ...`，已刷入，未及复测）。 |
 | **Wi‑Fi 速率** | 千兆网络实测约 500 Mbps；尚未查 MCS/NSS/80 MHz/TX 聚合。 |
 | **USB 充电电流** | SDP 上限 400 mA，边亮屏边充会净掉电（`usb-sdp-ma=500` 已请求但未生效）。 |
 | **蓝牙音频路由** | 控制器与配对流程已上线，但耳机音频路由未打通。 |
@@ -166,7 +166,7 @@ type <text> | edl | reboot
 - 认证兼容层只给白名单进程装 hook；新增守护进程注入要同步 AMFI csid 放行与 Keychain 映射，并用回环日志绕过沙箱写文件限制。
 - FairPlayIOKit 必须进 prelink roots 才有 FairPlay 服务；24A446 里 `_kmem_free_external` 需 fixture 绑定，且没有 macOS 26C5035r 的 +4 interior pointer 问题。
 - `unixnu-anisetted` 的 ADI 持久化在 `/private/var/db/unixnu-auth/adi`（0600）；历史日志里的 `0 candidates` 是早期 DNS 未就绪，不代表当前故障。
-- 不要用 CDC 进 9008；恢复 Android 前先准备完整备份与 `tb710fu.py restore-stock`（见报告文档）。
+- 不要用 CDC 进 9008；恢复 Android 直接用完整备份（`restore_full_backup.py`，见下节）：脚本强制校验联想官方 key（拒绝 testkey 链）、写回 `boot_a` slot 属性 `0x77`（bit7=0 可启动，bit7=1 会掉 fastboot），并从主 GPT entries + 备份头重建完整备份 GPT。
 
 ## 恢复 Android
 
@@ -183,7 +183,13 @@ python3 scripts/ipados27-host/restore_full_backup.py --backup <备份目录> --d
 python3 scripts/ipados27-host/restore_full_backup.py --backup <备份目录>
 ```
 
-`restore_full_backup.py` 会先只读保存当前 GPT 与唯一数据分区到 `work/stock-safety/`，然后写回 6 套 LUN 的主/备份 GPT，重新 `printgpt` 确认分区表与备份完全一致，再按备份 LUN/start 写回全部 105 个分区（顺序：其余分区 → super → userdata），每写必读回校验（userdata 默认不读回，可加 `--verify-userdata`）。需要手动进入新鲜 `05c6:9008`；写回 117.8 GiB 约需 1–1.5 小时（主要耗在 102 GB userdata）。详见 [docs/IPADOS27_PORT.md](docs/IPADOS27_PORT.md#恢复-android)。
+写回约束（脚本内置断言，缺一不写）：
+
+1. **联想官方 key，不用 testkey**：备份里的启动链本身就是联想官方 key 签名——`vbmeta_a.bin` / `vbmeta_system_a.bin` / `boot_a.bin` / `recovery_a.bin` 公钥 sha1 `8fcb864f11f53ed11284615fb67685522085d3a2`（Lenovo RSA4096；`vbmeta_a` flags=0、rollback 0；`vbmeta_system_a` rollback 1783209600；`boot_a` rollback 1736035200），`abl_a.bin` 为联想官方 ABL（sha256 `1cdc214a8f5c…`，signer `LENOVO`）。`restore_full_backup.py` 写前用 `avbtool info_image` 校验这 4 个镜像的公钥，不是联想官方 key 就拒绝；写回时会把当前 slot A 的 279 testkey ABL 换回备份的联想官方 `abl_a`，不会留下任何 testkey 签名镜像。
+2. **`boot_a` slot 属性 `0x77`（bit7=0）**：LUN4 GPT `boot_a` 的 `attr>>48` 必须是 `0x77`（bit7=0 可启动、bit6=1 successful、retry=6）。ABL 启动失败后会把该字节写成 `0xF7`（bit7=1，`AB_UNBOOTABLE`），随后 ABL **不读 boot 分区**、直接掉 fastboot。脚本在写回主/备份 GPT 前把 `boot_a` 属性强制为 `0x77` 并重算两级 CRC（备份本来就是 `0x77` 时不改动），写后重新 `printgpt` 再断言 `attr>>48 == 0x77` 且 bit7=0。
+3. **完整备份 GPT 重建**：备份工具的 `gpt_backup<L>.bin` 只存了尾部（从 `alternate_lba - entries_sectors` 读起），而本板备份 GPT 的 entries 实际在 `alternate_lba - 4`（5 扇区：entries + 填充 + 头）。脚本从主 GPT 的 entries 数组 + 备份文件末扇区的备份头重建完整 5 扇区备份 GPT（如 LUN0 `30150651..30150656`、LUN4 `1048571..1048576`），并要求备份文件与重建结果尾部逐字节一致、头/entries CRC 与主 GPT 匹配，避免直接写旧产物造成备份 GPT entries 与头 CRC 不一致（LUN0 在 Plan B 后备份 GPT 已被改成 `unixnu` 布局，必须重建覆盖）。
+
+`restore_full_backup.py` 会先只读保存当前 GPT 与唯一数据分区到 `work/stock-safety/`，然后写回 6 套 LUN 的主/备份 GPT，重新 `printgpt` 确认分区表与备份完全一致，再按备份 LUN/start 写回全部 105 个分区（顺序：其余分区 → super → userdata），每写必读回校验（userdata 默认不读回，可加 `--verify-userdata`）。需要手动进入新鲜 `05c6:9008`；写回 117.8 GiB 约需 1–1.5 小时（主要耗在 102 GB userdata）。2026-12-25 16:42 已在设备上执行正式写回（日志 `log/restore_full_backup.stdout.log` 与 `log/restore_full_backup.log`）。详见 [docs/IPADOS27_PORT.md](docs/IPADOS27_PORT.md#恢复-android)。
 
 > `tb710fu.py restore-stock --backup <备份目录> --package <495 包>` 是另一条路（按原厂 495 重建 GPT、清数据，需要解压原厂包密码）；在已有完整备份的情况下不需要它。
 

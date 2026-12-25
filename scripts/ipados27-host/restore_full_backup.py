@@ -3,16 +3,21 @@
 
 Unlike `tb710fu.py restore` (boot chain + super, and only when the partition table is unchanged) and
 `tb710fu.py restore-stock` (factory 495 package), this writes the complete backup back verbatim:
-  1. LUN0..5 primary and backup GPT from gpt_main<L>.bin / gpt_backup<L>.bin;
-  2. re-reads printgpt and requires the partition table to equal backup.json "table";
+  1. LUN0..5 primary and backup GPT: primary from gpt_main<L>.bin; the backup copy is rebuilt from the
+     main entries + the saved backup header (the backup tool only saved the tail from alt-entries_sectors,
+     while the board keeps the backup entries at alt-4 -> 5-sector copy: entries, padding, header);
+  2. re-reads printgpt and requires the partition table to equal backup.json "table", and LUN4 boot_a
+     attr>>48 == 0x77 (bit7=0 bootable, bit6=1 successful; bit7=1 is AB_UNBOOTABLE -> fastboot);
   3. writes every (<partition>.bin) recorded in backup.json at its saved LUN/start, including super and
      userdata, reading every write back (userdata readback is optional).
-Requires a fresh manual 05c6:9008 (EDL) and never flashes slot B separately: the backup already has both slots
-and the original GPT attributes. Leaves the tablet in 9008 on any failure.
+Only Lenovo official-key signed images are accepted (vbmeta_a / vbmeta_system_a / boot_a / recovery_a
+public key sha1 8fcb864f...); no testkey chain is written. Requires a fresh manual 05c6:9008 (EDL) and
+never flashes slot B separately: the backup already has both slots and the original GPT attributes.
+Leaves the tablet in 9008 on any failure.
 """
-import argparse, hashlib, json, math, os, pathlib, re, shutil, subprocess, sys, tempfile, time
+import argparse, hashlib, json, math, os, pathlib, re, shutil, struct, subprocess, sys, tempfile, time, zlib
 
-ROOT = pathlib.Path(os.environ.get('TB710FU_ROOT', pathlib.Path(__file__).resolve().parents[4]))
+ROOT = pathlib.Path(os.environ.get('TB710FU_ROOT', '/home/jerk/Projects/phoneProjects/TB710FU'))
 HYPER = ROOT / 'repo/tb710fu-hyperos'
 sys.path.insert(0, str(HYPER / 'tools'))
 from tb import layout, sources, backup as backup_mod, flash as flash_mod  # noqa: E402
@@ -22,6 +27,9 @@ SS = SECTOR
 DEFAULT_BACKUP = ROOT / 'repo/UniXNU-tb710fu-iPadOS/work/backup/device-20261205-123859'
 UNIQUE = flash_mod.UNIQUE
 BOOT_LUN = 1  # Lenovo's script: fh_loader --setactivepartition=1 (xbl_a is on LUN1)
+LENOVO_KEY_SHA1 = '8fcb864f11f53ed11284615fb67685522085d3a2'  # Lenovo official RSA4096 (not AOSP testkey)
+OFFICIAL_IMAGES = ('vbmeta_a.bin', 'vbmeta_system_a.bin', 'boot_a.bin', 'recovery_a.bin')
+BOOT_A_ATTR = 0x77  # bit7=0 bootable, bit6=1 successful, retry=6 (companyProject M5 / 2026-12-12)
 
 
 def file_sha256(path, length=None):
@@ -84,6 +92,70 @@ def table_from_parts(parts):
     return {n: {k: p[k] for k in ('lun', 'start', 'sectors')} for n, p in sorted(parts.items())}
 
 
+def patch_boot_a_attr(img, kind, value=BOOT_A_ATTR):
+    """Ensure boot_a slot attribute byte (attr>>48) == value in a main/backup GPT image; recompute CRCs.
+
+    Returns (new_image_bytes, old_attr_byte). `kind` is 'main' (header at sector 1, entries at
+    entries_lba) or 'backup' (image starts at the backup entries, header in the last sector).
+    """
+    img = bytearray(img)
+    if kind == 'main':
+        hdr_off = SECTOR
+        if img[hdr_off:hdr_off + 8] != b'EFI PART':
+            raise ValueError('主 GPT 头缺失')
+        entries_lba, cnt, esz = struct.unpack_from('<QII', img, hdr_off + 72)
+        ent_off = entries_lba * SECTOR
+    else:
+        hdr_off = len(img) - SECTOR
+        if img[hdr_off:hdr_off + 8] != b'EFI PART':
+            raise ValueError('备份 GPT 头缺失')
+        entries_lba, cnt, esz = struct.unpack_from('<QII', img, hdr_off + 72)
+        ent_off = 0
+    target = None
+    for i in range(cnt):
+        off = ent_off + i * esz
+        e = img[off:off + esz]
+        if len(e) < 128 or e[:16] == b'\0' * 16:
+            continue
+        name = e[56:128].decode('utf-16-le', errors='replace').split('\0')[0]
+        if name == 'boot_a':
+            target = off
+            break
+    if target is None:
+        raise ValueError('GPT 里找不到 boot_a 分区项')
+    attr, = struct.unpack_from('<Q', img, target + 48)
+    old = (attr >> 48) & 0xFF
+    if old != value:
+        struct.pack_into('<Q', img, target + 48, (attr & ~(0xFF << 48)) | (value << 48))
+        entries = bytes(img[ent_off:ent_off + cnt * esz])
+        struct.pack_into('<I', img, hdr_off + 88, zlib.crc32(entries) & 0xffffffff)
+        hsize, = struct.unpack_from('<I', img, hdr_off + 12)
+        head = bytearray(img[hdr_off:hdr_off + hsize])
+        head[16:20] = b'\0\0\0\0'
+        struct.pack_into('<I', img, hdr_off + 16, zlib.crc32(bytes(head)) & 0xffffffff)
+        h = bytes(img[hdr_off:hdr_off + hsize])
+        chk = bytearray(h)
+        chk[16:20] = b'\0\0\0\0'
+        if zlib.crc32(chk) & 0xffffffff != struct.unpack_from('<I', h, 16)[0]:
+            raise ValueError('header CRC 自检失败')
+        if zlib.crc32(bytes(img[ent_off:ent_off + cnt * esz])) & 0xffffffff != struct.unpack_from('<I', h, 88)[0]:
+            raise ValueError('entries CRC 自检失败')
+    return bytes(img), old
+
+
+def check_official_key(bdir, errors):
+    """Require the AVB-signed boot-chain images to carry Lenovo's official key (not AOSP testkey)."""
+    avbtool = HYPER / 'tools/avb/avbtool.py'
+    for name in OFFICIAL_IMAGES:
+        r = subprocess.run([sys.executable, str(avbtool), 'info_image', '--image', str(pathlib.Path(bdir) / name)],
+                           capture_output=True, text=True)
+        m = re.search(r'Public key \(sha1\):\s+([0-9a-f]{40})', r.stdout)
+        if not m or m.group(1) != LENOVO_KEY_SHA1:
+            got = m.group(1) if m else '无公钥'
+            errors.append(f'{name}: 公钥 sha1 {got} 不是联想官方 key（{LENOVO_KEY_SHA1}），拒绝写回 testkey 链')
+    return len(OFFICIAL_IMAGES)
+
+
 def build_plan(bdir, st):
     """Validate the backup's GPT images against backup.json and build the write plan (no device access)."""
     bdir = pathlib.Path(bdir)
@@ -92,16 +164,13 @@ def build_plan(bdir, st):
     luns = {int(k): v for k, v in st['luns'].items()}
     gpt_plan, errors = [], []
     # GPT: primary and backup copies of every LUN
-    gpt_names = set()
     by_lun = {}
     for n, p in table.items():
         by_lun.setdefault(p['lun'], {})[n] = (p['start'], p['sectors'])
     for lun in sorted(luns):
         main_name, back_name = f'gpt_main{lun}.bin', f'gpt_backup{lun}.bin'
-        for nm in (main_name, back_name):
-            if nm not in items:
-                errors.append(f'备份里缺 {nm}')
-        if errors:
+        if main_name not in items or back_name not in items:
+            errors.append(f'备份里缺 {main_name} 或 {back_name}')
             continue
         mf, bf = bdir / main_name, bdir / back_name
         try:
@@ -113,6 +182,7 @@ def build_plan(bdir, st):
         n_main = h['entries_lba'] + h['entries_sectors']
         if len(mb) != n_main * SECTOR or len(mb) != items[main_name]['bytes']:
             errors.append(f'{main_name}: 文件 {len(mb)} 字节，GPT 头要求 {n_main * SECTOR} 字节')
+            continue
         try:
             entries = layout.gpt_partitions(mb)
         except Exception as e:
@@ -123,17 +193,59 @@ def build_plan(bdir, st):
                 errors.append(f'LUN{lun}: GPT 有分区但 backup.json table 为空')
         elif entries != by_lun[lun]:
             errors.append(f'LUN{lun}: gpt_main{lun}.bin 的分区表与 backup.json table 不一致')
-        back_start = h['alternate_lba'] - (h['entries_sectors'] + 1) + 1
-        n_back = h['entries_sectors'] + 1
+            continue
+        ent_bytes = mb[h['entries_lba'] * SECTOR:h['entries_lba'] * SECTOR + h['entries_sectors'] * SECTOR]
+        main_ecrc = struct.unpack_from('<I', mb, SECTOR + 88)[0]
+        if zlib.crc32(ent_bytes) & 0xffffffff != main_ecrc:
+            errors.append(f'{main_name}: 主 GPT 的 entries CRC 校验失败')
+            continue
+        # Backup GPT: the backup tool only saved the tail from alt-entries_sectors; on this board the
+        # backup entries live at alt-4 (5-sector copy: entries, padding, header). Rebuild the full copy
+        # from the main entries + the saved backup header, and require the saved tail to match it.
         bb = bf.read_bytes()
-        if len(bb) != n_back * SECTOR or len(bb) != items[back_name]['bytes']:
-            errors.append(f'{back_name}: 文件 {len(bb)} 字节，应为 {(n_back) * SECTOR} 字节')
-        if back_start < 0 or back_start + n_back > luns[lun]:
-            errors.append(f'{back_name}: 写入位置 {back_start}+{n_back} 超出 LUN{lun}（{luns[lun]} 扇区）')
+        bh_off = len(bb) - SECTOR
+        bh = bb[bh_off:bh_off + SECTOR]
+        if bh[:8] != b'EFI PART':
+            errors.append(f'{back_name}: 末扇区不是 GPT 头')
+            continue
+        m_my = struct.unpack_from('<Q', mb, SECTOR + 24)[0]
+        b_my, b_alt = struct.unpack_from('<QQ', bh, 24)
+        b_el, b_cnt, b_esz = struct.unpack_from('<QII', bh, 72)
+        b_ecrc = struct.unpack_from('<I', bh, 88)[0]
+        hchk = bytearray(bh[:92])
+        hchk[16:20] = b'\0\0\0\0'
+        if zlib.crc32(hchk) & 0xffffffff != struct.unpack_from('<I', bh, 16)[0]:
+            errors.append(f'{back_name}: 备份 GPT 头 CRC 校验失败')
+            continue
+        if (b_my != h['alternate_lba'] or b_alt != m_my or b_cnt != h['entries']
+                or b_esz != h['entry_size'] or b_ecrc != main_ecrc):
+            errors.append(f'{back_name}: 备份 GPT 头与主 GPT 不一致（my={b_my} alt={b_alt} '
+                          f'entries={b_cnt}@{b_el} esz={b_esz} ecrc={b_ecrc:#010x}/{main_ecrc:#010x}）')
+            continue
+        full_sectors = b_my - b_el + 1
+        if full_sectors < h['entries_sectors'] + 1 or full_sectors > 8:
+            errors.append(f'{back_name}: 备份 GPT 区间 {b_el}..{b_my} 不合理')
+            continue
+        full = bytearray(full_sectors * SECTOR)
+        full[:len(ent_bytes)] = ent_bytes
+        full[(full_sectors - 1) * SECTOR:] = bh
+        if len(bb) > len(full) or bytes(full[-len(bb):]) != bb:
+            errors.append(f'{back_name}: 备份尾部与重建的备份 GPT 不一致（不能安全写回）')
+            continue
+        main_bytes, back_bytes = bytes(mb), bytes(full)
+        boot_attr = None
+        if lun == 4:
+            try:
+                main_bytes, old_m = patch_boot_a_attr(main_bytes, 'main')
+                back_bytes, old_b = patch_boot_a_attr(back_bytes, 'backup')
+            except ValueError as e:
+                errors.append(f'LUN4: {e}')
+                continue
+            boot_attr = (old_m, old_b)
         gpt_plan.append({'lun': lun, 'main': main_name, 'back': back_name,
-                         'main_sectors': n_main, 'back_start': back_start, 'back_sectors': n_back,
-                         'nds': luns[lun]})
-        gpt_names.update((main_name, back_name))
+                         'main_bytes': main_bytes, 'back_bytes': back_bytes,
+                         'main_sectors': n_main, 'back_start': b_el, 'back_sectors': full_sectors,
+                         'nds': luns[lun], 'boot_attr': boot_attr})
     # partitions
     parts_plan = []
     for name, p in sorted(table.items(), key=lambda kv: (kv[1]['lun'], kv[1]['start'])):
@@ -226,11 +338,13 @@ def main():
 
     serial = (st.get('device') or {}).get('chip_serial')
     gpt_plan, parts_plan, errors = build_plan(bdir, st)
+    key_checked = check_official_key(bdir, errors)
     if errors:
         print('备份/GPT 计划校验失败：')
         for e in errors[:30]:
             print('  -', e)
         raise SystemExit(1)
+    print(f'官方 key 校验：{key_checked} 个镜像均为联想官方公钥 sha1 {LENOVO_KEY_SHA1}（非 testkey）')
 
     total = sum(p['bytes'] for p in parts_plan)
     user = next((p for p in parts_plan if p['name'] == 'userdata'), None)
@@ -240,8 +354,12 @@ def main():
     print(f'备份时的芯片序列号：{serial}，当前槽：{st.get("slot")}')
     print('GPT 写入计划：')
     for g in gpt_plan:
+        extra = ''
+        if g['boot_attr']:
+            extra = (f'；boot_a attr>>48 备份主/备 {g["boot_attr"][0]:#04x}/{g["boot_attr"][1]:#04x}'
+                     f' → 写回 {BOOT_A_ATTR:#04x}（bit7=0 可启动）')
         print(f'  LUN{g["lun"]}: 主 GPT 0..{g["main_sectors"]} 扇区，备份 GPT {g["back_start"]}..'
-              f'{g["back_start"] + g["back_sectors"]} 扇区（LUN 共 {g["nds"]} 扇区）')
+              f'{g["back_start"] + g["back_sectors"]} 扇区（LUN 共 {g["nds"]} 扇区）{extra}')
     print(f'分区写入计划（共 {len(parts_plan)} 个；顺序：其余分区 → super → userdata）：')
     by_name = {p['name']: p for p in parts_plan}
     for nm in sorted(n for n in by_name if n not in ('super', 'userdata')):
@@ -306,8 +424,11 @@ def main():
         # 1) GPT
         for g in gpt_plan:
             for kind, start, sectors in (('main', 0, g['main_sectors']), ('back', g['back_start'], g['back_sectors'])):
-                path = str(bdir / g[kind])
-                sha = file_sha256(path)
+                data = g[f'{kind}_bytes']
+                path = os.path.join(tmpdir, f'gpt_{kind}{g["lun"]}.bin')
+                with open(path, 'wb') as f:
+                    f.write(data)
+                sha = hashlib.sha256(data).hexdigest()
                 print(f'  写 LUN{g["lun"]} {kind} GPT（扇区 {start}，{sectors} 扇区）…', flush=True)
                 src.edl('ws', start, path, f'--lun={g["lun"]}')
                 p = {'lun': g['lun'], 'start': start, 'sectors': sectors, 'bytes': sectors * SECTOR}
@@ -321,7 +442,15 @@ def main():
         dup = sorted(n for n in st['table'] if src.names_count.get(n, 0) != 1)
         if dup:
             raise sources.SourceError(f'写完 GPT 后这些分区名在 GPT 里不是唯一：{dup}')
-        print('  GPT 写入完成，重新读出的分区表与备份一致', flush=True)
+        boot = parts.get('boot_a')
+        if not boot:
+            raise sources.SourceError('写完 GPT 后 printgpt 里没有 boot_a：停止，平板留在 9008')
+        attr = (boot['flags'] >> 48) & 0xFF
+        if attr != BOOT_A_ATTR:
+            raise sources.SourceError(f'boot_a 槽位属性 attr>>48={attr:#04x}，不是 {BOOT_A_ATTR:#04x}'
+                                      f'（bit7 {"仍置位" if attr & 0x80 else "不对"}）：停止，平板留在 9008')
+        print(f'  GPT 写入完成，重新读出的分区表与备份一致；boot_a attr>>48={attr:#04x}'
+              f'（bit7=0 可启动，bit6=1 successful）', flush=True)
 
         # 2) partitions: everything except super/userdata first, then super, then userdata
         write_order = [p for p in order if p['name'] != 'super']

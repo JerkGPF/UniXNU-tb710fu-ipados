@@ -6,7 +6,7 @@
 ## 当前 Gate（2026-12-25）
 
 - **已硬件验证**：原生 iPadOS 27.0.1 启动到 SpringBoard；120 Hz DPU + NativeMetal（零 Vulkan）；触控/虚拟键盘；Wi‑Fi 自动连接 + DHCP + Safari 上网；蓝牙 HCI/BlueTool；音频输出；电池/充电遥测；Iris33 视频解码 4K50/1080 direct；自动锁屏/熄屏背光；Data 持久化；CDC 诊断台。
-- **最后构建**：`a0ea86b`（kernel CI run `51752583840`，userland 来自 `10e0fda`）——含认证日志回环中继、去掉 8K 的 4096×2176 硬上限、640×360 采集面几何诊断。
+- **最后构建**：`a0ea86b`（kernel CI run `51752583840`，userland 来自 `10e0fda`）——含认证日志回环中继、去掉 8K 的 4096×2176 硬上限、640×360 采集面几何诊断；2026-12-25 16:33 已只刷 slot A 并启动到桌面（随后进入 9008 恢复 Android）。
 - **已刷入并确认的关键版本**：`c667b5b`（Wi‑Fi 自动连接 + vmm 过滤）、`45d4942`（FairPlayIOKit prelink）、`10e0fda`（认证诊断日志）。
 - **Bootargs**：999 B（上限 1016 B），保留 `offline-key-events=1`、`vsync=120`、`appsync=1`、`sheng-data-persist=2`、`aks=1 aks-sls=3`。
 - **Flash 范围**：仅 slot A 的 `boot_a` / `vendor_boot_a` / `vbmeta_a`（LUN4）；LUN0 / GPT / ABL / bootloader / Data 不写。
@@ -22,8 +22,8 @@
 
 ## 未修复 / 只用记录现象（本轮结束后不再修）
 
-- **App Store**：主页白屏（仅 5 个原生按钮）；输入账号密码后长时间转圈 → 弹「验证失败 / 发生未知错误(位置错误)」；登录窗口出现慢。网络正常（Safari 可开 apple.com/baidu.com），`fairplayd.A2`/`akd`/`amsaccountsd`/`appstored`/`storekitd`/`anisetted` 均存活，ADI 已持久化（636 B），`GET / -> 200 OK`。问题在 GSA/商店认证链路；`a0ea86b` 中继日志待刷后复现采集。
-- **视频**：8K 7680×4320 原本被 `VtHost` 4096×2176 硬限制拒绝（已在 `a0ea86b` 去限，待验证）；640×360 direct 解码 295/295 drop 0 但显示横向错位色带/颜色错乱（采集面几何诊断待验证）。
+- **App Store**：主页白屏（仅 5 个原生按钮）；输入账号密码后长时间转圈 → 弹「验证失败 / 发生未知错误(位置错误)」；登录窗口出现慢。网络正常（Safari 可开 apple.com/baidu.com），`fairplayd.A2`/`akd`/`amsaccountsd`/`appstored`/`storekitd`/`anisetted` 均存活，ADI 已持久化（636 B），`GET / -> 200 OK`。问题在 GSA/商店认证链路；`a0ea86b` 已刷入启动，但未及复测登录即恢复 Android（中继日志 `ANISETTED` 命中 0 次）。
+- **视频**：8K 7680×4320 原本被 `VtHost` 4096×2176 硬限制拒绝（已在 `a0ea86b` 去限，未及复测）；640×360 direct 解码 295/295 drop 0 但显示横向错位色带/颜色错乱（采集面几何诊断已加入，未及复测）。
 - **Wi‑Fi 速率**：千兆约 500 Mbps（未查 MCS/NSS/80 MHz/TX 聚合）。
 - **USB 充电**：SDP 400 mA，亮屏时净掉电。
 - **蓝牙音频**：配对/路由未完成。
@@ -32,5 +32,5 @@
 
 ## 下一步
 
-- 刷入 `a0ea86b` 后仅采集现象（App Store 登录中继日志、8K/640 视频结果），整理归档 → 用完整备份（含完整 GPT + 全部分区 + userdata，117 项已全量 SHA256 校验通过）经 `restore_full_backup.py` 直接写回 Android，无需 495 包。
+- 2026-12-25 16:42 起已用完整备份（117 项全量 SHA256 通过，含 6 套 GPT + 105 分区 + userdata）经 `restore_full_backup.py` 直接写回 Android（无需 495 包；脚本强制联想官方 key 校验、`boot_a` attr `0x77`（bit7=0）、重建完整 5 扇区备份 GPT）；日志 `log/restore_full_backup.stdout.log`。
 - 后续可选方向（供他人继续）：商店认证链路（GSA HTTP 错误码 / `akd` 设备身份）、`appsync` 运行时 + `unixnu-fpdec`、视频 direct 小尺寸采集面、Wi‑Fi 速率、USB SDP 电流、蓝牙音频。
