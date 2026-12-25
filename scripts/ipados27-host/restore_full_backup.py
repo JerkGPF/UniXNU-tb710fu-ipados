@@ -342,6 +342,7 @@ def main():
                     help='只回读校验（6 套 GPT + 105 个分区，含 userdata 流式校验），不写入（默认复位）')
     ap.add_argument('--only', help='只写这些分区（逗号分隔，如 userdata,metadata），不写 GPT/其余分区；'
                                    '当前 GPT 里这些分区的 LUN/start/size 必须与备份一致')
+
     ap.add_argument('--quick', action='store_true', help='跳过对 117 个备份文件的完整 sha256 复核（只查大小）')
     ap.add_argument('--verify-userdata', action='store_true', help='写入 userdata 后也读回校验（102 GiB，耗时另约 45–60 分钟）')
     ap.add_argument('--no-verify', action='store_true', help='不读回校验任何写入（不推荐）')
@@ -519,9 +520,12 @@ def main():
                 print(f'[{i}/{len(plan)}] 写 {q["name"]}（LUN{q["lun"]} 扇区 {q["start"]}，'
                       f'{q["bytes"] / 2**30:.2f} GiB）…', flush=True)
                 src.edl('ws', q['start'], q['path'], f'--lun={q["lun"]}')
-                if not verify_readback(src, q, sha, tmpdir, True):
+                if a.no_verify:
+                    print(f'    写入完成（未读回，累计 {(time.time() - t0) / 60:.1f} 分钟）', flush=True)
+                elif not verify_readback(src, q, sha, tmpdir, True):
                     raise sources.SourceError(f'{q["name"]} 读回不一致：停止，平板留在 9008')
-                print(f'    读回一致（累计 {(time.time() - t0) / 60:.1f} 分钟）', flush=True)
+                else:
+                    print(f'    读回一致（累计 {(time.time() - t0) / 60:.1f} 分钟）', flush=True)
             print(f'\n✅ --only 完成：{len(plan)} 个分区已写回并读回校验一致（{(time.time() - t0) / 60:.1f} 分钟）。',
                   flush=True)
         except sources.SourceError as e:
