@@ -82,7 +82,9 @@ class RawEdl:
         self.edl('rs', start, count, path, f'--lun={lun}')
 
     def reread_parts(self):
-        return layout.parse_printgpt(self.edl('printgpt', ok=r'Parsing Lun 0'))
+        out = self.edl('printgpt', ok=r'Parsing Lun 0')
+        self.names_count = layout.printgpt_name_counts(out)
+        return layout.parse_printgpt(out)
 
     def reset(self):
         self.edl('reset', '--resetmode=reset')

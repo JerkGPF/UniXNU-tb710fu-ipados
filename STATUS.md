@@ -32,5 +32,5 @@
 
 ## 下一步
 
-- 2026-12-25 16:42 起已用完整备份（117 项全量 SHA256 通过，含 6 套 GPT + 105 分区 + userdata）经 `restore_full_backup.py` 直接写回 Android（无需 495 包；脚本强制联想官方 key 校验、`boot_a` attr `0x77`（bit7=0）、重建完整 5 扇区备份 GPT）；日志 `log/restore_full_backup.stdout.log`。
+- 2026-12-25 16:42 起已用完整备份（117 项全量 SHA256 通过，含 6 套 GPT + 105 分区 + userdata）经 `restore_full_backup.py` 直接写回 Android（无需 495 包；脚本强制联想官方 key 校验、`boot_a` attr `0x77`（bit7=0）、重建完整 5 扇区备份 GPT）；首轮 GPT 写后名称计数未刷新被拦，修正后 16:51 在同一 9008 会话续跑（`--quick --allow-missing-serial`），正在写 105 个分区（userdata 95.5 GiB 最后）。日志 `log/restore_full_backup.stdout.log`。
 - 后续可选方向（供他人继续）：商店认证链路（GSA HTTP 错误码 / `akd` 设备身份）、`appsync` 运行时 + `unixnu-fpdec`、视频 direct 小尺寸采集面、Wi‑Fi 速率、USB SDP 电流、蓝牙音频。

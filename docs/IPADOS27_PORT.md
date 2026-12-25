@@ -129,7 +129,7 @@ python3 scripts/ipados27-host/restore_full_backup.py --backup <完整备份目�
 8. 按备份的 LUN/start 写回全部 105 个分区：顺序为「除 super/userdata 外全部分区（启动链、固件、system 相关小分区、metadata 等）→ super（19.0 GiB）→ userdata（95.5 GiB）」；每个文件写入前复核 sha256，写完读回校验（`--no-verify` 可关闭；`--verify-userdata` 可让 userdata 也读回，额外约 45–60 分钟）。
 9. 全部完成后 `setbootablestoragedrive 1`、清除本项目刷入记录、复位重启进入备份里的 Android。任一步失败都不复位、留在 9008 并写完整日志到 `log/restore_full_backup.log`。
 
-2026-12-25 16:42 起已在本机设备上执行正式写回（`python3 -u work/tools/restore_full_backup.py --yes`，stdout `log/restore_full_backup.stdout.log`，edl 日志 `log/restore_full_backup.log`）。
+2026-12-25 16:42 起已在本机设备上执行正式写回（`python3 -u work/tools/restore_full_backup.py --yes`，stdout `log/restore_full_backup.stdout.log`，edl 日志 `log/restore_full_backup.log`）。首轮在写完 6 套 GPT 后被「分区名不是唯一」检查拦下：`RawEdl.names_count` 是首次连接的 `printgpt` 快照，GPT 写完后未刷新，旧表里不存在的 7 个分区（metadata/pstoredump/rawdump/super/userdata/vbmeta_system_a/b）计数为 0。已修 `reread_parts()` 在重新 `printgpt` 时同步刷新 `names_count`；首轮只写了 GPT（未动数据分区），读回确认分区表已与备份完全一致、`boot_a attr=0x77`。16:51 在同一 9008 会话以 `--quick --allow-missing-serial --yes` 续跑（备份 sha256 数分钟前刚全量校验，序列号首轮已核对 `44826704ebc`），从第 1 个分区开始写回。
 
 预计耗时：备份 117.8 GiB 在 9008 下约 30–40 MiB/s，正式写回约 1–1.5 小时（主要耗在 102 GB userdata）；`--quick` 可跳过恢复前对 117 个文件的 sha256 复核（此前已全量校验通过）。恢复后首次开机会慢一些（重新校验/挂载数据），桌面与用户数据回到 2026-12-05 备份状态。
 
