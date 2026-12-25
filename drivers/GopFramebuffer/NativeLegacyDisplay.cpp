@@ -40,6 +40,7 @@ extern "C" void native_legacy_client_enter(task_t,uint32_t);
 extern "C" void native_legacy_client_observed(IOReturn,IOUserClient *);
 extern "C" void native_legacy_pm_observed(unsigned,IOReturn,unsigned long);
 extern "C" void native_legacy_power_transition(bool on);
+extern "C" void native_legacy_power_state_request(bool on);
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
 extern "C" void vc_progress_set(boolean_t enable,uint32_t vc_delay);   // osfmk/console/video_console.h
 #endif
@@ -1750,11 +1751,12 @@ public:
     }
     // iPadOS asks the display family to switch power through the user client's state
     // request (logged as "request_power_change ... powerstate 0/1"); this virtual is
-    // the original family's state setter. Drive the backlight from that explicit
-    // request instead of inferring sleep from transient compositor blank swaps.
+    // the original family's state setter. Route it through the sheng-style display
+    // state machine so it takes the same blank/surface frame-gated edges as the
+    // compositor swaps instead of bypassing them with an immediate backlight switch.
     int applyStateRequest(OriginalLegacyStateRequest *request,bool powered) override {
         const int rc=IOMobileFramebufferLegacy::applyStateRequest(request,powered);
-        if(rc==0 && request && !request->skipPowered) native_legacy_power_transition(request->powered!=0);
+        if(rc==0 && request && !request->skipPowered) native_legacy_power_state_request(request->powered!=0);
         return rc;
     }
     IOReturn setPowerState(unsigned long ordinal,IOService *device) override {

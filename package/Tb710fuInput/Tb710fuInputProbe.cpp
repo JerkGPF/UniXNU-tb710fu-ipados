@@ -2614,6 +2614,10 @@ void keys_loop(void)
                 wakePromoteReason = nullptr;
                 holdUntilNs = 0;
                 __atomic_store_n(&gWakeHidHoldUntilNs, 0ull, __ATOMIC_RELEASE);
+                /* A new power-key press cancels any pending wake HID retry from the
+                 * previous wake: otherwise locking within 1.5 s of a wake let the retry
+                 * tap wake the display again, seen as a backlight flicker on lock. */
+                __atomic_store_n(&gWakeRetryAtNs, 0ull, __ATOMIC_RELEASE);
                 if (display_is_off()) {
                     pwrWoke = true;
                     if (__atomic_load_n(&gSleepTransition, __ATOMIC_ACQUIRE) != 0u &&

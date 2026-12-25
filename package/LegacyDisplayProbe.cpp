@@ -174,9 +174,11 @@ volatile uint32_t native_legacy_frame_count;
 volatile uint32_t native_legacy_panel_blanked;
 extern "C" bool tb710fu_backlight_power(bool on) __attribute__((weak_import));
 extern "C" bool tb710fu_backlight_is_off(void) __attribute__((weak_import));
-// The original display family's state request is the only authority for panel
-// power (NativeLegacyDisplay::applyStateRequest). Switch the SY7758 backlight
-// immediately with powerstate 0/1 instead of inferring sleep from blank swaps.
+extern "C" volatile uint32_t native_legacy_swapstat[16];
+// The original display family's state request drives the panel power edges
+// (NativeLegacyDisplay::applyStateRequest). Switch the SY7758 backlight
+// immediately with powerstate 0/1; the swap-driven state machine below applies
+// the same edge model as sheng's sheng_backlight_display.
 static int gNativeLegacyPowerState = -1;
 extern "C" void native_legacy_power_transition(bool on) {
     const int next = on ? 1 : 0;
@@ -189,6 +191,79 @@ extern "C" void native_legacy_power_transition(bool on) {
     const bool applied = &tb710fu_backlight_power ? tb710fu_backlight_power(on) : false;
     if (applied) __atomic_store_n(&gNativeLegacyPowerState, next, __ATOMIC_RELEASE);
     printf("TB710FU GopDisplay: pm transition -> %s applied=%u\n", on ? "ON" : "OFF", applied ? 1u : 0u);
+}
+// Display on/off state machine ported from sheng (LidClamshell.h
+// lid_display_from_swap + AppleARMBacklight.cpp sheng_backlight_display):
+// an accepted blank swap (reason 5) turns the panel dark at once; after that an
+// accepted real surface swap (reason 0) keeps the panel dark until the display
+// has shown new frames (two swapstat edges) or 1500 ms pass, so blank/surface
+// alternation during lock and wake no longer flickers the SY7758 backlight.
+static thread_call_t gSwapOffCall;
+static thread_call_t gSwapWakeCall;
+static uint32_t gSwapDisplayOn = 1u;
+static uint32_t gSwapDisplayOff = 0u;
+static uint32_t gSwapWaking = 0u;
+static uint32_t gSwapWakeFrames = 0u;
+static uint64_t gSwapWakeAtUs = 0u;
+
+static uint32_t swapShownFrames(void) {
+    return native_legacy_swapstat[7] + native_legacy_swapstat[9] + native_legacy_swapstat[10];
+}
+static void swapPowerOffCall(thread_call_param_t, thread_call_param_t) {
+    if (__atomic_load_n(&gSwapDisplayOff, __ATOMIC_ACQUIRE))
+        native_legacy_power_transition(false);
+}
+static void swapWakeTick(thread_call_param_t, thread_call_param_t) {
+    if (!__atomic_load_n(&gSwapWaking, __ATOMIC_ACQUIRE)) return;
+    const uint32_t frames = swapShownFrames();
+    const uint32_t delta = frames - gSwapWakeFrames;
+    const uint64_t ms = (probeNowUs() - gSwapWakeAtUs) / 1000ull;
+    if (delta < 2u && ms < 1500ull) {
+        uint64_t at = 0;
+        clock_interval_to_deadline(20, kMillisecondScale, &at);
+        if (gSwapWakeCall) thread_call_enter_delayed(gSwapWakeCall, at);
+        return;
+    }
+    __atomic_store_n(&gSwapWaking, 0u, __ATOMIC_RELEASE);
+    const bool on = __atomic_load_n(&gSwapDisplayOn, __ATOMIC_ACQUIRE) != 0u;
+    if (on) {
+        __atomic_store_n(&gSwapDisplayOff, 0u, __ATOMIC_RELEASE);
+        native_legacy_power_transition(true);
+    }
+    printf("TB710FU GopDisplay: backlight wake frames_delta=%u ms=%llu on=%u\n",
+           delta, (unsigned long long)ms, on ? 1u : 0u);
+}
+static void swapDisplayDark(void) {
+    __atomic_store_n(&gSwapDisplayOn, 0u, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&gSwapDisplayOff, 1u, __ATOMIC_ACQ_REL)) return;
+    __atomic_store_n(&gSwapWaking, 0u, __ATOMIC_RELEASE);
+    if (!gSwapOffCall) gSwapOffCall = thread_call_allocate(swapPowerOffCall, nullptr);
+    if (gSwapOffCall) thread_call_enter(gSwapOffCall);
+    else native_legacy_power_transition(false);
+    printf("TB710FU GopDisplay: compositor blank, backlight off\n");
+}
+static void swapDisplayOnEdge(void) {
+    if (__atomic_load_n(&gSwapDisplayOn, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_exchange_n(&gSwapDisplayOn, 1u, __ATOMIC_ACQ_REL) ||
+        !__atomic_load_n(&gSwapDisplayOff, __ATOMIC_ACQUIRE)) return;
+    gSwapWakeFrames = swapShownFrames();
+    gSwapWakeAtUs = probeNowUs();
+    __atomic_store_n(&gSwapWaking, 1u, __ATOMIC_RELEASE);
+    if (!gSwapWakeCall) gSwapWakeCall = thread_call_allocate(swapWakeTick, nullptr);
+    if (gSwapWakeCall) {
+        uint64_t at = 0;
+        clock_interval_to_deadline(20, kMillisecondScale, &at);
+        thread_call_enter_delayed(gSwapWakeCall, at);
+    } else {
+        __atomic_store_n(&gSwapWaking, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSwapDisplayOff, 0u, __ATOMIC_RELEASE);
+        native_legacy_power_transition(true);
+    }
+    printf("TB710FU GopDisplay: surface after blank, waiting for frames\n");
+}
+extern "C" void native_legacy_power_state_request(bool on) {
+    if (on) swapDisplayOnEdge();
+    else swapDisplayDark();
 }
 /* Scanout copy pacing (ported from GopDisplaySupport.cpp c05c6e6): the CPU copy writes the same
  * single GOP buffer the DPU fetches from. Starting it at an arbitrary point in the scan shows a
@@ -329,8 +404,8 @@ volatile uint32_t native_legacy_frame_time[NATIVE_LEGACY_FRAMES];
 volatile uint64_t native_legacy_frame_stats[NATIVE_LEGACY_FRAMES][5];
 static uint64_t frameEpoch;
 // Backlight power follows the panel power edges: the compositor's accepted blank swap
-// (reason 5) turns it off, an accepted real surface swap (reason 0) turns it on, and the
-// explicit display state request (applyStateRequest) drives it when not skipped.
+// (reason 5) turns it off; an accepted surface swap (reason 0) or explicit state request
+// starts the frame-gated wake path, as sheng_backlight_display does.
 void native_legacy_frame_observed(unsigned kind,uint64_t count,uint64_t minx,uint64_t miny,uint64_t maxx,uint64_t maxy) {
     (void)__atomic_exchange_n(&native_legacy_panel_blanked, kind ? 1u : 0u, __ATOMIC_ACQ_REL);
     uint32_t n=native_legacy_frame_count;
@@ -440,13 +515,11 @@ extern "C" unsigned native_legacy_prepare_report(char *out,unsigned cap) {
 }
 void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const void *request,const void *surface) {
     if(accepted) {
-        // Same model as sheng lid_display_from_swap and the tb710fu reference
-        // native_legacy_blank_power: the compositor's blank swap (reason 5) is the
-        // panel-dark edge and a real surface swap (reason 0) is the presentation
-        // edge. Explicit state requests can carry skipPowered, so they are not the
-        // only authority for the SY7758 backlight.
-        if(reason==5u)native_legacy_power_transition(false);
-        else if(reason==0u)native_legacy_power_transition(true);
+        // Same model as sheng lid_display_from_swap: the compositor's blank swap
+        // (reason 5) is the panel-dark edge and a real surface swap (reason 0)
+        // enters the frame-gated wake path of sheng_backlight_display.
+        if(reason==5u)swapDisplayDark();
+        else if(reason==0u)swapDisplayOnEdge();
         native_legacy_swap_stage(0);
     }
     if(accepted)native_legacy_swap_accepted_count=native_legacy_swap_accepted_count+1;
@@ -461,8 +534,7 @@ volatile uint64_t native_legacy_copy_n,native_legacy_copy_last,native_legacy_cop
 /* A frame reached the panel: after a compositor blank the backlight comes back on. Called from the CPU copy's
  * timing hook and from the DPU direct-scanout path (dpu-scanout=2), which never copies. */
 extern "C" void native_legacy_panel_frame_observed(void) {
-    // Only track the blank state here. Backlight on/off is owned by the explicit
-    // display power request (applyStateRequest -> native_legacy_power_transition).
+    // Frame visibility only; backlight edges are driven by the swap state machine.
     (void)__atomic_exchange_n(&native_legacy_panel_blanked, 0u, __ATOMIC_ACQ_REL);
 }
 void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
