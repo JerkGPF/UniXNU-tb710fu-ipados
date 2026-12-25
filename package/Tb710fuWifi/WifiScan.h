@@ -15,23 +15,18 @@
 
 #define SHENG_WIFI_CAPS_BYTES 12u
 // TKIP, AES, AES-CCM, power management, short slot and preamble, WPA1, WPA2, WME, short guard interval at 20 MHz, scans that name
-// networks, the end of a scan reported by the scan-done event, 802.11w MFP and WPA3-SAE (WEP bit 0 stays off).
+// networks and the end of a scan reported by the scan-done event (WEP bit 0 stays off). MFP (48/49) and SAE (75/76) are not
+// advertised: this station is WPA2-PSK, and advertising them makes CoreWiFi build WPA3/PMF joins it refuses (hakios iPadOS 27).
 #define SHENG_WIFI_CAP_TKIP 1u
 #define SHENG_WIFI_CAP_WPA1 13u
 #define SHENG_WIFI_CAP_NAMED_SCAN 22u
 #define SHENG_WIFI_CAP_SCAN_DONE_EVENT 46u
-#define SHENG_WIFI_CAP_MFP_CAPABLE 48u
-#define SHENG_WIFI_CAP_MFP_REQUIRED 49u
-#define SHENG_WIFI_CAP_SAE 75u
-#define SHENG_WIFI_CAP_SAE_SHA256 76u
 
 static inline void sheng_wifi_caps_fill(uint8_t caps[SHENG_WIFI_CAPS_BYTES])
 {
     static const uint8_t has[] = {
         SHENG_WIFI_CAP_TKIP, 2, 3, 6, 9, 10, SHENG_WIFI_CAP_WPA1, 14, 17, 19,
         SHENG_WIFI_CAP_NAMED_SCAN, SHENG_WIFI_CAP_SCAN_DONE_EVENT,
-        SHENG_WIFI_CAP_MFP_CAPABLE, SHENG_WIFI_CAP_MFP_REQUIRED,
-        SHENG_WIFI_CAP_SAE, SHENG_WIFI_CAP_SAE_SHA256,
     };
     memset(caps, 0, SHENG_WIFI_CAPS_BYTES);
     for (size_t i = 0; i < sizeof has; ++i) caps[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));

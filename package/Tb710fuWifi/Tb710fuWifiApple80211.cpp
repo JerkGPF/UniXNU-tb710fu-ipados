@@ -85,6 +85,10 @@ enum {
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
   kRadioInfo = 54, kMcs = 57, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207, kHwSupportedChannels = 254,
   kAbortScan = 382, kBeaconScanCache = 390, kUserspaceP2POptions = 389, kVirtualIfState = 503, kDeviceTypeInDhcpAllow = 552, kProtocolCleanupComplete = 560, kConnectionId = 563, kHasBattery = 566,
+  // iPadOS 27 wifid state hints (names from IO80211's gAppleIoucIndexToString, via the hakios driver)
+  kDisplayState = 365, kSetProperty = 383, kGatewayAddress = 450, kMovingNetwork = 471, kMimoConfig = 473,
+  kHeartbeat = 481, kExternalPowerState = 483, kAppState = 485, kInfraEnumerated = 512, kFilterMonitorEvents = 564,
+  kDeviceOrientation = 571, kAccessoryState = 572, kRealTime3PartyApp = 582,
 };
 // The scan request's type field (offset 0x34): 3 asks for the results already held; the framework reads them at once, without waiting
 // for the scan-done event.
@@ -927,6 +931,13 @@ int apple80211(bool set, apple80211req &rq) {
     }
     case kScanCacheClear: case kLocale: case kCountryCode: case kAuthType: case kCipherKey: return 0;
     case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
+    // wifid reports the surroundings as state sets (display, charger, foreground app, orientation, heartbeat, ...).
+    // Refusing them made wifid retry the same set dozens of times (e.g. external power state 483 and app state
+    // 485) and take the driver for one that did not keep up; accept them as no-ops like the hakios iPadOS 27 driver.
+    case kDisplayState: case kSetProperty: case kGatewayAddress: case kMovingNetwork: case kMimoConfig:
+    case kHeartbeat: case kExternalPowerState: case kAppState: case kInfraEnumerated:
+    case kFilterMonitorEvents: case kDeviceOrientation: case kAccessoryState: case kRealTime3PartyApp:
+      return 0;
     // Newer tablet/phone wireless stacks send these during startup. They are
     // P2P/AWDL options and a battery hint (no P2P/AWDL interface here): accept
     // them like the reference driver so the Wi-Fi daemon completes init instead
@@ -973,7 +984,7 @@ int apple80211(bool set, apple80211req &rq) {
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
   case kPowerSave: return answer_value(rq, __atomic_load_n(&gPowerSaveMode, __ATOMIC_ACQUIRE));
-  case kCardCaps:   // bitmap (WifiScan.h): named scans (22) and the scan-done event (46), plus the WPA/WPA2/MFP/SAE capabilities.
+  case kCardCaps:   // bitmap (WifiScan.h): WPA/WPA2, named scans (22) and the scan-done event (46); no MFP/SAE.
     sheng_wifi_caps_fill(out.raw);
     return answer_bytes(rq, out.raw, SHENG_WIFI_CAPS_BYTES);
   case kPhyMode: w[0] = 1; w[1] = 0x1u | 0x2u | 0x4u | 0x8u | 0x10u | 0x80u | 0x100u | 0x200u;
@@ -983,9 +994,10 @@ int apple80211(bool set, apple80211req &rq) {
   case kChannel: if (st.state < NW_STA_AUTH) return ENOENT; w[0] = 1; fill_channel(*reinterpret_cast<channel *>(out.raw + 4), st.freq_mhz); return copy_out(rq, w, 16);
   // macOS 26C5035r / 24A446 uses signed dBm RSSI bounds for auto-join; without them,
   // the wireless daemon keeps a positive threshold and rejects all negative dBm APs.
+  // least/most are wifid's own defaults (-19/65) and the threshold -80 dBm (hakios iPadOS 27).
   case kRssiBounds: {
     if (rq.req_len < 16) return EINVAL;
-    const int32_t bounds[4] = { 1, -127, 0, -80 };
+    const int32_t bounds[4] = { 1, -19, 65, -80 };
     return copy_out(rq, bounds, sizeof bounds); }
   case kRssi: case kNoise: {   // {version, radios, unit (0: dBm), per chain[4], aggregate, extension per chain[4], its aggregate}
     if (type == kRssi && st.state != NW_STA_UP) return ENOENT;
