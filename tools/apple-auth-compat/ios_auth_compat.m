@@ -101,6 +101,71 @@ unixnu_monotonic_ms(void)
  * readable over the CDC shell. Capped per process so a hot loop cannot fill it. */
 static int g_dbg_lines = 0;
 
+/* Sandboxed daemons (akd, appstored, amsaccountsd, storekitd, ...) cannot write
+ * the log files; hand the line to unixnu-anisetted on loopback, which echoes
+ * the request path to its launchd log. Non-blocking, bounded, best effort. */
+static void
+unixnu_dbg_relay(const char *line)
+{
+    static const char hex[] = "0123456789abcdef";
+    char url[900];
+    size_t o = 0u;
+    memcpy(url, "/dbg/", 5u);
+    o = 5u;
+    for (const unsigned char *p = (const unsigned char *)line; *p != '\0' && o + 4u < sizeof(url); p++) {
+        unsigned char ch = *p;
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+            ch == '.' || ch == '_' || ch == '-' || ch == ':' || ch == ',' || ch == '=') {
+            url[o++] = (char)ch;
+        } else if (ch == ' ' || ch == '\n' || ch == '\t') {
+            url[o++] = '_';
+        } else {
+            url[o++] = '%';
+            url[o++] = hex[ch >> 4];
+            url[o++] = hex[ch & 0x0fu];
+        }
+    }
+    url[o] = '\0';
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) {
+        (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(6969);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+    if (rc != 0 && errno != EINPROGRESS) {
+        close(fd);
+        return;
+    }
+    if (rc != 0) {
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+        if (poll(&pfd, 1, 150) <= 0) {
+            close(fd);
+            return;
+        }
+        int so_err = 0;
+        socklen_t elen = sizeof(so_err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &elen) != 0 || so_err != 0) {
+            close(fd);
+            return;
+        }
+    }
+    char req[1024];
+    int n = snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", url);
+    if (n > 0 && (size_t)n < sizeof(req)) {
+        ssize_t w = send(fd, req, (size_t)n, 0);
+        (void)w;
+    }
+    close(fd);
+}
+
 static void
 unixnu_dbg_log(const char *fmt, ...)
 {
@@ -128,17 +193,25 @@ unixnu_dbg_log(const char *fmt, ...)
         buf[len] = '\0';
     }
     char home_path[512];
-    home_path[0] = '\0';
+    char home_logs[512];
+    char home_docs[512];
+    home_path[0] = home_logs[0] = home_docs[0] = '\0';
     const char *home = getenv("HOME");
     if (home != NULL && home[0] == '/') {
         strlcpy(home_path, home, sizeof(home_path));
-        strlcat(home_path, "/Documents/unixnu-auth-debug.log", sizeof(home_path));
+        strlcat(home_path, "/unixnu-auth-debug.log", sizeof(home_path));
+        strlcpy(home_logs, home, sizeof(home_logs));
+        strlcat(home_logs, "/Library/Logs/unixnu-auth-debug.log", sizeof(home_logs));
+        strlcpy(home_docs, home, sizeof(home_docs));
+        strlcat(home_docs, "/Documents/unixnu-auth-debug.log", sizeof(home_docs));
     }
-    const char *paths[4] = {
+    const char *paths[] = {
         "/private/var/mobile/Library/Logs/unixnu-auth-debug.log",
         "/private/var/tmp/unixnu-auth-debug.log",
         "/private/var/log/unixnu-auth-debug.log",
+        home_logs,
         home_path,
+        home_docs,
     };
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
         if (paths[i] == NULL || paths[i][0] == '\0') {
@@ -154,6 +227,7 @@ unixnu_dbg_log(const char *fmt, ...)
         close(fd);
         return;
     }
+    unixnu_dbg_relay(buf);
 }
 
 static void
@@ -297,7 +371,9 @@ unixnu_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result)
     t_in_sec_item++;
     CFDictionaryRef adj = unixnu_adjust_kc_dict(attributes);
     OSStatus st = SecItemAdd(adj != NULL ? adj : attributes, result);
-    unixnu_dbg_log("KC add rc=%d adj=%d", (int)st, adj != NULL ? 1 : 0);
+    if (st != errSecSuccess || adj != NULL) {
+        unixnu_dbg_log("KC add rc=%d adj=%d", (int)st, adj != NULL ? 1 : 0);
+    }
     if (adj != NULL) {
         CFRelease(adj);
     }
@@ -314,7 +390,9 @@ unixnu_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate)
     t_in_sec_item++;
     CFDictionaryRef adj = unixnu_adjust_kc_dict(attributesToUpdate);
     OSStatus st = SecItemUpdate(query, adj != NULL ? adj : attributesToUpdate);
-    unixnu_dbg_log("KC upd rc=%d adj=%d", (int)st, adj != NULL ? 1 : 0);
+    if (st != errSecSuccess || adj != NULL) {
+        unixnu_dbg_log("KC upd rc=%d adj=%d", (int)st, adj != NULL ? 1 : 0);
+    }
     if (adj != NULL) {
         CFRelease(adj);
     }

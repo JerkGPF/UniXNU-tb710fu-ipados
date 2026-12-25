@@ -3012,6 +3012,12 @@ handle_client(int cfd)
 		const char *path = path_str.c_str();
 		fprintf(stderr, "[unixnu-anisetted] %s %s\n", method, path);
 
+		if (strncmp(path, "/dbg/", 5) == 0) {
+			/* auth-compat debug lines from sandboxed daemons (already echoed above). */
+			send_http_json(cfd, 200, "OK", "{}");
+			close(cfd);
+			return;
+		}
 		if (strcmp(path, "/health") == 0) {
 			send_http_json(cfd, 200, "OK", g_state.build_health_json());
 			close(cfd);

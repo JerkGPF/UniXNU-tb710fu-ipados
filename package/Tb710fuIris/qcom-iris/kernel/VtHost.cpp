@@ -814,6 +814,15 @@ bool takeSurface(Session *s, unsigned index) {
         forgetSurfaces(s, &uuid, 1);
         return false;
     }
+    if (index == 0) {
+        static uint32_t surfTold;
+        if (surfTold++ < 4)
+            IOLog("vt %u surf0 %c%c%c%c planes=%u p0=%llux%llu@%llu/%llu p1=%llux%llu@%llu/%llu size=%llu base=%#llx len=%llu cap=%ux%u stride=%u\n",
+                  s->v4l2, char(view.format >> 24), char(view.format >> 16), char(view.format >> 8), char(view.format),
+                  view.planes, view.plane[0].width, view.plane[0].height, view.plane[0].offset, view.plane[0].bytesPerRow,
+                  view.plane[1].width, view.plane[1].height, view.plane[1].offset, view.plane[1].bytesPerRow,
+                  view.size, view.base, m.length, s->captureWidth, s->captureHeight, s->captureStride);
+    }
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base + view.plane[0].offset, m.length,
                                                                        kIODirectionInOut, s->client->task);
     if (!memory || memory->prepare() != kIOReturnSuccess) {
@@ -2847,8 +2856,6 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     if (d.codec != cc("avc1") && d.codec != cc("hvc1") && d.codec != cc("hev1")) return -12906;
     if (d.codec != cc("avc1") && !hevcOffered()) return -12906;   // not listed: VideoToolbox decodes it itself
     if (!decodableFormat(d)) return -12910;   // kVTVideoDecoderUnsupportedDataFormatErr
-    // Large bitstream queues can exhaust the shared IOVA pool during login.
-    if (uint64_t(d.width) * d.height > 4096ull * 2176) return -12910;
     if (!parameterSets(s, d)) return -12909;
     teardown(s);
     s->lastInputAt = mach_absolute_time();
