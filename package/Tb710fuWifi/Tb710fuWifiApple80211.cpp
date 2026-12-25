@@ -267,11 +267,16 @@ void post_driver_available(bool available) {
 // to two posts per power-on so a missed early event is covered without a feedback loop.
 void post_driver_available_once(const char *why) {
   if (!gPower) return;
-  uint32_t posts = __atomic_load_n(&gDriverAvailablePosts, __ATOMIC_ACQUIRE);
-  if (posts >= 2u) return;
-  __atomic_store_n(&gDriverAvailablePosts, posts + 1u, __ATOMIC_RELEASE);
-  log(6, "wifi-net: driver available (%u/2, %s)", posts + 1u, why);
-  post_driver_available(true);
+  for (;;) {
+    uint32_t posts = __atomic_load_n(&gDriverAvailablePosts, __ATOMIC_ACQUIRE);
+    if (posts >= 2u) return;
+    if (__atomic_compare_exchange_n(&gDriverAvailablePosts, &posts, posts + 1u, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      log(6, "wifi-net: driver available (%u/2, %s)", posts + 1u, why);
+      post_driver_available(true);
+      return;
+    }
+  }
 }
 // link state for the network configuration: the interface's flags and the stack's own link events
 void post_link(bool up) {
