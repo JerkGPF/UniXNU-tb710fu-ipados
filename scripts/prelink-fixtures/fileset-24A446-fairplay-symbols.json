@@ -1,0 +1,17 @@
+{
+  "inputs": {
+    "kernelcache_sha256": "38e6d9fa5f789b8228f4617ef4c6d2a3fd8ab564abdc9b62920f1db53fc1780a",
+    "entry": "com.apple.kernel"
+  },
+  "functions": [
+    {
+      "original": "0xfffffe000ae00dd0",
+      "original_size": 240,
+      "original_sha256": "48d073c582044723be954b3f6661f8589c16ef1b99905be203240438d9855ce9",
+      "native_symbol": "_kmem_free_external",
+      "evidence": "24A446 com.apple.kernel function between _kmem_free_guard and _copyinmap: checks size, rounds, locks the vm_map and tail-calls _vm_map_remove_and_iunlock with VM_MAP_REMOVE_KUNWIRE, i.e. kmem_free_external with kmem_free_guard specialized for KMF_NONE/KMEM_GUARD_NONE. FairPlayIOKit's __DATA_CONST site 0xfffffe00082abea8 references it once; native _kmem_free_external (aliased with _kmem_free) is the exported kmem_free API kexts link against."
+    }
+  ],
+  "data": [],
+  "sites": []
+}
