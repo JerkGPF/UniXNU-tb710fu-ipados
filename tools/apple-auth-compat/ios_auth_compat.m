@@ -97,6 +97,84 @@ unixnu_monotonic_ms(void)
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
 }
 
+/* Temporary Apple ID sign-in diagnostics: append short lines to a shared file
+ * readable over the CDC shell. Capped per process so a hot loop cannot fill it. */
+static int g_dbg_lines = 0;
+
+static void
+unixnu_dbg_log(const char *fmt, ...)
+{
+    int n = __atomic_fetch_add(&g_dbg_lines, 1, __ATOMIC_RELAXED);
+    if (n >= 2000) {
+        return;
+    }
+    char buf[1200];
+    int off = snprintf(buf, sizeof(buf), "[%lld] %s[%d] ",
+                       (long long)unixnu_monotonic_ms(), g_proc[0] != '\0' ? g_proc : "?",
+                       (int)getpid());
+    if (off < 0 || (size_t)off >= sizeof(buf)) {
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    int m = vsnprintf(buf + off, sizeof(buf) - (size_t)off, fmt, ap);
+    va_end(ap);
+    if (m < 0) {
+        return;
+    }
+    size_t len = strlen(buf);
+    if (len + 1u < sizeof(buf)) {
+        buf[len++] = '\n';
+        buf[len] = '\0';
+    }
+    char home_path[512];
+    home_path[0] = '\0';
+    const char *home = getenv("HOME");
+    if (home != NULL && home[0] == '/') {
+        strlcpy(home_path, home, sizeof(home_path));
+        strlcat(home_path, "/Documents/unixnu-auth-debug.log", sizeof(home_path));
+    }
+    const char *paths[4] = {
+        "/private/var/mobile/Library/Logs/unixnu-auth-debug.log",
+        "/private/var/tmp/unixnu-auth-debug.log",
+        "/private/var/log/unixnu-auth-debug.log",
+        home_path,
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        if (paths[i] == NULL || paths[i][0] == '\0') {
+            continue;
+        }
+        int fd = open(paths[i], O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+        if (fd < 0) {
+            continue;
+        }
+        (void)fchmod(fd, 0666);
+        ssize_t wr = write(fd, buf, len);
+        (void)wr;
+        close(fd);
+        return;
+    }
+}
+
+static void
+unixnu_dbg_nosel(const char *cls_name, const char *sel_name)
+{
+    static const char *seen_c[96];
+    static const char *seen_s[96];
+    static int seen_n = 0;
+    for (int i = 0; i < seen_n; i++) {
+        if (seen_c[i] == cls_name && seen_s[i] == sel_name) {
+            return;
+        }
+    }
+    if (seen_n < 96) {
+        seen_c[seen_n] = cls_name;
+        seen_s[seen_n] = sel_name;
+        seen_n++;
+    }
+    unixnu_dbg_log("NOSEL %s %s", cls_name, sel_name);
+}
+
 static void
 unixnu_log(const char *fmt, ...)
 {
@@ -137,6 +215,7 @@ unixnu_swizzle_method(const char *cls_name, const char *sel_name, bool is_class_
     SEL sel = sel_registerName(sel_name);
     Method m = is_class_method ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
     if (m == NULL) {
+        unixnu_dbg_nosel(cls_name, sel_name);
         return false;
     }
     IMP cur = method_getImplementation(m);
@@ -146,6 +225,9 @@ unixnu_swizzle_method(const char *cls_name, const char *sel_name, bool is_class_
     IMP prev = method_setImplementation(m, replacement);
     if (orig_out != NULL) {
         __atomic_store_n(orig_out, prev, __ATOMIC_RELEASE);
+    }
+    if (prev != NULL && prev != replacement) {
+        unixnu_dbg_log("SWZ %s %s", cls_name, sel_name);
     }
     return prev != NULL;
 }
@@ -215,6 +297,7 @@ unixnu_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result)
     t_in_sec_item++;
     CFDictionaryRef adj = unixnu_adjust_kc_dict(attributes);
     OSStatus st = SecItemAdd(adj != NULL ? adj : attributes, result);
+    unixnu_dbg_log("KC add rc=%d adj=%d", (int)st, adj != NULL ? 1 : 0);
     if (adj != NULL) {
         CFRelease(adj);
     }
@@ -231,6 +314,7 @@ unixnu_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate)
     t_in_sec_item++;
     CFDictionaryRef adj = unixnu_adjust_kc_dict(attributesToUpdate);
     OSStatus st = SecItemUpdate(query, adj != NULL ? adj : attributesToUpdate);
+    unixnu_dbg_log("KC upd rc=%d adj=%d", (int)st, adj != NULL ? 1 : 0);
     if (adj != NULL) {
         CFRelease(adj);
     }
@@ -353,6 +437,7 @@ unixnu_loopback_anisette_get(const char *override_path, bool bypass_cache)
 {
     char url_str[256];
     if (!unixnu_read_anisette_url(url_str, sizeof(url_str))) {
+        unixnu_dbg_log("ANI url unavailable");
         return nil;
     }
     int64_t now = unixnu_monotonic_ms();
@@ -378,6 +463,7 @@ unixnu_loopback_anisette_get(const char *override_path, bool bypass_cache)
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
+        unixnu_dbg_log("ANI %s socket fail errno=%d", req_path, errno);
         return nil;
     }
     struct timeval tv = { .tv_sec = 4, .tv_usec = 0 };
@@ -391,6 +477,7 @@ unixnu_loopback_anisette_get(const char *override_path, bool bypass_cache)
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
     if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        unixnu_dbg_log("ANI %s connect fail errno=%d", req_path, errno);
         close(fd);
         return nil;
     }
@@ -399,6 +486,7 @@ unixnu_loopback_anisette_get(const char *override_path, bool bypass_cache)
                            "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
                            req_path, (unsigned)port);
     if (req_len <= 0 || send(fd, req, (size_t)req_len, 0) != req_len) {
+        unixnu_dbg_log("ANI %s send fail errno=%d", req_path, errno);
         close(fd);
         return nil;
     }
@@ -420,7 +508,14 @@ unixnu_loopback_anisette_get(const char *override_path, bool bypass_cache)
 
     char *body = strstr(resp, "\r\n\r\n");
     if (body == NULL) {
+        unixnu_dbg_log("ANI %s recv bytes=%zu no-hdr-end", req_path, total);
         return nil;
+    }
+    {
+        char *eol = strstr(resp, "\r\n");
+        int sl = (eol != NULL) ? (int)(eol - resp) : 0;
+        if (sl > 80) sl = 80;
+        unixnu_dbg_log("ANI %s status='%.*s' bytes=%zu", req_path, sl, resp, total);
     }
     body += 4;
     size_t body_len = total - (size_t)(body - resp);
@@ -431,13 +526,18 @@ unixnu_loopback_anisette_get(const char *override_path, bool bypass_cache)
     NSData *jsonData = [NSData dataWithBytes:body length:body_len];
     id parsed = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil];
     if (![parsed isKindOfClass:[NSDictionary class]]) {
+        unixnu_dbg_log("ANI %s json parse fail bodylen=%zu", req_path, body_len);
         return nil;
     }
     NSDictionary *dict = (NSDictionary *)parsed;
     if (![dict[@"X-Apple-I-MD-M"] isKindOfClass:[NSString class]] ||
         ![dict[@"X-Apple-I-MD"] isKindOfClass:[NSString class]]) {
+        unixnu_dbg_log("ANI %s missing MD keys", req_path);
         return nil;
     }
+    NSString *riDesc = [dict[@"X-Apple-I-MD-RINFO"] description];
+    unixnu_dbg_log("ANI %s ok bodylen=%zu rinfo=%s", req_path, body_len,
+                   riDesc != nil ? riDesc.UTF8String : "?");
 
     pthread_mutex_lock(&g_ani_mu);
     g_ani_hdrs_cached = [dict copy];
@@ -467,24 +567,34 @@ unixnu_build_ak_anisette_data(NSDictionary *hdrs)
     }
     Class cls = objc_getClass("AKAnisetteData");
     if (cls == Nil) {
+        unixnu_dbg_log("AKDATA class AKAnisetteData missing");
         return nil;
     }
     id obj = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
     obj = ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("init"));
     if (obj == nil) {
+        unixnu_dbg_log("AKDATA alloc/init nil");
         return nil;
     }
     NSString *mid = hdrs[@"X-Apple-I-MD-M"];
     NSString *otp = hdrs[@"X-Apple-I-MD"];
     NSString *rinfoStr = [hdrs[@"X-Apple-I-MD-RINFO"] description];
     uint64_t rinfo = rw_anisette_parse_rinfo(rinfoStr.UTF8String);
-    if ([obj respondsToSelector:sel_registerName("setMachineID:")]) {
+    bool s_mid = [obj respondsToSelector:sel_registerName("setMachineID:")];
+    bool s_otp = [obj respondsToSelector:sel_registerName("setOneTimePassword:")];
+    bool s_ri = [obj respondsToSelector:sel_registerName("setRoutingInfo:")];
+    bool s_lu = [obj respondsToSelector:sel_registerName("setLocalUserID:")];
+    bool s_du = [obj respondsToSelector:sel_registerName("setDeviceUniqueIdentifier:")];
+    unixnu_dbg_log("AKDATA class=%s set mid=%d otp=%d ri=%d lu=%d du=%d midlen=%zu otplen=%zu rinfo=%llu",
+                   class_getName(cls), s_mid ? 1 : 0, s_otp ? 1 : 0, s_ri ? 1 : 0, s_lu ? 1 : 0, s_du ? 1 : 0,
+                   mid.length, otp.length, (unsigned long long)rinfo);
+    if (s_mid) {
         ((void (*)(id, SEL, id))objc_msgSend)(obj, sel_registerName("setMachineID:"), mid);
     }
-    if ([obj respondsToSelector:sel_registerName("setOneTimePassword:")]) {
+    if (s_otp) {
         ((void (*)(id, SEL, id))objc_msgSend)(obj, sel_registerName("setOneTimePassword:"), otp);
     }
-    if ([obj respondsToSelector:sel_registerName("setRoutingInfo:")]) {
+    if (s_ri) {
         ((void (*)(id, SEL, uint64_t))objc_msgSend)(obj, sel_registerName("setRoutingInfo:"), rinfo);
     }
     return obj;
@@ -504,6 +614,7 @@ unixnu_apply_gsa_identity_to_request(NSMutableURLRequest *req, bool include_md)
     }
     NSDictionary *hdrs = unixnu_fetch_anisette_headers();
     if (hdrs == nil) {
+        unixnu_dbg_log("REQ %s%s ani=nil", url.host.UTF8String, url.path != nil ? url.path.UTF8String : "");
         return;
     }
     NSString *mid = hdrs[@"X-Apple-I-MD-M"];
@@ -512,6 +623,12 @@ unixnu_apply_gsa_identity_to_request(NSMutableURLRequest *req, bool include_md)
     NSString *rinfo = [hdrs[@"X-Apple-I-MD-RINFO"] description];
     NSString *gsaClient = hdrs[@"X-UniXNU-GSA-Client-Info"] ?: hdrs[@"X-MMe-Client-Info"];
     NSString *gsaDevId = hdrs[@"X-UniXNU-GSA-Device-Id"] ?: hdrs[@"X-Mme-Device-Id"];
+    unixnu_dbg_log("REQ %s%s md=%d midlen=%zu otplen=%zu lu=%d rinfo=%s ci=%s dev=%s",
+                   url.host.UTF8String, url.path != nil ? url.path.UTF8String : "",
+                   include_md ? 1 : 0, mid.length, otp.length, lu.length > 0 ? 1 : 0,
+                   rinfo != nil ? rinfo.UTF8String : "?",
+                   gsaClient != nil ? gsaClient.UTF8String : "?",
+                   gsaDevId != nil ? gsaDevId.UTF8String : "?");
 
     if (include_md) {
         if (mid.length > 0) [req setValue:mid forHTTPHeaderField:@"X-Apple-I-MD-M"];
@@ -551,6 +668,7 @@ hook_nat_fetch_anisette(id self, SEL _cmd, BOOL shouldProvision, void (^completi
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSDictionary *hdrs = unixnu_fetch_anisette_headers();
             id data = unixnu_build_ak_anisette_data(hdrs);
+            unixnu_dbg_log("NAT fetch ani=%d", data != nil ? 1 : 0);
             if (data != nil) {
                 cb(data, nil);
                 return;
@@ -687,6 +805,7 @@ hook_svc_fetch(id self, SEL _cmd, id ctx, BOOL prov, void (^completion)(id, NSEr
         void (^cb)(id, NSError *) = [completion copy];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             id data = unixnu_build_ak_anisette_data(unixnu_fetch_anisette_headers());
+            unixnu_dbg_log("SVC fetch ani=%d", data != nil ? 1 : 0);
             if (data != nil) {
                 cb(data, nil);
                 return;
@@ -716,6 +835,7 @@ hook_svc_fetch_dev(id self, SEL _cmd, BOOL prov, id device, void (^completion)(i
         void (^cb)(id, NSError *) = [completion copy];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             id data = unixnu_build_ak_anisette_data(unixnu_fetch_anisette_headers());
+            unixnu_dbg_log("SVC fetchdev ani=%d", data != nil ? 1 : 0);
             if (data != nil) {
                 cb(data, nil);
                 return;
@@ -893,6 +1013,7 @@ hook_apc_data_err(id self, SEL _cmd, NSError *__autoreleasing *error)
     char url[256];
     if (unixnu_read_anisette_url(url, sizeof(url))) {
         id data = unixnu_build_ak_anisette_data(unixnu_fetch_anisette_headers());
+        unixnu_dbg_log("APC data_err ani=%d", data != nil ? 1 : 0);
         if (data != nil) {
             if (error != NULL) *error = nil;
             return data;
@@ -911,6 +1032,7 @@ hook_apc_data_comp(id self, SEL _cmd, void (^completion)(id, NSError *))
         void (^cb)(id, NSError *) = [completion copy];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             id data = unixnu_build_ak_anisette_data(unixnu_fetch_anisette_headers());
+            unixnu_dbg_log("APC data_comp ani=%d", data != nil ? 1 : 0);
             if (data != nil) {
                 cb(data, nil);
                 return;
@@ -932,6 +1054,7 @@ hook_apc_req_err(id self, SEL _cmd, id req, NSError *__autoreleasing *error)
     char url[256];
     if (unixnu_read_anisette_url(url, sizeof(url))) {
         id data = unixnu_build_ak_anisette_data(unixnu_fetch_anisette_headers());
+        unixnu_dbg_log("APC req_err ani=%d", data != nil ? 1 : 0);
         if (data != nil) {
             if (error != NULL) *error = nil;
             return data;
@@ -950,6 +1073,7 @@ hook_apc_req_comp(id self, SEL _cmd, id req, void (^completion)(id, NSError *))
         void (^cb)(id, NSError *) = [completion copy];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             id data = unixnu_build_ak_anisette_data(unixnu_fetch_anisette_headers());
+            unixnu_dbg_log("APC req_comp ani=%d", data != nil ? 1 : 0);
             if (data != nil) {
                 cb(data, nil);
                 return;
@@ -971,6 +1095,7 @@ hook_apc_fetch_err(id self, SEL _cmd, BOOL prov, NSError *__autoreleasing *error
     char url[256];
     if (unixnu_read_anisette_url(url, sizeof(url))) {
         id data = unixnu_build_ak_anisette_data(unixnu_fetch_anisette_headers());
+        unixnu_dbg_log("APC fetch_err ani=%d", data != nil ? 1 : 0);
         if (data != nil) {
             if (error != NULL) *error = nil;
             return data;
@@ -989,6 +1114,7 @@ hook_apc_fetch_comp(id self, SEL _cmd, BOOL prov, void (^completion)(id, NSError
         void (^cb)(id, NSError *) = [completion copy];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             id data = unixnu_build_ak_anisette_data(unixnu_fetch_anisette_headers());
+            unixnu_dbg_log("APC fetch_comp ani=%d", data != nil ? 1 : 0);
             if (data != nil) {
                 cb(data, nil);
                 return;
@@ -1018,6 +1144,48 @@ hook_apc_set_time_adj(id self, SEL _cmd, id serverTime, void (^completion)(NSErr
     }
     void (*fn)(id, SEL, id, void (^)(NSError *)) = __atomic_load_n(&orig_apc_set_time_adj, __ATOMIC_ACQUIRE);
     if (fn != NULL) fn(self, _cmd, serverTime, completion);
+}
+
+/* --- GSA/AppleAccount HTTP status + error-code diagnostics (NSURLSession completion path) --- */
+
+static id (*orig_nsurlsession_data_task)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *));
+
+static id
+hook_nsurlsession_data_task(id self, SEL _cmd, NSURLRequest *req, void (^completion)(NSData *, NSURLResponse *, NSError *))
+{
+    NSURL *url = [req isKindOfClass:[NSURLRequest class]] ? req.URL : nil;
+    bool interesting = !g_disabled && completion != nil &&
+        (unixnu_is_gsa_url(url) || unixnu_is_icloud_https_url(url));
+    id (*fn)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)) =
+        __atomic_load_n(&orig_nsurlsession_data_task, __ATOMIC_ACQUIRE);
+    if (!interesting || fn == NULL) {
+        return fn != NULL ? fn(self, _cmd, req, completion) : nil;
+    }
+    unixnu_dbg_log("HTTP %s%s start", url.host.UTF8String, url.path != nil ? url.path.UTF8String : "");
+    void (^cb)(NSData *, NSURLResponse *, NSError *) = [completion copy];
+    void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+        long code = -1;
+        if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+            code = (long)((NSHTTPURLResponse *)resp).statusCode;
+        }
+        char snip[201];
+        size_t n = data.length < 200u ? (size_t)data.length : 200u;
+        if (n > 0u) {
+            memcpy(snip, data.bytes, n);
+            for (size_t i = 0; i < n; i++) {
+                unsigned char c = (unsigned char)snip[i];
+                if (c < 0x20u || c > 0x7eu) {
+                    snip[i] = '.';
+                }
+            }
+        }
+        snip[n] = '\0';
+        unixnu_dbg_log("HTTP %s%s resp=%ld err=%ld dlen=%zu snip='%s'",
+                       url.host.UTF8String, url.path != nil ? url.path.UTF8String : "",
+                       code, (long)err.code, (size_t)data.length, snip);
+        cb(data, resp, err);
+    };
+    return fn(self, _cmd, req, wrap);
 }
 
 /* --- AKAppleIDPushHelperService (akd APNs fast-nil, cmd=100 guard, optional token file) --- */
@@ -1200,6 +1368,10 @@ hook_aias_request_with_url(id self, SEL _cmd, id url, id data, id clientInfo,
         NSDictionary *hdrs = unixnu_fetch_anisette_headers();
         NSString *gsaCi = hdrs[@"X-UniXNU-GSA-Client-Info"] ?: hdrs[@"X-MMe-Client-Info"];
         NSString *gsaDevId = hdrs[@"X-UniXNU-GSA-Device-Id"] ?: hdrs[@"X-Mme-Device-Id"];
+        unixnu_dbg_log("AIAS %s%s hdrs=%d ci=%d dev=%d data_cls=%s",
+                       ((NSURL *)url).host.UTF8String, ((NSURL *)url).path != nil ? ((NSURL *)url).path.UTF8String : "",
+                       hdrs != nil ? 1 : 0, gsaCi.length > 0 ? 1 : 0, gsaDevId.length > 0 ? 1 : 0,
+                       data != nil ? class_getName([data class]) : "nil");
         if ([gsaCi isKindOfClass:[NSString class]] && gsaCi.length > 0 &&
             [gsaDevId isKindOfClass:[NSString class]] && gsaDevId.length > 0) {
             effClientInfo = gsaCi;
@@ -1497,6 +1669,14 @@ hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id response,
 static void
 install_auth_hooks(void)
 {
+    /* GSA/icloud HTTP response diagnostics */
+    (void)unixnu_swizzle_method("NSURLSession", "dataTaskWithRequest:completionHandler:",
+                                false, (IMP)hook_nsurlsession_data_task,
+                                (IMP *)&orig_nsurlsession_data_task);
+    (void)unixnu_swizzle_method("__NSCFURLSession", "dataTaskWithRequest:completionHandler:",
+                                false, (IMP)hook_nsurlsession_data_task,
+                                (IMP *)&orig_nsurlsession_data_task);
+
     /* AKNativeAnisetteService */
     (void)unixnu_swizzle_method("AKNativeAnisetteService",
                                 "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:",
@@ -2228,6 +2408,7 @@ unixnu_ios_auth_compat_init(void)
 
     if (unixnu_check_disable_sentinel()) {
         g_disabled = true;
+        unixnu_dbg_log("INIT disabled=1 sentinel");
         return;
     }
 
@@ -2263,6 +2444,10 @@ unixnu_ios_auth_compat_init(void)
                         strcmp(g_proc, "amsaccountsd") == 0 ||
                         strcmp(g_proc, "commerce") == 0 ||
                         strcmp(g_proc, "storekitd") == 0;
+
+    unixnu_dbg_log("INIT akd=%d icloud=%d kc=%d apsd=%d cdpd=%d cloudd=%d",
+                   g_is_akd ? 1 : 0, g_is_icloud_auth_client ? 1 : 0, g_needs_kc_compat ? 1 : 0,
+                   g_is_apsd ? 1 : 0, g_is_cdpd ? 1 : 0, g_is_cloudd ? 1 : 0);
 
     unixnu_install_active_hooks();
     if (g_is_cdpd || g_is_cloudd || g_is_apsd || g_is_icloud_auth_client) {

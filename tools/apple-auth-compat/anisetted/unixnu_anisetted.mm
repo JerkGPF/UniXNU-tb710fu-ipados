@@ -2809,6 +2809,7 @@ send_all(int fd, const void *buf, size_t len)
 static void
 send_http_json(int cfd, int status, const char *reason, const std::string &body)
 {
+	fprintf(stderr, "[unixnu-anisetted] -> %d %s (%zu B)\n", status, reason, body.size());
 	char hdr[256];
 	int n = snprintf(hdr, sizeof(hdr),
 	    "HTTP/1.1 %d %s\r\n"
@@ -3009,6 +3010,7 @@ handle_client(int cfd)
 		}
 		const char *method = method_str.c_str();
 		const char *path = path_str.c_str();
+		fprintf(stderr, "[unixnu-anisetted] %s %s\n", method, path);
 
 		if (strcmp(path, "/health") == 0) {
 			send_http_json(cfd, 200, "OK", g_state.build_health_json());
